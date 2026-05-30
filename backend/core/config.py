@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Annotated
 
 from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 _CURRENT_FILE = Path(__file__).resolve()  # Current file anchor keeps path derivation stable across execution contexts.
 _BACKEND_DIR = _CURRENT_FILE.parents[1]  # Backend directory anchor supports backend-local .env fallback loading.
@@ -43,32 +44,7 @@ class Settings(BaseSettings):
     CHUNK_SIZE: int = 800  # Chunk size tunes context granularity; larger chunks keep context but reduce retrieval precision.
     CHUNK_OVERLAP: int = 120  # Chunk overlap preserves context continuity between adjacent chunks for better recall.
 
-    ICE_FACTORS: dict[str, float] = Field(
-        default_factory=lambda: {
-            "concrete": 0.16,
-            "steel": 1.37,
-            "rebar": 1.4,
-            "aluminium": 8.24,
-            "glass": 1.0,
-            "timber": 0.46,
-            "brick": 0.22,
-            "gypsum": 0.39,
-            "insulation": 1.35,
-        }
-    )  # Material emission factors (kgCO2e/kg) directly drive CSRD embodied-carbon calculations.
-
-    DEFECT_TAXONOMY: list[str] = Field(
-        default_factory=lambda: [
-            "fissure",
-            "corrosion",
-            "humidite",
-            "spalling",
-            "deformation",
-            "autre",
-        ]
-    )  # Normalized defect labels keep cross-source analytics and filtering consistent.
-
-    CORS_ORIGINS: list[str] = Field(
+    CORS_ORIGINS: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["http://localhost:5173"]
     )  # Allowed frontend origins gate browser access and protect APIs from unwanted cross-origin calls.
     API_HOST: str = "0.0.0.0"  # API bind host controls network exposure (local only vs LAN/container accessible).
@@ -90,35 +66,6 @@ class Settings(BaseSettings):
                     raise ValueError(msg)
                 return [str(origin).strip() for origin in loaded if str(origin).strip()]
             return [origin.strip() for origin in candidate.split(",") if origin.strip()]
-        return value
-
-    @field_validator("ICE_FACTORS", mode="before")
-    @classmethod
-    def _parse_ice_factors(cls, value: object) -> dict[str, float] | object:
-        """Accept a JSON dictionary when ICE factors are provided via env vars."""
-        if isinstance(value, str):
-            loaded = json.loads(value)
-            if not isinstance(loaded, dict):
-                msg = "ICE_FACTORS JSON value must be a dictionary."
-                raise ValueError(msg)
-            return loaded
-        return value
-
-    @field_validator("DEFECT_TAXONOMY", mode="before")
-    @classmethod
-    def _parse_defect_taxonomy(cls, value: object) -> list[str] | object:
-        """Accept JSON array or comma-separated defect labels from env vars."""
-        if isinstance(value, str):
-            candidate = value.strip()
-            if not candidate:
-                return []
-            if candidate.startswith("["):
-                loaded = json.loads(candidate)
-                if not isinstance(loaded, list):
-                    msg = "DEFECT_TAXONOMY JSON value must be a list."
-                    raise ValueError(msg)
-                return [str(item).strip() for item in loaded if str(item).strip()]
-            return [item.strip() for item in candidate.split(",") if item.strip()]
         return value
 
     @model_validator(mode="after")

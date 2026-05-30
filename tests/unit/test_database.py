@@ -1,0 +1,150 @@
+"""Unit tests for SQLite schema initialization and database helpers."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from backend.core.config import settings
+from backend.db.database import (
+    TABLE_NAMES,
+    create_carbon_report,
+    create_chat_message,
+    create_chunk,
+    create_file,
+    create_pipeline_run,
+    create_project,
+    get_chunk_embedding,
+    get_connection,
+    get_project,
+    init_db,
+    list_carbon_reports,
+    list_chat_messages,
+    list_chunks,
+    list_files,
+    list_pipeline_runs,
+    list_projects,
+    upsert_chunk_embedding,
+)
+
+
+@pytest.fixture()
+def connection(tmp_path: Path):
+    """Provide an isolated SQLite connection with initialized schema."""
+    db_path = tmp_path / "test.sqlite3"
+    conn = get_connection(db_path=db_path)
+    init_db(conn)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def test_init_db_creates_all_tables(connection) -> None:
+    """Ensure init_db creates every required table."""
+    rows = connection.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    names = {row["name"] for row in rows}
+
+    for table_name in TABLE_NAMES:
+        assert table_name in names
+
+
+def test_insert_and_read_helpers(connection) -> None:
+    """Ensure helper functions can insert and read basic records."""
+    project_id = create_project(
+        connection=connection,
+        name="Project A",
+        description="Pilot",
+        address="1 Main Street",
+    )
+    project = get_project(connection, project_id)
+    projects = list_projects(connection)
+    assert project is not None
+    assert project["id"] == project_id
+    assert projects[0]["id"] == project_id
+
+    file_id = create_file(
+        connection=connection,
+        project_id=project_id,
+        filename="report.pdf",
+        file_type="pdf",
+        file_path="data/projects/1/files/report.pdf",
+        status="uploaded",
+    )
+    files = list_files(connection, project_id)
+    assert len(files) == 1
+    assert files[0]["id"] == file_id
+
+    chunk_id = create_chunk(
+        connection=connection,
+        project_id=project_id,
+        file_id=file_id,
+        source_type="pdf",
+        text="Crack detected in beam B2.",
+        metadata={"page": 2, "label": "fissure"},
+    )
+    chunks = list_chunks(connection, project_id)
+    assert len(chunks) == 1
+    assert chunks[0]["id"] == chunk_id
+    assert chunks[0]["metadata"]["page"] == 2
+
+    embedding = [0.01] * settings.EMBEDDING_DIM
+    upsert_chunk_embedding(connection, chunk_id, embedding)
+    raw_embedding = get_chunk_embedding(connection, chunk_id)
+    assert raw_embedding is not None
+    assert len(raw_embedding) == settings.EMBEDDING_DIM * 4
+
+    message_id = create_chat_message(
+        connection=connection,
+        project_id=project_id,
+        role="assistant",
+        content="A crack is present in beam B2.",
+        sources=[{"chunk_id": chunk_id}],
+    )
+    messages = list_chat_messages(connection, project_id)
+    assert len(messages) == 1
+    assert messages[0]["id"] == message_id
+    assert messages[0]["sources"][0]["chunk_id"] == chunk_id
+
+    carbon_id = create_carbon_report(
+        connection=connection,
+        project_id=project_id,
+        file_id=file_id,
+        material="concrete",
+        volume_m3=14.2,
+        carbon_kgco2e=2270.0,
+        factor_source="ICE v3",
+    )
+    carbon_reports = list_carbon_reports(connection, project_id)
+    assert len(carbon_reports) == 1
+    assert carbon_reports[0]["id"] == carbon_id
+
+    run_id = create_pipeline_run(
+        connection=connection,
+        project_id=project_id,
+        file_id=file_id,
+        status="success",
+        chunk_count=1,
+        duration_ms=321,
+    )
+    runs = list_pipeline_runs(connection, project_id)
+    assert len(runs) == 1
+    assert runs[0]["id"] == run_id
+    assert runs[0]["status"] == "success"
+
+
+def test_embedding_dimension_validation(connection) -> None:
+    """Ensure invalid embedding dimensions are rejected."""
+    project_id = create_project(connection=connection, name="Project B")
+    chunk_id = create_chunk(
+        connection=connection,
+        project_id=project_id,
+        file_id=None,
+        source_type="pdf",
+        text="Content",
+    )
+
+    with pytest.raises(ValueError):
+        upsert_chunk_embedding(connection, chunk_id, [0.1, 0.2, 0.3])
+
