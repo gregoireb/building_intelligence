@@ -1,2 +1,145 @@
-# building_intelligence
-Building Intelligence — AI-powered technical inspection assistant for the construction industry.  Turns heterogeneous building data (inspection PDFs, IFC/BIM models, open datasets) into actionable insights through a RAG pipeline backed by Claude.  Stack: FastAPI · React · SQLite + sqlite-vec · sentence-transformers · IfcOpenShell · uv
+# Building Intelligence
+
+AI-powered technical inspection assistant for the construction industry.
+
+Turns heterogeneous building data — inspection PDFs, IFC/BIM models, open datasets — into actionable insights through a RAG pipeline backed by an open-source LLM.
+
+Built as a take-home challenge for [SECO Group](https://groupseco.lu) (AI & Data Engineer position).
+
+---
+
+## The problem
+
+SECO inspects buildings and infrastructure, producing huge volumes of technical data — inspection reports, BIM models, measurements, defect observations — that remain largely underexploited. Today, an engineer receiving a new building dossier must manually search through past PDF reports, cross-reference BIM models, and estimate CSRD/carbon indicators. It's slow, scattered, and error-prone.
+
+## The product
+
+A mini "Building Intelligence" assistant for inspectors and asset managers. Given a building dossier (PDFs + IFC model + contextual open data), it answers natural language questions like:
+
+- *"What structural defects were observed on the 2nd floor?"*
+- *"What is the estimated embodied carbon of this building?"*
+- *"Which elements are at risk of corrosion?"*
+
+## Architecture
+
+Strict separation between backend and frontend — swappable independently.
+
+```
+building-intelligence/
+├── backend/        ← FastAPI · Python 3.12 · uv
+│   ├── api/        ← REST endpoints (/api/v1/...)
+│   ├── pipeline/   ← connectors (PDF, IFC, CSV) + transforms
+│   ├── rag/        ← embeddings + retrieval + LLM
+│   ├── db/         ← SQLite + sqlite-vec
+│   └── core/       ← config, settings
+├── frontend/       ← React 18 · Vite · TypeScript · Tailwind
+├── data/samples/   ← sample PDF, IFC, CSV files
+└── tests/
+```
+
+## Data sources
+
+| Source | Format | What we extract |
+|--------|--------|-----------------|
+| Inspection reports (synthetic) | PDF (text + scanned) | Defects, observations, dates |
+| IFC/BIM open models | `.ifc` | Materials, elements, storeys, quantities |
+| GHSL EU Building Stock | CSV | Year built, floor area, use type, location |
+
+**Extensible by design** — adding a new source means implementing one class (`DataConnector`), nothing else changes.
+
+Future sources (documented, not implemented): IoT sensors, BMS logs, Copernicus satellite imagery, ADEME carbon API.
+
+## Tech stack
+
+| Layer | Technology |
+|-------|-----------|
+| API | FastAPI + Pydantic v2 |
+| Package manager | uv |
+| Database | SQLite + sqlite-vec (vector search) |
+| Embeddings | sentence-transformers `all-MiniLM-L6-v2` |
+| BIM parsing | IfcOpenShell |
+| PDF parsing | PyMuPDF + Tesseract (OCR fallback) |
+| LLM | Groq — `llama-3.1-8b-instant` (free tier) |
+| Frontend | React 18 + Vite + TypeScript + Tailwind |
+
+## Running locally
+
+### Prerequisites
+
+- Python 3.12+
+- [uv](https://docs.astral.sh/uv/) — `curl -LsSf https://astral.sh/uv/install.sh | sh`
+- Node.js 20+
+- A free Groq API key — [console.groq.com](https://console.groq.com) (no credit card required)
+
+### Backend
+
+```bash
+cp .env.example .env
+# Set GROQ_API_KEY in .env
+
+cd backend
+uv sync
+uv run uvicorn main:app --reload
+# API available at http://localhost:8000
+# Docs at http://localhost:8000/docs
+```
+
+### Frontend
+
+```bash
+cd frontend
+npm install
+npm run dev
+# UI available at http://localhost:5173
+```
+
+## API endpoints
+
+```
+GET  /api/v1/buildings           list all buildings
+POST /api/v1/buildings           register a building
+GET  /api/v1/buildings/{id}      building detail + carbon summary
+POST /api/v1/pipeline/run        trigger ingestion for a building
+GET  /api/v1/pipeline/runs       lineage / audit log
+POST /api/v1/query               RAG query (natural language)
+```
+
+## Technical decisions & trade-offs
+
+| Decision | Rationale | Trade-off |
+|----------|-----------|-----------|
+| SQLite + sqlite-vec | Zero infrastructure, fully reproducible | Not suitable for concurrent writes at scale |
+| Groq free tier | No cost, fast inference, no credit card | Rate limits (30 req/min), open-source models only |
+| Connector pattern | Adding a source = 1 class, no pipeline changes | Slightly more boilerplate per connector |
+| Synthetic PDFs | Fully public, reproducible demo | Less realistic than real inspection reports |
+| ICE Database v3 factors | Open, widely used | Generic — not certifiable without supplier EPDs |
+
+## CSRD / Carbon module
+
+Embodied carbon (scope A1-A3) is estimated from IFC material quantities × ICE Database v3 factors, aggregated per material and reported under **ESRS E1-6**.
+
+**Limitations:** generic factors, not certifiable without supplier Environmental Product Declarations (EPDs). Clearly documented in the UI.
+
+## What would go to production tomorrow
+
+- The connector architecture and RAG pipeline
+- The SQLite schema (would migrate to PostgreSQL + pgvector)
+- The FastAPI layer and Pydantic schemas
+
+## What would be thrown away
+
+- Synthetic PDF samples → replaced by real anonymised inspection reports
+- Generic ICE carbon factors → replaced by supplier EPD database
+- Groq free tier → replaced by a self-hosted or enterprise LLM
+
+## If we had 3 more months
+
+- Real-time IoT integration (MQTT → time-series anomaly detection)
+- Computer vision on inspection photos (crack detection, YOLOv8)
+- Multi-building portfolio view with CSRD dashboard
+- Automated report generation (PDF export)
+- Fine-tuned embedding model on construction domain vocabulary
+
+---
+
+*Deadline: Friday 5 June 2026*

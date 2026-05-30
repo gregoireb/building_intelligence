@@ -1,0 +1,41 @@
+[project]
+name = "building-intelligence-backend"
+version = "0.1.0"
+description = "Building Intelligence API — SECO technical assessment"
+requires-python = ">=3.12"
+dependencies = [
+    # API
+    "fastapi>=0.111.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.7.0",
+    "pydantic-settings>=2.3.0",
+    # Pipeline — documents
+    "pymupdf>=1.24.0",
+    "pytesseract>=0.3.13",
+    "pillow>=10.3.0",
+    # Pipeline — BIM
+    "ifcopenshell>=0.8.0",
+    # Pipeline — data
+    "pandas>=2.2.0",
+    # Embeddings
+    "sentence-transformers>=3.0.0",
+    # LLM
+    # DB
+    "sqlite-vec>=0.1.0",
+    "groq>=1.4.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2.0",
+    "pytest-asyncio>=0.23.0",
+    "httpx>=0.27.0",
+    "ruff>=0.4.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
