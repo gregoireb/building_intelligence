@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     API_HOST: str = "0.0.0.0"
     API_PORT: int = 8000
     LOG_LEVEL: str = "INFO"
+    GEOPORTAIL_WFS_URL: str = "https://map.geoportail.lu/geowebcache/service/wfs"
+    GEOPORTAIL_WFS_TYPENAME: str = "cadastre:batiments"
+    GEOPORTAIL_TIMEOUT_SECONDS: int = 20
+    GEOPORTAIL_MAX_FEATURES: int = 5
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
