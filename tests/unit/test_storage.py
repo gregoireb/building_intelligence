@@ -56,7 +56,7 @@ def test_detect_file_type_by_magic_bytes(project_root: Path) -> None:
 
     assert storage.detect_file_type(pdf_path) == SourceType.PDF
     assert storage.detect_file_type(ifc_path) == SourceType.IFC
-    assert storage.detect_file_type(csv_path) == SourceType.CSV
+    assert storage.detect_file_type(csv_path) == SourceType.UNKNOWN
 
 
 def test_detect_file_type_by_extension_and_validation(project_root: Path) -> None:

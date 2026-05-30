@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import csv
 import shutil
 from pathlib import Path
 
@@ -15,7 +14,6 @@ from backend.core.types import SourceType
 _PROJECT_FILES_SUBDIR = "files"
 _FILE_TYPE_DETECTION_SAMPLE_BYTES = 4096
 _TEXT_ENCODING = "utf-8"
-_CSV_SNIFFER_DELIMITERS = ",;\t|"
 _IFC_MAGIC = "ISO-10303-21"
 
 
@@ -163,7 +161,7 @@ def detect_file_type(path: str | Path) -> SourceType:
         path: File path to inspect.
 
     Returns:
-        Detected source type enum (PDF/IFC/CSV/UNKNOWN).
+        Detected source type enum (PDF/IFC/UNKNOWN).
 
     Side effects:
         Reads a small content sample from disk.
@@ -186,14 +184,4 @@ def detect_file_type(path: str | Path) -> SourceType:
         return SourceType.PDF
     if suffix == ".ifc":
         return SourceType.IFC
-    if suffix == ".csv":
-        return SourceType.CSV
-
-    decoded = sample.decode(_TEXT_ENCODING, errors="ignore")
-    try:
-        csv.Sniffer().sniff(decoded, delimiters=_CSV_SNIFFER_DELIMITERS)
-        return SourceType.CSV
-    except csv.Error:
-        pass
-
     return SourceType.UNKNOWN

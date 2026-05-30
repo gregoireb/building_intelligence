@@ -2,7 +2,7 @@
 
 ## Vision
 
-Un assistant de dossiers bâtiments pour inspecteurs SECO. L'utilisateur crée un projet, uploade ses fichiers (PDF, IFC, CSV), et interroge le dossier en langage naturel via un chatbot. Les réponses sont sourcées et traçables.
+Un assistant de dossiers bâtiments pour inspecteurs SECO. L'utilisateur crée un projet, uploade ses fichiers (PDF, IFC), et interroge le dossier en langage naturel via un chatbot. Les réponses sont sourcées et traçables.
 
 ---
 
@@ -37,7 +37,7 @@ building-intelligence/
 │   │   │   ├── base.py                ← DataConnector abstrait
 │   │   │   ├── pdf_connector.py
 │   │   │   ├── ifc_connector.py
-│   │   │   └── csv_connector.py
+│   │   │   └── geoportail_connector.py
 │   │   └── orchestrator.py            ← détecte type → connecteur → embed → store
 │   ├── rag/
 │   │   ├── embedder.py                ← sentence-transformers
@@ -82,7 +82,7 @@ building-intelligence/
 ```
 1. Utilisateur crée un projet
         ↓
-2. Upload fichier (PDF / IFC / CSV)
+2. Upload fichier (PDF / IFC)
         ↓
 POST /api/v1/projects/{id}/files
         ↓

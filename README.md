@@ -28,12 +28,12 @@ Strict separation between backend and frontend — swappable independently.
 building-intelligence/
 ├── backend/        ← FastAPI · Python 3.12 · uv
 │   ├── api/        ← REST endpoints (/api/v1/...)
-│   ├── pipeline/   ← connectors (PDF, IFC, CSV) + transforms
+│   ├── pipeline/   ← connectors (PDF, IFC, API) + transforms
 │   ├── rag/        ← embeddings + retrieval + LLM
 │   ├── db/         ← SQLite + sqlite-vec
 │   └── core/       ← config, settings
 ├── frontend/       ← React 18 · Vite · TypeScript · Tailwind
-├── data/samples/   ← sample PDF, IFC, CSV files
+├── data/samples/   ← sample PDF and IFC files
 └── tests/
 ```
 
@@ -43,7 +43,7 @@ building-intelligence/
 |--------|--------|-----------------|
 | Inspection reports (synthetic) | PDF (text + scanned) | Defects, observations, dates |
 | IFC/BIM open models | `.ifc` | Materials, elements, storeys, quantities |
-| GHSL EU Building Stock | CSV | Year built, floor area, use type, location |
+| geoportail.lu WFS | API | Surface, usage, coordinates, cadastral reference |
 
 **Extensible by design** — adding a new source means implementing one class (`DataConnector`), nothing else changes.
 

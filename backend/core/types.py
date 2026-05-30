@@ -11,4 +11,4 @@ class SourceType(str, Enum):
     UNKNOWN = "unknown"
     PDF = "pdf"
     IFC = "ifc"
-    CSV = "csv"
+    API = "api"

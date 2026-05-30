@@ -15,8 +15,6 @@ dependencies = [
     "pillow>=10.3.0",
     # Pipeline — BIM
     "ifcopenshell>=0.8.0",
-    # Pipeline — data
-    "pandas>=2.2.0",
     # Embeddings
     "sentence-transformers>=3.0.0",
     # LLM
