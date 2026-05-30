@@ -43,6 +43,7 @@ class Chunk:
         source_type: Canonical source type enum (e.g., SourceType.PDF).
         source_id: Stable source identifier (filepath, row id, external id).
         metadata: Source-specific structured context.
+        embedding: Optional normalized embedding vector computed downstream.
         chunk_id: Deterministic chunk hash, auto-generated when omitted.
     """
 
@@ -50,6 +51,7 @@ class Chunk:
     source_type: SourceType
     source_id: str
     metadata: dict[str, Any] = field(default_factory=dict)
+    embedding: list[float] | None = None
     chunk_id: str = ""
 
     def __post_init__(self) -> None:

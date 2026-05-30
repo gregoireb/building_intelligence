@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "llama-3.1-8b-instant"
     EMBEDDING_MODEL: str = DEFAULT_EMBEDDING_MODEL
+    EMBEDDING_BATCH_SIZE: int = 32
 
     OCR_QUALITY_THRESHOLD: float = 0.6
     OCR_DPI: int = 300
