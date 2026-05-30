@@ -23,6 +23,7 @@ dependencies = [
     # DB
     "sqlite-vec>=0.1.0",
     "groq>=1.4.0",
+    "chonkie>=1.6.7",
 ]
 
 [project.optional-dependencies]
