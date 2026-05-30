@@ -9,7 +9,9 @@ from typing import Any, Sequence
 
 import sqlite_vec
 
+from backend.core.embedding_constants import embedding_dimension_for_model
 from backend.core.config import settings
+from backend.core.paths import DB_PATH, PROJECT_FILES_DIR
 
 TABLE_NAMES: tuple[str, ...] = (
     "projects",
@@ -26,7 +28,7 @@ def _resolve_db_path(db_path: str | Path | None) -> str:
     """Resolve and prepare a sqlite3 database path.
 
     Parameters:
-        db_path: Optional custom path (or ':memory:'). If omitted, uses settings.DB_PATH.
+        db_path: Optional custom path (or ':memory:'). If omitted, uses the backend default DB path.
 
     Returns:
         A sqlite3-compatible string path.
@@ -34,7 +36,7 @@ def _resolve_db_path(db_path: str | Path | None) -> str:
     Side effects:
         Creates parent directories for file-based database paths.
     """
-    candidate = settings.DB_PATH if db_path is None else db_path
+    candidate = DB_PATH if db_path is None else db_path
     if isinstance(candidate, str) and candidate == ":memory:":
         return candidate
 
@@ -78,12 +80,13 @@ def init_db(connection: sqlite3.Connection | None = None) -> None:
     Side effects:
         Creates schema objects in SQLite and ensures project file root exists on disk.
     """
-    settings.PROJECT_FILES_DIR.mkdir(parents=True, exist_ok=True)
+    PROJECT_FILES_DIR.mkdir(parents=True, exist_ok=True)
 
     should_close = connection is None
     conn = connection or get_connection()
 
     try:
+        embedding_dim = embedding_dimension_for_model(settings.EMBEDDING_MODEL)
         conn.executescript(
             f"""
             CREATE TABLE IF NOT EXISTS projects (
@@ -117,7 +120,7 @@ def init_db(connection: sqlite3.Connection | None = None) -> None:
             CREATE VIRTUAL TABLE IF NOT EXISTS chunk_embeddings
             USING vec0(
                 chunk_id INTEGER PRIMARY KEY,
-                embedding FLOAT[{settings.EMBEDDING_DIM}]
+                embedding FLOAT[{embedding_dim}]
             );
 
             CREATE TABLE IF NOT EXISTS chat_messages (
@@ -410,8 +413,9 @@ def upsert_chunk_embedding(
         Deletes prior vector for chunk_id, inserts new vector bytes, and commits.
     """
     vector = [float(value) for value in embedding]
-    if len(vector) != settings.EMBEDDING_DIM:
-        msg = f"Embedding length must be {settings.EMBEDDING_DIM}, got {len(vector)}."
+    embedding_dim = embedding_dimension_for_model(settings.EMBEDDING_MODEL)
+    if len(vector) != embedding_dim:
+        msg = f"Embedding length must be {embedding_dim}, got {len(vector)}."
         raise ValueError(msg)
 
     connection.execute("DELETE FROM chunk_embeddings WHERE chunk_id = ?", (chunk_id,))
@@ -667,4 +671,3 @@ def list_pipeline_runs(
         ).fetchall()
 
     return [_row_to_dict(row) for row in rows]
-

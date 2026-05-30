@@ -7,8 +7,10 @@ Pattern:
 
 Example:
     ```python
+    from backend.core.types import SourceType
+
     class MyConnector(DataConnector):
-        source_type = "my_source"
+        source_type = SourceType.UNKNOWN
 
         def extract(self) -> dict[str, Any]:
             return {"records": [...]}
@@ -29,6 +31,8 @@ from hashlib import sha1
 from pathlib import Path
 from typing import Any
 
+from backend.core.types import SourceType
+
 
 @dataclass(slots=True)
 class Chunk:
@@ -36,14 +40,14 @@ class Chunk:
 
     Attributes:
         text: Chunk text content.
-        source_type: Canonical source label (e.g., pdf/ifc/csv).
+        source_type: Canonical source type enum (e.g., SourceType.PDF).
         source_id: Stable source identifier (filepath, row id, external id).
         metadata: Source-specific structured context.
         chunk_id: Deterministic chunk hash, auto-generated when omitted.
     """
 
     text: str
-    source_type: str
+    source_type: SourceType
     source_id: str
     metadata: dict[str, Any] = field(default_factory=dict)
     chunk_id: str = ""
@@ -82,7 +86,7 @@ class ExtractionResult:
     """Result envelope returned by connector execution.
 
     Attributes:
-        status: Execution status (`success`, `invalid`, or `error`).
+        status: Execution status (`success`, `partial`, `invalid`, or `error`).
         chunks: Produced normalized chunks.
         validation: Validation report from the `validate` step.
         error_message: Optional connector-level error details.
@@ -101,7 +105,7 @@ class DataConnector(ABC):
     class guarantees a shared lifecycle and normalized output structure.
     """
 
-    source_type: str = "unknown"
+    source_type: SourceType = SourceType.UNKNOWN
 
     def __init__(self, source_id: str) -> None:
         """Initialize a connector with a stable source identifier."""
@@ -149,15 +153,24 @@ class DataConnector(ABC):
         try:
             raw = self.extract()
             validation = self.validate(raw)
-            if not validation.is_valid:
+            chunks = self.to_chunks(raw)
+            if validation.is_valid:
+                return ExtractionResult(status="success", chunks=chunks, validation=validation)
+
+            if chunks:
                 return ExtractionResult(
-                    status="invalid",
-                    chunks=[],
+                    status="partial",
+                    chunks=chunks,
                     validation=validation,
                     error_message="Validation failed.",
                 )
-            chunks = self.to_chunks(raw)
-            return ExtractionResult(status="success", chunks=chunks, validation=validation)
+
+            return ExtractionResult(
+                status="invalid",
+                chunks=[],
+                validation=validation,
+                error_message="Validation failed.",
+            )
         except Exception as exc:
             message = str(exc)
             return ExtractionResult(
@@ -185,4 +198,3 @@ class FileConnector(DataConnector):
         if not self.file_path.exists() or not self.file_path.is_file():
             msg = f"Source file does not exist: {self.file_path}"
             raise FileNotFoundError(msg)
-

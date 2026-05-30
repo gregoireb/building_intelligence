@@ -3,21 +3,20 @@
 from __future__ import annotations
 
 import csv
-from enum import Enum
+import shutil
 from pathlib import Path
 
-from backend.core.config import settings
+from backend.core.paths import PROJECT_FILES_DIR
+from backend.core.types import SourceType
 
 # File storage is intentionally separated from DB metadata so we can swap local disk with
 # S3/object storage later by changing only this module, not every caller.
 
-
-class SourceType(str, Enum):
-    """Supported source file types for ingestion."""
-
-    PDF = "pdf"
-    IFC = "ifc"
-    CSV = "csv"
+_PROJECT_FILES_SUBDIR = "files"
+_FILE_TYPE_DETECTION_SAMPLE_BYTES = 4096
+_TEXT_ENCODING = "utf-8"
+_CSV_SNIFFER_DELIMITERS = ",;\t|"
+_IFC_MAGIC = "ISO-10303-21"
 
 
 def _validate_filename(filename: str) -> str:
@@ -55,16 +54,16 @@ def _project_files_dir(project_id: int | str) -> Path:
     Side effects:
         None.
     """
-    return settings.PROJECT_FILES_DIR / str(project_id) / "files"
+    return PROJECT_FILES_DIR / str(project_id) / _PROJECT_FILES_SUBDIR
 
 
-def save_file(project_id: int | str, filename: str, content: bytes | bytearray | memoryview | str) -> Path:
+def save_file(project_id: int | str, filename: str, content: bytes) -> Path:
     """Persist an uploaded file to local project storage.
 
     Parameters:
         project_id: Parent project identifier.
         filename: Output filename.
-        content: File content as bytes-like object or text.
+        content: File content in bytes.
 
     Returns:
         The saved file path.
@@ -76,13 +75,12 @@ def save_file(project_id: int | str, filename: str, content: bytes | bytearray |
     output_dir = _project_files_dir(project_id)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    if isinstance(content, str):
-        payload = content.encode("utf-8")
-    else:
-        payload = bytes(content)
+    if not isinstance(content, bytes):
+        msg = "content must be bytes."
+        raise TypeError(msg)
 
     output_path = output_dir / safe_filename
-    output_path.write_bytes(payload)
+    output_path.write_bytes(content)
     return output_path
 
 
@@ -138,8 +136,24 @@ def delete_file(project_id: int | str, filename: str) -> None:
     Side effects:
         Removes a file from disk.
     """
-    file_path = get_file_path(project_id, filename)
-    file_path.unlink()
+    safe_filename = _validate_filename(filename)
+    file_path = _project_files_dir(project_id) / safe_filename
+    file_path.unlink(missing_ok=True)
+
+
+def delete_project(project_id: int | str) -> None:
+    """Delete all storage content for one project.
+
+    Parameters:
+        project_id: Target project identifier.
+
+    Returns:
+        None.
+
+    Side effects:
+        Removes the entire on-disk project folder recursively when present.
+    """
+    shutil.rmtree(PROJECT_FILES_DIR / str(project_id), ignore_errors=True)
 
 
 def detect_file_type(path: str | Path) -> SourceType:
@@ -149,7 +163,7 @@ def detect_file_type(path: str | Path) -> SourceType:
         path: File path to inspect.
 
     Returns:
-        Detected source type enum (PDF/IFC/CSV).
+        Detected source type enum (PDF/IFC/CSV/UNKNOWN).
 
     Side effects:
         Reads a small content sample from disk.
@@ -159,13 +173,13 @@ def detect_file_type(path: str | Path) -> SourceType:
         msg = f"File not found: {file_path}"
         raise FileNotFoundError(msg)
 
-    sample = file_path.read_bytes()[:4096]
+    sample = file_path.read_bytes()[:_FILE_TYPE_DETECTION_SAMPLE_BYTES]
     suffix = file_path.suffix.lower()
-    upper_text_sample = sample.decode("utf-8", errors="ignore").upper()
+    upper_text_sample = sample.decode(_TEXT_ENCODING, errors="ignore").upper()
 
     if sample.startswith(b"%PDF-"):
         return SourceType.PDF
-    if "ISO-10303-21" in upper_text_sample:
+    if _IFC_MAGIC in upper_text_sample:
         return SourceType.IFC
 
     if suffix == ".pdf":
@@ -175,13 +189,11 @@ def detect_file_type(path: str | Path) -> SourceType:
     if suffix == ".csv":
         return SourceType.CSV
 
-    decoded = sample.decode("utf-8", errors="ignore")
+    decoded = sample.decode(_TEXT_ENCODING, errors="ignore")
     try:
-        csv.Sniffer().sniff(decoded, delimiters=",;\t|")
+        csv.Sniffer().sniff(decoded, delimiters=_CSV_SNIFFER_DELIMITERS)
         return SourceType.CSV
     except csv.Error:
         pass
 
-    msg = f"Unable to detect source type for: {file_path}"
-    raise ValueError(msg)
-
+    return SourceType.UNKNOWN

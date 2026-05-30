@@ -3,53 +3,42 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from typing import Annotated
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-_CURRENT_FILE = Path(__file__).resolve()  # Current file anchor keeps path derivation stable across execution contexts.
-_BACKEND_DIR = _CURRENT_FILE.parents[1]  # Backend directory anchor supports backend-local .env fallback loading.
-_REPO_ROOT = _CURRENT_FILE.parents[2]  # Repository root anchor ensures shared paths resolve from one canonical base.
-_DATA_DIR = _REPO_ROOT / "data"  # Data directory anchor centralizes all persisted runtime artifacts.
-_PROJECT_FILES_DIR = _DATA_DIR / "projects"  # Project files directory anchor standardizes upload/read locations.
-_DEFAULT_DB_PATH = _DATA_DIR / "building_intelligence.sqlite3"  # Default DB file anchor sets predictable SQLite location.
+from backend.core.embedding_constants import DEFAULT_EMBEDDING_MODEL
+from backend.core.paths import REPO_ROOT
 
 
 class Settings(BaseSettings):
     """Application settings loaded from environment variables and .env files."""
 
     model_config = SettingsConfigDict(
-        env_file=(_REPO_ROOT / ".env", _BACKEND_DIR / ".env"),  # Load env from repo/backend to keep local runs consistent.
-        env_file_encoding="utf-8",  # Keep UTF-8 so international paths and values are parsed safely.
-        case_sensitive=False,  # Allow flexible env var casing across shells/CI systems.
-        extra="ignore",  # Ignore unknown env vars to avoid startup failures from unrelated machine config.
+        env_file=(REPO_ROOT / ".env", REPO_ROOT / "backend" / ".env"),
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
     )
 
-    REPO_ROOT: Path = _REPO_ROOT  # Repository root path drives deterministic relative path resolution across modules.
-    DATA_DIR: Path = _DATA_DIR  # Data root centralizes sample/input/output storage under one controlled location.
-    PROJECT_FILES_DIR: Path = _PROJECT_FILES_DIR  # Building/project files directory controls where ingested assets are stored/read.
-    DB_PATH: Path = _DEFAULT_DB_PATH  # SQLite file path defines persistence location for metadata, chunks, and vectors.
+    GROQ_API_KEY: str = ""
+    GROQ_MODEL: str = "llama-3.1-8b-instant"
+    EMBEDDING_MODEL: str = DEFAULT_EMBEDDING_MODEL
 
-    GROQ_API_KEY: str = ""  # Groq API credential enables LLM calls; empty disables remote generation until configured.
-    GROQ_MODEL: str = "llama-3.1-8b-instant"  # LLM identifier sets response quality/cost/latency characteristics.
-    EMBEDDING_MODEL: str = "all-MiniLM-L6-v2"  # Embedding model controls semantic retrieval quality and index compatibility.
-    EMBEDDING_DIM: int = 384  # Embedding vector size must match the selected model to keep vector search valid.
+    OCR_QUALITY_THRESHOLD: float = 0.6
+    OCR_DPI: int = 300
+    OCR_LANG: str = "eng+fra"
 
-    OCR_QUALITY_THRESHOLD: float = 0.6  # OCR quality cut-off decides when low-confidence extraction needs fallback/review.
-    OCR_DPI: int = 300  # Rasterization DPI balances OCR accuracy against CPU time and memory usage.
-    OCR_LANG: str = "eng+fra"  # OCR language pack list affects text recognition quality on multilingual reports.
-
-    CHUNK_SIZE: int = 800  # Chunk size tunes context granularity; larger chunks keep context but reduce retrieval precision.
-    CHUNK_OVERLAP: int = 120  # Chunk overlap preserves context continuity between adjacent chunks for better recall.
+    CHUNK_SIZE: int = 800
+    CHUNK_OVERLAP: int = 120
 
     CORS_ORIGINS: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["http://localhost:5173"]
-    )  # Allowed frontend origins gate browser access and protect APIs from unwanted cross-origin calls.
-    API_HOST: str = "0.0.0.0"  # API bind host controls network exposure (local only vs LAN/container accessible).
-    API_PORT: int = 8000  # API port defines where clients, docs, and health checks reach the backend service.
-    LOG_LEVEL: str = "INFO"  # Logging verbosity controls observability depth and runtime noise level.
+    )
+    API_HOST: str = "0.0.0.0"
+    API_PORT: int = 8000
+    LOG_LEVEL: str = "INFO"
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
@@ -68,13 +57,4 @@ class Settings(BaseSettings):
             return [origin.strip() for origin in candidate.split(",") if origin.strip()]
         return value
 
-    @model_validator(mode="after")
-    def _validate_chunk_settings(self) -> Settings:
-        """Ensure chunk overlap remains strictly lower than chunk size."""
-        if self.CHUNK_OVERLAP >= self.CHUNK_SIZE:
-            msg = "CHUNK_OVERLAP must be strictly lower than CHUNK_SIZE."
-            raise ValueError(msg)
-        return self
-
-
-settings = Settings()  # Singleton settings instance gives every module one validated, centralized configuration object.
+settings = Settings()

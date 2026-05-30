@@ -1,4 +1,4 @@
-"""PDF connector with OCR fallback and normalized defect detection.
+"""PDF connector with OCR fallback and neutral chunk extraction.
 
 Example:
     ```python
@@ -11,10 +11,10 @@ Example:
 
 from __future__ import annotations
 
-import re
-import unicodedata
+import logging
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import fitz
 import pytesseract
@@ -22,7 +22,10 @@ from chonkie import TokenChunker
 from PIL import Image
 
 from backend.core.config import settings
+from backend.core.types import SourceType
 from backend.pipeline.connectors.base import Chunk, ExtractionResult, FileConnector, ValidationReport
+
+logger = logging.getLogger(__name__)
 
 
 class PDFConnector(FileConnector):
@@ -32,25 +35,16 @@ class PDFConnector(FileConnector):
     text quality is below the configured threshold.
     """
 
-    source_type = "pdf"
-
-    _DEFECT_ALIAS_MAP: dict[str, tuple[str, ...]] = {
-        "fissure": ("fissure", "crack", "lezard", "lezarde", "scheur"),
-        "corrosion": ("corrosion", "rouille", "rust", "roest"),
-        "humidite": ("humidite", "infiltration", "moisissure", "moisture", "mold", "schimmel"),
-        "spalling": ("spalling", "ecaillage", "delaminage", "delamination"),
-        "deformation": ("deformation", "tassement", "affaissement", "settlement", "vervorming"),
-    }
+    source_type = SourceType.PDF
 
     def __init__(self, file_path: str | Path) -> None:
         """Initialize connector with a target PDF path."""
         super().__init__(file_path=file_path)
-        self._defect_patterns = self._compile_defect_patterns()
-        self._chunker = TokenChunker(
-            tokenizer="character",
-            chunk_size=settings.CHUNK_SIZE,
-            chunk_overlap=settings.CHUNK_OVERLAP,
-        )
+        if not self.source_id:
+            msg = "source_id must be initialized by FileConnector."
+            raise ValueError(msg)
+        self.ingestion_id = uuid4().hex
+        self._chunker = self._build_chunker()
 
     def extract(self) -> dict[str, Any]:
         """Extract text page by page with OCR fallback for low-quality pages.
@@ -139,7 +133,7 @@ class PDFConnector(FileConnector):
             raw: Payload produced by `extract`.
 
         Returns:
-            List of chunk objects enriched with page-level metadata.
+            List of chunk objects enriched with extraction metadata.
         """
         chunks: list[Chunk] = []
         chunk_index = 0
@@ -147,11 +141,12 @@ class PDFConnector(FileConnector):
         for page_payload in raw.get("pages", []):
             text = str(page_payload.get("text", ""))
             page_chunks = self._chunk_with_chonkie(text)
-            for chunk_text in page_chunks:
+            for page_chunk_index, chunk_text in enumerate(page_chunks):
                 metadata = {
                     "page": int(page_payload.get("page", 0)),
                     "chunk_index": chunk_index,
-                    "defects": self._detect_defects(chunk_text),
+                    "page_chunk_index": page_chunk_index,
+                    "ingestion_id": self.ingestion_id,
                     "ocr_fallback": bool(page_payload.get("ocr_fallback", False)),
                     "quality_score": float(page_payload.get("quality_score", 0.0)),
                 }
@@ -183,7 +178,8 @@ class PDFConnector(FileConnector):
             pixmap = page.get_pixmap(dpi=settings.OCR_DPI)
             image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
             return pytesseract.image_to_string(image, lang=settings.OCR_LANG)
-        except Exception:
+        except Exception as exc:
+            logger.exception("OCR extraction failed for %s: %s", self.file_path, exc)
             return ""
 
     @staticmethod
@@ -198,31 +194,6 @@ class PDFConnector(FileConnector):
         printable_count = sum(1 for char in non_space_chars if char.isprintable())
         return printable_count / len(non_space_chars)
 
-    @staticmethod
-    def _normalize_text(text: str) -> str:
-        """Normalize text for accent-insensitive defect matching."""
-        base = unicodedata.normalize("NFKD", text.lower())
-        return "".join(char for char in base if not unicodedata.combining(char))
-
-    @classmethod
-    def _compile_defect_patterns(cls) -> list[tuple[str, re.Pattern[str]]]:
-        """Compile regex patterns for canonical defect labels."""
-        compiled: list[tuple[str, re.Pattern[str]]] = []
-        for canonical_label, aliases in cls._DEFECT_ALIAS_MAP.items():
-            normalized_aliases = [re.escape(cls._normalize_text(alias)) for alias in aliases]
-            pattern = re.compile(r"\b(?:" + "|".join(normalized_aliases) + r")\b")
-            compiled.append((canonical_label, pattern))
-        return compiled
-
-    def _detect_defects(self, chunk_text: str) -> list[str]:
-        """Detect normalized defect labels from chunk text."""
-        normalized_text = self._normalize_text(chunk_text)
-        matches: list[str] = []
-        for canonical_label, pattern in self._defect_patterns:
-            if pattern.search(normalized_text):
-                matches.append(canonical_label)
-        return matches
-
     def _chunk_with_chonkie(self, text: str) -> list[str]:
         """Split text into overlapping chunks using Chonkie TokenChunker.
 
@@ -234,3 +205,35 @@ class PDFConnector(FileConnector):
         if not cleaned:
             return []
         return [chunk.text.strip() for chunk in self._chunker.chunk(cleaned) if chunk.text.strip()]
+
+    @staticmethod
+    def _build_chunker() -> TokenChunker:
+        """Build a Chonkie chunker and fallback safely if tokenizer argument is unsupported."""
+        chunk_size = max(int(settings.CHUNK_SIZE), 1)
+        chunk_overlap = int(settings.CHUNK_OVERLAP)
+        if chunk_overlap < 0:
+            chunk_overlap = 0
+        if chunk_overlap >= chunk_size:
+            logger.warning(
+                "CHUNK_OVERLAP (%s) >= CHUNK_SIZE (%s). Clamping overlap to %s.",
+                chunk_overlap,
+                chunk_size,
+                chunk_size - 1,
+            )
+            chunk_overlap = chunk_size - 1
+
+        try:
+            return TokenChunker(
+                tokenizer="character",
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+            )
+        except Exception as exc:
+            logger.warning(
+                "TokenChunker tokenizer='character' unsupported (%s). Falling back to default tokenizer.",
+                exc,
+            )
+            return TokenChunker(
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+            )

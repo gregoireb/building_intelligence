@@ -1,4 +1,4 @@
-"""Unit tests for the PDF connector extraction and defect detection flow."""
+"""Unit tests for the PDF connector extraction flow."""
 
 from __future__ import annotations
 
@@ -19,8 +19,8 @@ def _build_text_pdf(path: Path, text: str) -> None:
     document.close()
 
 
-def test_pdf_connector_produces_chunks_and_detects_defects(tmp_path: Path) -> None:
-    """Connector should extract text chunks and map defect aliases to canonical labels."""
+def test_pdf_connector_produces_chunks_with_neutral_metadata(tmp_path: Path) -> None:
+    """Connector should extract chunks with neutral extraction metadata only."""
     pdf_path = tmp_path / "inspection.pdf"
     content = (
         "Visual check reports a crack with rust and infiltration. "
@@ -35,18 +35,16 @@ def test_pdf_connector_produces_chunks_and_detects_defects(tmp_path: Path) -> No
     assert result.validation.is_valid
     assert result.chunks
 
-    defects = {
-        defect
-        for chunk in result.chunks
-        for defect in chunk.metadata.get("defects", [])
-    }
-    assert {"fissure", "corrosion", "humidite", "spalling", "deformation"}.issubset(defects)
-
     first_metadata = result.chunks[0].metadata
     assert "page" in first_metadata
     assert "chunk_index" in first_metadata
+    assert "page_chunk_index" in first_metadata
+    assert "ingestion_id" in first_metadata
     assert "ocr_fallback" in first_metadata
     assert "quality_score" in first_metadata
+    assert "defects" not in first_metadata
+    assert isinstance(first_metadata["ingestion_id"], str)
+    assert first_metadata["ingestion_id"]
 
 
 def test_pdf_connector_uses_ocr_fallback_when_threshold_forced(tmp_path: Path, monkeypatch) -> None:

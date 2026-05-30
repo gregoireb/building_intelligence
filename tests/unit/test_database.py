@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from backend.core.config import settings
+from backend.core.embedding_constants import embedding_dimension_for_model
 from backend.db.database import (
     TABLE_NAMES,
     create_carbon_report,
@@ -89,11 +90,12 @@ def test_insert_and_read_helpers(connection) -> None:
     assert chunks[0]["id"] == chunk_id
     assert chunks[0]["metadata"]["page"] == 2
 
-    embedding = [0.01] * settings.EMBEDDING_DIM
+    embedding_dim = embedding_dimension_for_model(settings.EMBEDDING_MODEL)
+    embedding = [0.01] * embedding_dim
     upsert_chunk_embedding(connection, chunk_id, embedding)
     raw_embedding = get_chunk_embedding(connection, chunk_id)
     assert raw_embedding is not None
-    assert len(raw_embedding) == settings.EMBEDDING_DIM * 4
+    assert len(raw_embedding) == embedding_dim * 4
 
     message_id = create_chat_message(
         connection=connection,
@@ -147,4 +149,3 @@ def test_embedding_dimension_validation(connection) -> None:
 
     with pytest.raises(ValueError):
         upsert_chunk_embedding(connection, chunk_id, [0.1, 0.2, 0.3])
-
