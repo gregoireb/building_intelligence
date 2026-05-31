@@ -1,17 +1,8 @@
 import { createBrowserRouter, Navigate } from 'react-router-dom'
 
 import { Layout } from './components/layout/Layout'
-
-function ProjectsPage(): JSX.Element {
-  return (
-    <section>
-      <h2 className="text-2xl font-semibold text-ink">Projects</h2>
-      <p className="mt-2 text-sm text-slate-600">
-        Project list and creation flow will be implemented in the next ticket.
-      </p>
-    </section>
-  )
-}
+import { ProjectDetail } from './pages/ProjectDetail'
+import { Projects } from './pages/Projects'
 
 function ChatPage(): JSX.Element {
   return (
@@ -40,7 +31,8 @@ export const appRouter = createBrowserRouter([
     path: '/',
     element: <Layout />,
     children: [
-      { index: true, element: <ProjectsPage /> },
+      { index: true, element: <Projects /> },
+      { path: 'projects/:projectId', element: <ProjectDetail /> },
       { path: 'chat', element: <ChatPage /> },
       { path: 'carbon', element: <CarbonPage /> },
       { path: '*', element: <Navigate to="/" replace /> },

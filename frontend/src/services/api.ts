@@ -53,6 +53,10 @@ export async function getFileStatus(projectId: number, fileId: number): Promise<
   return data
 }
 
+export async function deleteFile(projectId: number, fileId: number): Promise<void> {
+  await api.delete(`/api/v1/projects/${projectId}/files/${fileId}`)
+}
+
 export async function sendMessage(projectId: number, question: string): Promise<ChatResponse> {
   const { data } = await api.post<ChatResponse>(`/api/v1/projects/${projectId}/chat`, { question })
   return data
