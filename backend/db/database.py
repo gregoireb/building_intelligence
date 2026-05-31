@@ -68,6 +68,11 @@ def get_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
     return connection
 
 
+def get_db_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
+    """Compatibility helper used by API routes for short-lived DB connections."""
+    return get_connection(db_path=db_path)
+
+
 def init_db(connection: sqlite3.Connection | None = None) -> None:
     """Create all required tables and indexes when absent.
 
@@ -233,6 +238,27 @@ def get_project(connection: sqlite3.Connection, project_id: int) -> dict[str, An
     return _row_to_dict(row) if row else None
 
 
+def get_project_with_file_count(connection: sqlite3.Connection, project_id: int) -> dict[str, Any] | None:
+    """Read one project by id with aggregated linked file count."""
+    row = connection.execute(
+        """
+        SELECT
+            p.id,
+            p.name,
+            p.description,
+            p.address,
+            p.created_at,
+            COUNT(f.id) AS file_count
+        FROM projects p
+        LEFT JOIN files f ON f.project_id = p.id
+        WHERE p.id = ?
+        GROUP BY p.id
+        """,
+        (project_id,),
+    ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
 def list_projects(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     """Read all projects.
 
@@ -246,7 +272,19 @@ def list_projects(connection: sqlite3.Connection) -> list[dict[str, Any]]:
         Executes a SELECT query.
     """
     rows = connection.execute(
-        "SELECT id, name, description, address, created_at FROM projects ORDER BY id DESC"
+        """
+        SELECT
+            p.id,
+            p.name,
+            p.description,
+            p.address,
+            p.created_at,
+            COUNT(f.id) AS file_count
+        FROM projects p
+        LEFT JOIN files f ON f.project_id = p.id
+        GROUP BY p.id
+        ORDER BY p.id DESC
+        """
     ).fetchall()
     return [_row_to_dict(row) for row in rows]
 

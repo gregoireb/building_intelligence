@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class ChatRequest(BaseModel):
@@ -28,6 +28,10 @@ class SourceChunk(BaseModel):
 class ChatResponse(BaseModel):
     """Answer returned by the chat system with route and source citations."""
 
+    model_config = ConfigDict(
+        json_encoders={datetime: lambda value: value.isoformat()},
+    )
+
     answer: str
     sources: list[SourceChunk]
     route_used: str = Field(description="Tool/route selected by the chat orchestration layer.")
@@ -36,6 +40,10 @@ class ChatResponse(BaseModel):
 
 class ChatMessage(BaseModel):
     """Stored chat history message returned by conversation history endpoints."""
+
+    model_config = ConfigDict(
+        json_encoders={datetime: lambda value: value.isoformat()},
+    )
 
     id: int
     role: str
