@@ -6,7 +6,9 @@ export default {
       colors: {
         ink: '#0f172a',
         mist: '#e2e8f0',
-        accent: '#0f766e',
+        accent: '#005ea8',
+        accentDark: '#004d89',
+        accentSoft: '#eaf2fb',
       },
     },
   },

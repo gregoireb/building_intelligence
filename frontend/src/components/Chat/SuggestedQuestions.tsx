@@ -17,7 +17,7 @@ export function SuggestedQuestions({ questions, onSelect }: SuggestedQuestionsPr
             key={question}
             type="button"
             onClick={() => onSelect(question)}
-            className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-left text-sm text-slate-700 transition hover:border-teal-200 hover:bg-teal-50"
+            className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-left text-sm text-slate-700 transition hover:border-blue-200 hover:bg-accentSoft"
           >
             {question}
           </button>

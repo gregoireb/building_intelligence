@@ -15,8 +15,8 @@ body,
 
 body {
   margin: 0;
-  font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-  background: linear-gradient(120deg, #f8fafc 0%, #ecfeff 100%);
+  font-family: Inter, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  background: #f5f5f5;
   color: #0f172a;
 }
 
@@ -26,5 +26,5 @@ a {
 }
 
 .panel {
-  @apply rounded-2xl border border-slate-200 bg-white/85 shadow-sm;
+  @apply rounded-2xl border border-slate-200 bg-white shadow-sm;
 }
