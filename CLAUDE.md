@@ -40,6 +40,7 @@ If Streamlit is needed as a fallback UI, it lives in `backend/app_streamlit.py` 
 - **Database:** SQLite (`backend/db/database.py`). Vector search via `sqlite-vec`.
 - **Embeddings:** `sentence-transformers` — model `all-MiniLM-L6-v2` (384 dims)
 - **LLM:** Groq via `groq` SDK. Model: `llama-3.1-8b-instant` (free tier, no credit card required).
+- **Agent orchestration:** LangGraph `create_react_agent` with tool-calling (`vector_search`, `sql_query`, `carbon_summary`).
 - **BIM parsing:** `ifcopenshell`
 - **PDF parsing:** `pymupdf` + `pytesseract` fallback for scanned PDFs
 
@@ -88,7 +89,7 @@ GET  /api/v1/query/suggestions  — example questions for a building
 |--------|-----------|--------|
 | Inspection PDFs (synthetic) | `PDFConnector` | to implement |
 | IFC/BIM files (open source) | `IFCConnector` | to implement |
-| GHSL EU building stock CSV | `GHSLConnector` | to implement |
+| geoportail.lu WFS | `GeoportailConnector` | to implement |
 
 Future sources (documented, not implemented): IoT/MQTT, BMS logs, Copernicus satellite, ADEME carbon API.
 
@@ -97,7 +98,7 @@ Future sources (documented, not implemented): IoT/MQTT, BMS logs, Copernicus sat
 ## Key domain concepts
 
 - **Chunk:** atomic text unit stored in SQLite, embedded as a vector. Source-agnostic.
-- **Building:** cross-source anchor. PDFs, IFC files, and CSV rows are all linked to a `building_id`.
+- **Building:** cross-source anchor. PDFs, IFC files, and API enrichments are linked to a `building_id`.
 - **Carbon report:** per-material embodied carbon estimate (A1-A3 scope) using ICE Database v3 factors. CSRD indicator: ESRS E1-6.
 - **Defect taxonomy:** normalized labels — `fissure`, `corrosion`, `humidite`, `spalling`, `deformation`, `autre`.
 

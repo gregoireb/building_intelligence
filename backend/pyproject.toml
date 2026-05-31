@@ -7,6 +7,7 @@ dependencies = [
     # API
     "fastapi>=0.111.0",
     "uvicorn[standard]>=0.30.0",
+    "python-multipart>=0.0.9",
     "pydantic>=2.7.0",
     "pydantic-settings>=2.3.0",
     # Pipeline — documents
@@ -15,14 +16,16 @@ dependencies = [
     "pillow>=10.3.0",
     # Pipeline — BIM
     "ifcopenshell>=0.8.0",
-    # Pipeline — data
-    "pandas>=2.2.0",
     # Embeddings
+    "torch>=2.2.0",
     "sentence-transformers>=3.0.0",
     # LLM
     # DB
     "sqlite-vec>=0.1.0",
     "groq>=1.4.0",
+    "chonkie>=1.6.7",
+    "langgraph>=1.2.2",
+    "langchain-core>=0.3.0",
 ]
 
 [project.optional-dependencies]
@@ -39,3 +42,11 @@ target-version = "py312"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

@@ -1,0 +1,95 @@
+import { useMemo } from 'react'
+import { useQuery } from '@tanstack/react-query'
+
+import { getCarbonSummary, getFiles } from '../../services/api'
+import type { CarbonRow } from '../../types'
+import { CarbonChart } from './CarbonChart'
+
+interface CarbonDashboardProps {
+  projectId: number
+}
+
+function aggregateByMaterial(rows: CarbonRow[]): CarbonRow[] {
+  const grouped = new Map<string, CarbonRow>()
+  for (const row of rows) {
+    const key = row.material.trim() || 'unknown'
+    const previous = grouped.get(key)
+    if (previous) {
+      grouped.set(key, {
+        ...previous,
+        volume_m3: previous.volume_m3 + row.volume_m3,
+        carbon_kgco2e: previous.carbon_kgco2e + row.carbon_kgco2e,
+      })
+    } else {
+      grouped.set(key, { ...row, material: key })
+    }
+  }
+  return [...grouped.values()].sort((left, right) => right.carbon_kgco2e - left.carbon_kgco2e)
+}
+
+export function CarbonDashboard({ projectId }: CarbonDashboardProps): JSX.Element {
+  const filesQuery = useQuery({
+    queryKey: ['project-files-carbon', projectId],
+    queryFn: () => getFiles(projectId),
+  })
+
+  const carbonQuery = useQuery({
+    queryKey: ['carbon-summary', projectId],
+    queryFn: () => getCarbonSummary(projectId),
+    enabled: Boolean(filesQuery.data?.some((file) => file.file_type.toLowerCase() === 'ifc')),
+  })
+
+  const hasIfcFile = (filesQuery.data ?? []).some((file) => file.file_type.toLowerCase() === 'ifc')
+  const materialRows = useMemo(() => aggregateByMaterial(carbonQuery.data?.rows ?? []), [carbonQuery.data?.rows])
+  const topMaterial = materialRows[0]?.material ?? 'n/a'
+  const totalKg = carbonQuery.data?.total_kgco2e ?? 0
+  const totalTonnes = totalKg / 1000
+  const ifcElementsCount = carbonQuery.data?.rows.length ?? 0
+
+  if (filesQuery.isLoading) {
+    return <p className="text-sm text-slate-600">Loading carbon context...</p>
+  }
+
+  if (!hasIfcFile) {
+    return (
+      <div className="panel p-6 text-sm text-slate-600">
+        Uploadez un fichier IFC pour voir le bilan carbone.
+      </div>
+    )
+  }
+
+  if (carbonQuery.isLoading) {
+    return <p className="text-sm text-slate-600">Calculating embodied carbon summary...</p>
+  }
+
+  return (
+    <section className="space-y-4">
+      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+        <div className="panel p-4">
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Total kgCO2e</p>
+          <p className="mt-2 text-2xl font-bold text-ink">{totalKg.toFixed(2)}</p>
+        </div>
+        <div className="panel p-4">
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Total tonnes CO2e</p>
+          <p className="mt-2 text-2xl font-bold text-ink">{totalTonnes.toFixed(3)}</p>
+        </div>
+        <div className="panel p-4">
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Top material</p>
+          <p className="mt-2 text-2xl font-bold text-ink">{topMaterial}</p>
+        </div>
+        <div className="panel p-4">
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">IFC elements analyzed</p>
+          <p className="mt-2 text-2xl font-bold text-ink">{ifcElementsCount}</p>
+        </div>
+      </div>
+
+      <CarbonChart rows={materialRows} />
+
+      {/* Mandatory transparency note: carbon estimates are indicative and not certifiable without EPDs. */}
+      <div className="panel border-l-4 border-amber-400 bg-amber-50 p-4 text-sm text-amber-900">
+        ⚠️ Estimation indicative basée sur les facteurs génériques ICE Database v3. Non certifiable sans DEP
+        fournisseurs. Indicateur ESRS E1-6. Scope couvert : A1-A3 (production matériaux).
+      </div>
+    </section>
+  )
+}

@@ -1,0 +1,67 @@
+"""Centralized application settings for the Building Intelligence backend."""
+
+from __future__ import annotations
+
+import json
+from typing import Annotated
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from backend.core.embedding_constants import DEFAULT_EMBEDDING_MODEL
+from backend.core.paths import REPO_ROOT
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment variables and .env files."""
+
+    model_config = SettingsConfigDict(
+        env_file=(REPO_ROOT / ".env", REPO_ROOT / "backend" / ".env"),
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    GROQ_API_KEY: str = ""
+    GROQ_MODEL: str = "llama-3.1-8b-instant"
+    AGENT_RECURSION_LIMIT: int = 25
+    EMBEDDING_MODEL: str = DEFAULT_EMBEDDING_MODEL
+    EMBEDDING_BATCH_SIZE: int = 32
+    PIPELINE_TIMEOUT_SECONDS: int = 60
+
+    OCR_QUALITY_THRESHOLD: float = 0.6
+    OCR_DPI: int = 300
+    OCR_LANG: str = "eng+fra"
+
+    CHUNK_SIZE: int = 800
+    CHUNK_OVERLAP: int = 120
+
+    CORS_ORIGINS: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["http://localhost:5173"]
+    )
+    API_HOST: str = "0.0.0.0"
+    API_PORT: int = 8000
+    LOG_LEVEL: str = "INFO"
+    GEOPORTAIL_WFS_URL: str = "https://map.geoportail.lu/geowebcache/service/wfs"
+    GEOPORTAIL_WFS_TYPENAME: str = "cadastre:batiments"
+    GEOPORTAIL_TIMEOUT_SECONDS: int = 20
+    GEOPORTAIL_MAX_FEATURES: int = 5
+
+    @field_validator("CORS_ORIGINS", mode="before")
+    @classmethod
+    def _parse_cors_origins(cls, value: object) -> list[str] | object:
+        """Accept JSON array or comma-separated origins from env vars."""
+        if isinstance(value, str):
+            candidate = value.strip()
+            if not candidate:
+                return []
+            if candidate.startswith("["):
+                loaded = json.loads(candidate)
+                if not isinstance(loaded, list):
+                    msg = "CORS_ORIGINS JSON value must be a list."
+                    raise ValueError(msg)
+                return [str(origin).strip() for origin in loaded if str(origin).strip()]
+            return [origin.strip() for origin in candidate.split(",") if origin.strip()]
+        return value
+
+settings = Settings()
