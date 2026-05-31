@@ -53,7 +53,7 @@ class _GroqToolCallingModel:
             model=self._model_name,
             messages=payload,
             tools=self._tools or None,
-            tool_choice="auto" if self._tools else None,
+            tool_choice="auto" if self._tools else "none",
             temperature=0,
         )
         message = completion.choices[0].message
@@ -74,7 +74,14 @@ class _GroqToolCallingModel:
             )
         return AIMessage(content=message.content or "", tool_calls=tool_calls)
 
-    __call__ = invoke
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Support both direct invoke-style calls and LangGraph dynamic model resolution."""
+        if len(args) >= 2:
+            # LangGraph dynamic model path: callable(state, runtime) -> runnable/model.
+            return self
+        if len(args) == 1:
+            return self.invoke(args[0], kwargs.get("config"))
+        return self
 
 
 def run_chat_graph(conn: sqlite3.Connection, project_id: int, question: str) -> dict[str, Any]:
@@ -82,11 +89,19 @@ def run_chat_graph(conn: sqlite3.Connection, project_id: int, question: str) -> 
     _validate_connection(conn)
 
     tools = _build_tools(conn, project_id)
-    agent = create_react_agent(
-        _get_model(),
-        tools,
-        state_modifier=AGENT_SYSTEM_PROMPT,
-    )
+    try:
+        # LangGraph 1.x uses state_modifier; some installed variants still expect prompt.
+        agent = create_react_agent(
+            _get_model(),
+            tools,
+            state_modifier=AGENT_SYSTEM_PROMPT,
+        )
+    except TypeError:
+        agent = create_react_agent(
+            _get_model(),
+            tools,
+            prompt=AGENT_SYSTEM_PROMPT,
+        )
     agent_input = {"messages": [{"role": "user", "content": f"project_id={project_id}\nquestion={question}"}]}
     result = agent.invoke(agent_input, {"recursion_limit": int(settings.AGENT_RECURSION_LIMIT)})
 
@@ -127,11 +142,178 @@ def run_chat_graph(conn: sqlite3.Connection, project_id: int, question: str) -> 
     else:
         route = "multi_tool"
 
-    return {
+    output = {
         "route": route,
         "response": response,
         "sources": deduped_sources,
     }
+    return _apply_grounded_response_guard(conn, project_id, question, output)
+
+
+def _apply_grounded_response_guard(
+    conn: sqlite3.Connection,
+    project_id: int,
+    question: str,
+    output: dict[str, Any],
+) -> dict[str, Any]:
+    """Use a generic fallback when the initial answer is ungrounded or lacks sources."""
+    answer = str(output.get("response") or "").strip()
+    sources = output.get("sources")
+    has_sources = isinstance(sources, list) and len(sources) > 0
+    if answer and has_sources and not _looks_hallucinated(answer):
+        return output
+    return _build_grounded_fallback_answer(conn, project_id, question)
+
+
+def _looks_hallucinated(answer: str) -> bool:
+    answer_lc = answer.lower()
+    return any(
+        marker in answer_lc
+        for marker in (
+            "api.example.com",
+            "your_api_key",
+            "hypothetical example",
+            "google cloud",
+            "document ai",
+            "wikipedia",
+            "i'm not able to access",
+            "i need more information",
+        )
+    )
+
+
+def _build_grounded_fallback_answer(conn: sqlite3.Connection, project_id: int, question: str) -> dict[str, Any]:
+    rows = _retrieve_project_chunks_for_question(conn, project_id, question, limit=8)
+    if not rows:
+        return {
+            "route": "grounded_fallback",
+            "response": "I could not find enough project data to answer this question confidently.",
+            "sources": [],
+        }
+
+    context_blocks: list[str] = []
+    source_refs: list[dict[str, Any]] = []
+    for row in rows:
+        chunk_id = int(row["id"])
+        source_refs.append({"type": "chunk", "id": chunk_id})
+        text = str(row["text"]).strip()
+        if text:
+            context_blocks.append(f"[chunk {chunk_id}] {text}")
+
+    facts = _project_grounding_facts(conn, project_id)
+    prompt = (
+        "You are answering a construction project question.\n"
+        "Use only the provided chunk context.\n"
+        "Use structured facts when available.\n"
+        "If context is insufficient, say so clearly.\n"
+        "Do not invent APIs, tools, URLs, or external references.\n"
+        "Keep the answer concise and factual.\n\n"
+        f"Question: {question}\n\n"
+        f"Structured facts:\n{facts}\n\n"
+        "Context:\n"
+        + "\n\n".join(context_blocks)
+    )
+    completion = _get_model()._client.chat.completions.create(
+        model=settings.GROQ_MODEL,
+        messages=[
+            {"role": "system", "content": "Answer strictly from context."},
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0,
+        tool_choice="none",
+    )
+    grounded_answer = (completion.choices[0].message.content or "").strip()
+    if not grounded_answer:
+        grounded_answer = "I could not derive a reliable answer from the available project context."
+
+    deduped_sources: list[dict[str, Any]] = []
+    seen = set()
+    for item in source_refs:
+        key = json.dumps(item, sort_keys=True, ensure_ascii=False)
+        if key not in seen:
+            seen.add(key)
+            deduped_sources.append(item)
+
+    return {
+        "route": "grounded_fallback",
+        "response": grounded_answer,
+        "sources": deduped_sources,
+    }
+
+
+def _project_grounding_facts(conn: sqlite3.Connection, project_id: int) -> str:
+    """Build lightweight structured facts from project chunk metadata."""
+    rows = conn.execute(
+        """
+        SELECT metadata
+        FROM chunks
+        WHERE project_id = ? AND source_type = 'ifc'
+        """,
+        (project_id,),
+    ).fetchall()
+    material_volume: dict[str, float] = {}
+    total_volume = 0.0
+    for row in rows:
+        try:
+            metadata = json.loads(str(row["metadata"]))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(metadata, dict):
+            continue
+        volume = metadata.get("volume_m3")
+        materials = metadata.get("materials")
+        if not isinstance(volume, (int, float)):
+            continue
+        volume_value = float(volume)
+        total_volume += volume_value
+        if isinstance(materials, list) and materials:
+            for raw in materials:
+                label = str(raw).strip()
+                if not label:
+                    continue
+                key = label.lower()
+                material_volume[key] = material_volume.get(key, 0.0) + volume_value
+
+    if not material_volume:
+        return f"- total_ifc_volume_m3: {total_volume:.3f}\n- material_volume_m3: unavailable"
+
+    lines = [f"- total_ifc_volume_m3: {total_volume:.3f}", "- material_volume_m3:"]
+    for key, value in sorted(material_volume.items()):
+        lines.append(f"  - {key}: {value:.3f}")
+    return "\n".join(lines)
+
+
+def _retrieve_project_chunks_for_question(
+    conn: sqlite3.Connection,
+    project_id: int,
+    question: str,
+    limit: int = 8,
+) -> list[sqlite3.Row]:
+    query_embedding = embed_text(question)
+    try:
+        vector_blob = sqlite_vec.serialize_float32(query_embedding)
+        return conn.execute(
+            """
+            SELECT c.id, c.text, c.metadata, vec_distance_cosine(e.embedding, ?) AS distance
+            FROM chunk_embeddings e
+            JOIN chunks c ON c.id = e.chunk_id
+            WHERE c.project_id = ?
+            ORDER BY distance ASC
+            LIMIT ?
+            """,
+            (vector_blob, project_id, int(limit)),
+        ).fetchall()
+    except sqlite3.Error:
+        return conn.execute(
+            """
+            SELECT id, text, metadata
+            FROM chunks
+            WHERE project_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (project_id, int(limit)),
+        ).fetchall()
 
 
 @lru_cache(maxsize=1)

@@ -239,7 +239,8 @@ async def ingest_file(
         )
         chunk_count = len(db_chunk_ids)
         embedding_chunks = _build_chunks_for_embedding_storage(embedded, db_chunk_ids)
-        await asyncio.to_thread(store_embeddings, conn, embedding_chunks)
+        # Keep sqlite writes on the current thread; sqlite connections are thread-bound.
+        store_embeddings(conn, embedding_chunks)
         if source_type == SourceType.IFC:
             _insert_carbon_reports(conn, embedded, project_id=project_id, file_id=file_id)
         _rebuild_project_router(conn, project_id)

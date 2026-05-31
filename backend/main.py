@@ -12,18 +12,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.api.routes import carbon_router, chat_router, files_router, projects_router
 from backend.core.config import settings
 from backend.db.database import init_db
-from backend.rag.embedder import load_model
-
 logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize DB and warm embedding model once at startup."""
+    """Initialize DB at startup."""
     init_db()
-    try:
-        load_model()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Embedding model warmup skipped due to startup error: %s", exc)
     yield
 
 
