@@ -1,0 +1,73 @@
+export interface ProjectCreate {
+  name: string
+  description?: string | null
+  address?: string | null
+}
+
+export interface ProjectResponse {
+  id: number
+  name: string
+  description?: string | null
+  address?: string | null
+  created_at: string
+  file_count: number
+}
+
+export interface FileResponse {
+  id: number
+  project_id: number
+  filename: string
+  file_type: string
+  status: string
+  created_at: string
+}
+
+export interface PipelineStatus {
+  file_id: number
+  status: string
+  chunk_count: number
+  error_msg: string
+  run_at: string
+}
+
+export interface ChatRequest {
+  question: string
+}
+
+export interface SourceChunk {
+  text: string
+  source_type: string
+  source_id: string
+  page?: number | null
+  storey?: string | null
+  score?: number | null
+}
+
+export interface ChatResponse {
+  answer: string
+  sources: SourceChunk[]
+  route_used: string
+  created_at: string
+}
+
+export interface ChatMessage {
+  id: number
+  role: string
+  content: string
+  sources: SourceChunk[]
+  created_at: string
+}
+
+export interface CarbonRow {
+  material: string
+  volume_m3: number
+  carbon_kgco2e: number
+  factor_source: string
+}
+
+export interface CarbonSummary {
+  project_id: number
+  total_kgco2e: number
+  rows: CarbonRow[]
+  disclaimer: string
+}
