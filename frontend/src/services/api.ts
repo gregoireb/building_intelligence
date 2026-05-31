@@ -67,6 +67,13 @@ export async function getChatHistory(projectId: number): Promise<ChatMessage[]> 
   return data
 }
 
+export async function getSuggestions(projectId: number): Promise<string[]> {
+  const { data } = await api.get<string[]>('/api/v1/query/suggestions', {
+    params: { project_id: projectId },
+  })
+  return data
+}
+
 export async function clearChat(projectId: number): Promise<void> {
   await api.delete(`/api/v1/projects/${projectId}/chat`)
 }
