@@ -2,6 +2,8 @@ import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useParams } from 'react-router-dom'
 
+import { Chat } from '../components/Chat/Chat'
+import { CarbonDashboard } from '../components/CarbonDashboard/CarbonDashboard'
 import { FileList } from '../components/FileList/FileList'
 import { FileUpload } from '../components/FileList/FileUpload'
 import { getFileStatus, getFiles, getProject } from '../services/api'
@@ -104,12 +106,10 @@ export function ProjectDetail(): JSX.Element {
       )}
 
       {activeTab === 'chat' && (
-        <div className="panel p-6 text-sm text-slate-600">Chat UI will be added in ticket 17.</div>
+        <Chat projectId={projectId} />
       )}
       {activeTab === 'carbon' && (
-        <div className="panel p-6 text-sm text-slate-600">
-          Carbon dashboard UI will be added in ticket 18.
-        </div>
+        <CarbonDashboard projectId={projectId} />
       )}
     </section>
   )
