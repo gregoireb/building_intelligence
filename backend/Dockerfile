@@ -21,6 +21,8 @@ RUN uv sync --frozen --no-dev
 
 COPY backend /app/backend
 
+RUN mkdir -p /app/data/projects
+
 EXPOSE 8000
 
 ENV PYTHONPATH=/app
