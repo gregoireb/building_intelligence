@@ -57,6 +57,7 @@ Future sources (documented, not implemented): IoT sensors, BMS logs, Copernicus 
 | Package manager | uv |
 | Database | SQLite + sqlite-vec (vector search) |
 | Embeddings | sentence-transformers `all-MiniLM-L6-v2` |
+| Agentic orchestration | LangGraph |
 | BIM parsing | IfcOpenShell |
 | PDF parsing | PyMuPDF + Tesseract (OCR fallback) |
 | LLM | Groq — `llama-3.1-8b-instant` (free tier) |
@@ -113,6 +114,16 @@ POST /api/v1/query               RAG query (natural language)
 | Connector pattern | Adding a source = 1 class, no pipeline changes | Slightly more boilerplate per connector |
 | Synthetic PDFs | Fully public, reproducible demo | Less realistic than real inspection reports |
 | ICE Database v3 factors | Open, widely used | Generic — not certifiable without supplier EPDs |
+
+## Routing architecture trade-offs
+
+| Dimension | Custom router | LangGraph |
+|----------|---------------|-----------|
+| Routing logic | Keyword frequency | LLM decision |
+| Dependencies | None | `langgraph` |
+| Explainability | Low | High - graph is inspectable |
+| Industry alignment | Poor | Strong |
+| Complexity | Low | Medium |
 
 ## CSRD / Carbon module
 

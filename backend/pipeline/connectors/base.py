@@ -27,11 +27,21 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from enum import Enum
 from hashlib import sha1
 from pathlib import Path
 from typing import Any
 
 from backend.core.types import SourceType
+
+
+class ConnectorStatus(str, Enum):
+    """Canonical connector execution statuses."""
+
+    SUCCESS = "success"
+    PARTIAL = "partial"
+    INVALID = "invalid"
+    ERROR = "error"
 
 
 @dataclass(slots=True)
@@ -94,7 +104,7 @@ class ExtractionResult:
         error_message: Optional connector-level error details.
     """
 
-    status: str
+    status: ConnectorStatus
     chunks: list[Chunk] = field(default_factory=list)
     validation: ValidationReport = field(default_factory=lambda: ValidationReport(is_valid=True))
     error_message: str | None = None
@@ -157,18 +167,18 @@ class DataConnector(ABC):
             validation = self.validate(raw)
             chunks = self.to_chunks(raw)
             if validation.is_valid:
-                return ExtractionResult(status="success", chunks=chunks, validation=validation)
+                return ExtractionResult(status=ConnectorStatus.SUCCESS, chunks=chunks, validation=validation)
 
             if chunks:
                 return ExtractionResult(
-                    status="partial",
+                    status=ConnectorStatus.PARTIAL,
                     chunks=chunks,
                     validation=validation,
                     error_message="Validation failed.",
                 )
 
             return ExtractionResult(
-                status="invalid",
+                status=ConnectorStatus.INVALID,
                 chunks=[],
                 validation=validation,
                 error_message="Validation failed.",
@@ -176,7 +186,7 @@ class DataConnector(ABC):
         except Exception as exc:
             message = str(exc)
             return ExtractionResult(
-                status="error",
+                status=ConnectorStatus.ERROR,
                 chunks=[],
                 validation=ValidationReport(is_valid=False, errors=[message]),
                 error_message=message,

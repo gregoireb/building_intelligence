@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     AGENT_RECURSION_LIMIT: int = 25
     EMBEDDING_MODEL: str = DEFAULT_EMBEDDING_MODEL
     EMBEDDING_BATCH_SIZE: int = 32
+    PIPELINE_TIMEOUT_SECONDS: int = 60
 
     OCR_QUALITY_THRESHOLD: float = 0.6
     OCR_DPI: int = 300
