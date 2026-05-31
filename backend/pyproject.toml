@@ -17,6 +17,7 @@ dependencies = [
     # Pipeline — BIM
     "ifcopenshell>=0.8.0",
     # Embeddings
+    "torch>=2.2.0",
     "sentence-transformers>=3.0.0",
     # LLM
     # DB
@@ -41,3 +42,11 @@ target-version = "py312"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

@@ -1,5 +1,7 @@
 # Building Intelligence
 
+[![Runs with Docker Compose](https://img.shields.io/badge/docker--compose-ready-2496ED?logo=docker&logoColor=white)](#docker)
+
 AI-powered technical inspection assistant for the construction industry.
 
 Turns heterogeneous building data — inspection PDFs, IFC/BIM models, open datasets — into actionable insights through a RAG pipeline backed by an open-source LLM.
@@ -94,15 +96,38 @@ npm run dev
 # UI available at http://localhost:5173
 ```
 
+## Docker
+
+```bash
+docker-compose up --build
+```
+
+- Frontend: http://localhost:5173
+- Backend API: http://localhost:8000
+- Swagger docs: http://localhost:8000/docs
+
+Data persistence is configured through the `./data:/app/data` volume in `docker-compose.yml`:
+- SQLite database persists under `./data`
+- Uploaded project files persist under `./data/projects`
+
 ## API endpoints
 
 ```
-GET  /api/v1/buildings           list all buildings
-POST /api/v1/buildings           register a building
-GET  /api/v1/buildings/{id}      building detail + carbon summary
-POST /api/v1/pipeline/run        trigger ingestion for a building
-GET  /api/v1/pipeline/runs       lineage / audit log
-POST /api/v1/query               RAG query (natural language)
+GET    /api/v1/projects
+POST   /api/v1/projects
+GET    /api/v1/projects/{id}
+DELETE /api/v1/projects/{id}
+
+POST   /api/v1/projects/{id}/files
+GET    /api/v1/projects/{id}/files
+GET    /api/v1/projects/{id}/files/{file_id}/status
+DELETE /api/v1/projects/{id}/files/{file_id}
+
+POST   /api/v1/projects/{id}/chat
+GET    /api/v1/projects/{id}/chat
+DELETE /api/v1/projects/{id}/chat
+
+GET    /api/v1/projects/{id}/carbon
 ```
 
 ## Technical decisions & trade-offs
@@ -130,6 +155,12 @@ POST /api/v1/query               RAG query (natural language)
 Embodied carbon (scope A1-A3) is estimated from IFC material quantities × ICE Database v3 factors, aggregated per material and reported under **ESRS E1-6**.
 
 **Limitations:** generic factors, not certifiable without supplier Environmental Product Declarations (EPDs). Clearly documented in the UI.
+
+## Demo Assets
+
+- Chat interface screenshot: `docs/assets/chat-ui.png` (to add)
+- Carbon dashboard screenshot: `docs/assets/carbon-dashboard.png` (to add)
+- Demo video (2-3 min): `https://your-demo-link-here` (to add)
 
 ## What would go to production tomorrow
 
