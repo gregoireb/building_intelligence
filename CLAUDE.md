@@ -40,6 +40,7 @@ If Streamlit is needed as a fallback UI, it lives in `backend/app_streamlit.py` 
 - **Database:** SQLite (`backend/db/database.py`). Vector search via `sqlite-vec`.
 - **Embeddings:** `sentence-transformers` — model `all-MiniLM-L6-v2` (384 dims)
 - **LLM:** Groq via `groq` SDK. Model: `llama-3.1-8b-instant` (free tier, no credit card required).
+- **Agent orchestration:** LangGraph `create_react_agent` with tool-calling (`vector_search`, `sql_query`, `carbon_summary`).
 - **BIM parsing:** `ifcopenshell`
 - **PDF parsing:** `pymupdf` + `pytesseract` fallback for scanned PDFs
 
