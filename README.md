@@ -12,7 +12,7 @@ Built as a take-home challenge for [SECO Group](https://groupseco.lu) (AI & Data
 
 ## The problem
 
-SECO inspects buildings and infrastructure, producing huge volumes of technical data — inspection reports, BIM models, measurements, defect observations — that remain largely underexploited. Today, an engineer receiving a new building dossier must manually search through past PDF reports, cross-reference BIM models, and estimate CSRD/carbon indicators. It's slow, scattered, and error-prone.
+Marc is a building inspector at SECO. Every week he receives 2-3 new dossiers: a PDF inspection report from a previous visit, an IFC model from the architect, and a cadastral extract. To answer a client question like "is the 2nd-floor slab at risk?" he manually cross-references those documents, a process that can take 20-40 minutes per question. Building Intelligence gives Marc a single chat interface over all three sources. He uploads files once, then gets grounded answers with traceable citations in seconds.
 
 ## The product
 
@@ -203,9 +203,11 @@ Embodied carbon (scope A1-A3) is estimated from IFC material quantities × ICE D
 
 ## Demo Assets
 
-- Chat interface screenshot: `docs/assets/chat-ui.png` (to add)
-- Carbon dashboard screenshot: `docs/assets/carbon-dashboard.png` (to add)
-- Demo video (2-3 min): `https://your-demo-link-here` (to add)
+### Chat interface
+![Chat UI](docs/assets/chat-ui.png)
+
+### Carbon dashboard
+![Carbon Dashboard](docs/assets/carbon-dashboard.png)
 
 ## What would go to production tomorrow
 
@@ -230,3 +232,5 @@ Embodied carbon (scope A1-A3) is estimated from IFC material quantities × ICE D
 ---
 
 *Deadline: Friday 5 June 2026*
+
+

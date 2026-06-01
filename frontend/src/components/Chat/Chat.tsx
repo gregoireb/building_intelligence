@@ -4,17 +4,10 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { clearChat, getChatHistory, sendMessage } from '../../services/api'
 import type { ChatMessage } from '../../types'
 import { MessageBubble } from './MessageBubble'
-import { SuggestedQuestions } from './SuggestedQuestions'
 
 interface ChatProps {
   projectId: number
 }
-
-const DEFAULT_SUGGESTED_QUESTIONS = [
-  'What structural defects were observed on the upper floors?',
-  'What is the estimated embodied carbon of this building?',
-  'Which materials are most at risk of corrosion?',
-]
 
 export function Chat({ projectId }: ChatProps): JSX.Element {
   const queryClient = useQueryClient()
@@ -49,7 +42,6 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
     const assistant = [...messages].reverse().find((message) => message.role === 'assistant')
     return assistant?.id
   }, [messages])
-  const suggestions = DEFAULT_SUGGESTED_QUESTIONS
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -80,15 +72,6 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
           {clearMutation.isPending ? 'Clearing...' : 'Clear history'}
         </button>
       </div>
-
-      {!messages.length && (
-        <SuggestedQuestions
-          questions={suggestions}
-          onSelect={(question) => {
-            setInput(question)
-          }}
-        />
-      )}
 
       <div ref={scrollRef} className="panel max-h-[420px] space-y-3 overflow-y-auto p-4">
         {messages.map((message) => (
