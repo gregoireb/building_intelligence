@@ -38,6 +38,48 @@ This loop supports multi-intent questions in one answer.
 
 ---
 
+## Runtime architecture
+
+- Backend runs as FastAPI service on `http://localhost:8000`
+- Frontend runs as React app on `http://localhost:5173`
+- OpenAPI docs: `http://localhost:8000/docs`
+- Health endpoint: `GET /health`
+
+---
+
+## Docker startup and persistence
+
+Start:
+
+```bash
+docker compose up --build -d
+```
+
+Stop:
+
+```bash
+docker compose down
+```
+
+Persistence:
+
+- Docker volume mapping: `./data:/app/data`
+- SQLite file on host: `data/building_intelligence.sqlite3`
+- SQLite file in container: `/app/data/building_intelligence.sqlite3`
+- Uploaded files on host: `data/projects/`
+
+Database initialization is performed at backend startup (`init_db()` in FastAPI lifespan).
+
+---
+
+## sqlite-vec virtual table note
+
+`chunk_embeddings` is a `sqlite-vec` virtual table (`vec0`).  
+Some SQLite viewers cannot query it unless they load the `sqlite-vec` extension explicitly.  
+If a viewer shows empty/invalid vector tables, verify with backend runtime instead.
+
+---
+
 ## Trade-offs
 
 | Dimension | Node graph | Tool-calling agent |

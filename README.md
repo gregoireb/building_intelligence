@@ -99,16 +99,59 @@ npm run dev
 ## Docker
 
 ```bash
-docker-compose up --build
+docker compose up --build -d
 ```
 
 - Frontend: http://localhost:5173
 - Backend API: http://localhost:8000
 - Swagger docs: http://localhost:8000/docs
 
+### First start / init checklist
+
+1. Ensure `.env` exists at repo root and contains a valid `GROQ_API_KEY`.
+2. Start stack:
+
+```bash
+docker compose up --build -d
+```
+
+3. Verify backend health:
+
+```bash
+curl http://localhost:8000/health
+```
+
+Expected:
+
+```json
+{"status":"ok"}
+```
+
+4. Open apps:
+- Frontend: http://localhost:5173
+- API docs: http://localhost:8000/docs
+- Health: http://localhost:8000/health
+
+5. Stop stack:
+
+```bash
+docker compose down
+```
+
 Data persistence is configured through the `./data:/app/data` volume in `docker-compose.yml`:
 - SQLite database persists under `./data`
 - Uploaded project files persist under `./data/projects`
+- DB file path on host: `data/building_intelligence.sqlite3`
+- DB file path in backend container: `/app/data/building_intelligence.sqlite3`
+
+### SQLite + sqlite-vec note
+
+`chunk_embeddings` is a `sqlite-vec` virtual table. Generic SQLite viewers often cannot read it correctly unless the `sqlite-vec` extension is loaded in that viewer session.  
+Use backend runtime checks if needed:
+
+```bash
+docker compose exec backend uv run python -c "from backend.db.database import get_connection; c=get_connection(); print(c.execute('select count(*) from chunk_embeddings').fetchone()[0]); c.close()"
+```
 
 ## API endpoints
 
@@ -128,6 +171,8 @@ GET    /api/v1/projects/{id}/chat
 DELETE /api/v1/projects/{id}/chat
 
 GET    /api/v1/projects/{id}/carbon
+
+GET    /health
 ```
 
 ## Technical decisions & trade-offs

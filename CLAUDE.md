@@ -62,13 +62,22 @@ Adding a new source = implementing these 3 methods. Nothing else changes.
 ### API routes
 
 ```
-GET  /api/v1/buildings          — list all buildings
-POST /api/v1/buildings          — register a building
-GET  /api/v1/buildings/{id}     — building detail + carbon summary
-POST /api/v1/pipeline/run       — trigger ingestion for a building
-GET  /api/v1/pipeline/runs      — lineage / audit log
-POST /api/v1/query              — RAG query (natural language)
-GET  /api/v1/query/suggestions  — example questions for a building
+GET    /api/v1/projects
+POST   /api/v1/projects
+GET    /api/v1/projects/{id}
+DELETE /api/v1/projects/{id}
+
+POST   /api/v1/projects/{id}/files
+GET    /api/v1/projects/{id}/files
+GET    /api/v1/projects/{id}/files/{file_id}/status
+DELETE /api/v1/projects/{id}/files/{file_id}
+
+POST   /api/v1/projects/{id}/chat
+GET    /api/v1/projects/{id}/chat
+DELETE /api/v1/projects/{id}/chat
+
+GET    /api/v1/projects/{id}/carbon
+GET    /health
 ```
 
 ---
@@ -148,6 +157,17 @@ cd frontend
 npm install
 npm run dev
 ```
+
+## Running with Docker
+
+```bash
+docker compose up --build -d
+```
+
+- Frontend: `http://localhost:5173`
+- Backend API: `http://localhost:8000`
+- Docs: `http://localhost:8000/docs`
+- Health: `http://localhost:8000/health`
 
 ---
 
