@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
-import { clearChat, getChatHistory, getSuggestions, sendMessage } from '../../services/api'
+import { clearChat, getChatHistory, sendMessage } from '../../services/api'
 import type { ChatMessage } from '../../types'
 import { MessageBubble } from './MessageBubble'
 import { SuggestedQuestions } from './SuggestedQuestions'
@@ -9,6 +9,12 @@ import { SuggestedQuestions } from './SuggestedQuestions'
 interface ChatProps {
   projectId: number
 }
+
+const DEFAULT_SUGGESTED_QUESTIONS = [
+  'What structural defects were observed on the upper floors?',
+  'What is the estimated embodied carbon of this building?',
+  'Which materials are most at risk of corrosion?',
+]
 
 export function Chat({ projectId }: ChatProps): JSX.Element {
   const queryClient = useQueryClient()
@@ -19,12 +25,6 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
   const historyQuery = useQuery({
     queryKey: ['chat-history', projectId],
     queryFn: () => getChatHistory(projectId),
-  })
-
-  const suggestionsQuery = useQuery({
-    queryKey: ['chat-suggestions', projectId],
-    queryFn: () => getSuggestions(projectId),
-    retry: false,
   })
 
   const sendMutation = useMutation({
@@ -49,7 +49,7 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
     const assistant = [...messages].reverse().find((message) => message.role === 'assistant')
     return assistant?.id
   }, [messages])
-  const suggestions = useMemo(() => suggestionsQuery.data ?? [], [suggestionsQuery.data])
+  const suggestions = DEFAULT_SUGGESTED_QUESTIONS
 
   useEffect(() => {
     if (scrollRef.current) {
