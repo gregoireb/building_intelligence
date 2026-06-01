@@ -22,7 +22,10 @@ class SourceChunk(BaseModel):
     source_id: str
     page: int | None = Field(default=None, description="PDF page number when available.")
     storey: str | None = Field(default=None, description="IFC building storey name when available.")
-    score: float | None = Field(default=None, description="Optional retrieval similarity score.")
+    score: float | None = Field(
+        default=None,
+        description="Optional retrieval similarity score normalized to [0, 1].",
+    )
 
 
 class ChatResponse(BaseModel):

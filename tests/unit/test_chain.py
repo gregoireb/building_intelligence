@@ -8,7 +8,10 @@ from pathlib import Path
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 
+from backend.core.config import settings
+from backend.core.embedding_constants import embedding_dimension_for_model
 from backend.db.database import create_carbon_report, create_chunk, create_project, get_connection, init_db
+from backend.db.database import upsert_chunk_embedding
 from backend.rag.chain import run_chat_graph
 
 
@@ -87,6 +90,55 @@ def test_chain_multi_tool_route(monkeypatch, connection) -> None:
     assert len(result["sources"]) == 2
 
 
+def test_chain_retries_when_first_pass_skips_tools(monkeypatch, connection) -> None:
+    """If first pass skips tool calls, chain should retry with forced tool usage."""
+    project_id = create_project(connection, name="Chain Retry")
+    create_chunk(
+        connection,
+        project_id=project_id,
+        file_id=None,
+        source_type="pdf",
+        text="Vertical crack on level 2 facade.",
+        metadata={"page": 1},
+    )
+
+    first_pass = _FakeAgent([AIMessage(content="I'll inspect the project and answer shortly.")])
+    second_pass = _FakeAgent(
+        [
+            ToolMessage(
+                content=json.dumps(
+                    {
+                        "sources": [
+                            {
+                                "type": "chunk",
+                                "id": 1,
+                                "source_type": "pdf",
+                                "text": "Vertical crack on level 2 facade.",
+                                "metadata": {"page": 1},
+                                "distance": 0.3,
+                            }
+                        ]
+                    }
+                ),
+                name="vector_search",
+                tool_call_id="t1",
+            ),
+            AIMessage(content="A vertical crack was observed on level 2 facade."),
+        ]
+    )
+    agents = [first_pass, second_pass]
+
+    def _fake_create_react_agent(*_args, **_kwargs):
+        return agents.pop(0)
+
+    monkeypatch.setattr("backend.rag.chain.create_react_agent", _fake_create_react_agent)
+
+    result = run_chat_graph(connection, project_id, "Which defects were observed?")
+    assert result["route"] == "vector_search"
+    assert result["sources"]
+    assert not agents
+
+
 def test_sql_query_tool_returns_real_metrics(connection) -> None:
     """sql_query tool should return useful quantities (area/volume/year), not only chunk counts."""
     project_id = create_project(connection, name="Metrics", address="Luxembourg")
@@ -118,3 +170,102 @@ def test_sql_query_tool_returns_real_metrics(connection) -> None:
     assert metrics["total_volume_m3"] == 10.0
     assert metrics["year_built_min"] == 1978
     assert metrics["geoportail_surface_m2"] == 120.0
+
+
+def test_vector_search_tool_sources_include_distance(connection, monkeypatch) -> None:
+    """vector_search should carry per-source distance in the tool `sources` payload."""
+    project_id = create_project(connection, name="Vector Sources")
+    chunk_id = create_chunk(
+        connection,
+        project_id=project_id,
+        file_id=None,
+        source_type="pdf",
+        text="Crack observed near the north facade.",
+        metadata={"page": 4},
+    )
+    embedding_dim = embedding_dimension_for_model(settings.EMBEDDING_MODEL)
+    embedding = [0.01] * embedding_dim
+    upsert_chunk_embedding(connection, chunk_id, embedding)
+    monkeypatch.setattr("backend.rag.chain.embed_text", lambda _query: embedding)
+
+    from backend.rag import chain as chain_module
+
+    tools = chain_module._build_tools(connection, project_id)
+    vector_tool = next(tool for tool in tools if tool.name == "vector_search")
+    payload = json.loads(vector_tool.invoke({"project_id": project_id, "query": "facade crack"}))
+
+    assert payload["sources"]
+    source = payload["sources"][0]
+    assert source["id"] == chunk_id
+    assert source["source_type"] == "pdf"
+    assert source["metadata"]["page"] == 4
+    assert isinstance(source["distance"], float)
+
+
+def test_grounded_fallback_sources_include_distance(connection, monkeypatch) -> None:
+    """grounded_fallback should include rich source payload with distance when available."""
+    project_id = create_project(connection, name="Fallback Sources")
+    chunk_id = create_chunk(
+        connection,
+        project_id=project_id,
+        file_id=None,
+        source_type="pdf",
+        text="Observed crack on slab edge.",
+        metadata={"page": 3},
+    )
+    embedding_dim = embedding_dimension_for_model(settings.EMBEDDING_MODEL)
+    embedding = [0.02] * embedding_dim
+    upsert_chunk_embedding(connection, chunk_id, embedding)
+
+    from backend.rag import chain as chain_module
+
+    monkeypatch.setattr("backend.rag.chain.embed_text", lambda _query: embedding)
+
+    class _FakeCompletions:
+        @staticmethod
+        def create(**_kwargs):
+            class _Message:
+                content = "Grounded answer"
+
+            class _Choice:
+                message = _Message()
+
+            class _Response:
+                choices = [_Choice()]
+
+            return _Response()
+
+    class _FakeChat:
+        completions = _FakeCompletions()
+
+    class _FakeClient:
+        chat = _FakeChat()
+
+    class _FakeModel:
+        _client = _FakeClient()
+
+    monkeypatch.setattr(chain_module, "_get_model", lambda: _FakeModel())
+
+    result = chain_module._build_grounded_fallback_answer(connection, project_id, "Where are cracks?")
+    assert result["route"] == "grounded_fallback"
+    assert result["sources"]
+    source = result["sources"][0]
+    assert source["id"] == chunk_id
+    assert source["source_type"] == "pdf"
+    assert source["text"] == "Observed crack on slab edge."
+    assert source["metadata"]["page"] == 3
+    assert isinstance(source["distance"], float)
+
+
+def test_strip_generic_leadin_removes_repetitive_prefixes() -> None:
+    from backend.rag import chain as chain_module
+
+    stripped = chain_module._strip_generic_leadin(
+        "Based on the provided context, cracks were found on level 2."
+    )
+    assert stripped == "cracks were found on level 2."
+
+    stripped_alt = chain_module._strip_generic_leadin(
+        "From the context: steel bars show corrosion signs."
+    )
+    assert stripped_alt == "steel bars show corrosion signs."

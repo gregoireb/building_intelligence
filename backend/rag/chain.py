@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 from functools import lru_cache
 from typing import Any
@@ -89,23 +90,59 @@ def run_chat_graph(conn: sqlite3.Connection, project_id: int, question: str) -> 
     _validate_connection(conn)
 
     tools = _build_tools(conn, project_id)
+    messages = _invoke_react_agent(
+        tools=tools,
+        project_id=project_id,
+        question=question,
+        system_prompt=AGENT_SYSTEM_PROMPT,
+    )
+    output = _agent_output_from_messages(messages)
+
+    # If the model skipped tools, force one retry with an explicit tool-call requirement.
+    if output["route"] == "vector_search" and not output["sources"]:
+        retry_prompt = (
+            f"{AGENT_SYSTEM_PROMPT} Before your final answer, you MUST call at least one tool."
+        )
+        retry_messages = _invoke_react_agent(
+            tools=tools,
+            project_id=project_id,
+            question=question,
+            system_prompt=retry_prompt,
+        )
+        retry_output = _agent_output_from_messages(retry_messages)
+        if retry_output["sources"]:
+            output = retry_output
+
+    return _apply_grounded_response_guard(conn, project_id, question, output)
+
+
+def _invoke_react_agent(
+    tools: list[Any],
+    project_id: int,
+    question: str,
+    system_prompt: str,
+) -> list[Any]:
+    """Invoke LangGraph ReAct agent once and return produced message objects."""
     try:
         # LangGraph 1.x uses state_modifier; some installed variants still expect prompt.
         agent = create_react_agent(
             _get_model(),
             tools,
-            state_modifier=AGENT_SYSTEM_PROMPT,
+            state_modifier=system_prompt,
         )
     except TypeError:
         agent = create_react_agent(
             _get_model(),
             tools,
-            prompt=AGENT_SYSTEM_PROMPT,
+            prompt=system_prompt,
         )
     agent_input = {"messages": [{"role": "user", "content": f"project_id={project_id}\nquestion={question}"}]}
     result = agent.invoke(agent_input, {"recursion_limit": int(settings.AGENT_RECURSION_LIMIT)})
+    return result.get("messages", [])
 
-    messages = result.get("messages", [])
+
+def _agent_output_from_messages(messages: list[Any]) -> dict[str, Any]:
+    """Extract route, answer text, and deduplicated sources from agent messages."""
     response = ""
     for message in reversed(messages):
         if isinstance(message, AIMessage) and isinstance(message.content, str) and message.content.strip():
@@ -142,12 +179,11 @@ def run_chat_graph(conn: sqlite3.Connection, project_id: int, question: str) -> 
     else:
         route = "multi_tool"
 
-    output = {
+    return {
         "route": route,
         "response": response,
         "sources": deduped_sources,
     }
-    return _apply_grounded_response_guard(conn, project_id, question, output)
 
 
 def _apply_grounded_response_guard(
@@ -195,7 +231,28 @@ def _build_grounded_fallback_answer(conn: sqlite3.Connection, project_id: int, q
     source_refs: list[dict[str, Any]] = []
     for row in rows:
         chunk_id = int(row["id"])
-        source_refs.append({"type": "chunk", "id": chunk_id})
+        metadata: dict[str, Any] = {}
+        try:
+            parsed_metadata = json.loads(str(row["metadata"]))
+            if isinstance(parsed_metadata, dict):
+                metadata = parsed_metadata
+        except (json.JSONDecodeError, TypeError):
+            metadata = {}
+
+        distance_value = None
+        if "distance" in row.keys() and isinstance(row["distance"], (int, float)):
+            distance_value = float(row["distance"])
+
+        source_refs.append(
+            {
+                "type": "chunk",
+                "id": chunk_id,
+                "source_type": str(row["source_type"]) if "source_type" in row.keys() else "chunk",
+                "text": str(row["text"]).strip(),
+                "metadata": metadata,
+                "distance": distance_value,
+            }
+        )
         text = str(row["text"]).strip()
         if text:
             context_blocks.append(f"[chunk {chunk_id}] {text}")
@@ -203,9 +260,11 @@ def _build_grounded_fallback_answer(conn: sqlite3.Connection, project_id: int, q
     facts = _project_grounding_facts(conn, project_id)
     prompt = (
         "You are answering a construction project question.\n"
-        "Use only the provided chunk context.\n"
-        "Use structured facts when available.\n"
-        "If context is insufficient, say so clearly.\n"
+        "Use only the provided chunk context and structured facts.\n"
+        "Provide the best possible answer from available evidence first.\n"
+        "If details are missing, explicitly state which parts are unknown.\n"
+        "Write naturally and directly.\n"
+        "Do not start with phrases like 'Based on the provided context' or 'From the context'.\n"
         "Do not invent APIs, tools, URLs, or external references.\n"
         "Keep the answer concise and factual.\n\n"
         f"Question: {question}\n\n"
@@ -223,6 +282,7 @@ def _build_grounded_fallback_answer(conn: sqlite3.Connection, project_id: int, q
         tool_choice="none",
     )
     grounded_answer = (completion.choices[0].message.content or "").strip()
+    grounded_answer = _strip_generic_leadin(grounded_answer)
     if not grounded_answer:
         grounded_answer = "I could not derive a reliable answer from the available project context."
 
@@ -239,6 +299,21 @@ def _build_grounded_fallback_answer(conn: sqlite3.Connection, project_id: int, q
         "response": grounded_answer,
         "sources": deduped_sources,
     }
+
+
+def _strip_generic_leadin(answer: str) -> str:
+    """Remove repetitive boilerplate lead-ins to keep answers natural."""
+    if not answer:
+        return answer
+    compact = re.sub(r"\s+", " ", answer).strip()
+    patterns = (
+        r"^based on (the )?(provided )?context[:,]?\s*",
+        r"^from (the )?(provided )?context[:,]?\s*",
+        r"^according to (the )?(provided )?context[:,]?\s*",
+    )
+    for pattern in patterns:
+        compact = re.sub(pattern, "", compact, flags=re.IGNORECASE)
+    return compact.strip()
 
 
 def _project_grounding_facts(conn: sqlite3.Connection, project_id: int) -> str:
@@ -294,7 +369,7 @@ def _retrieve_project_chunks_for_question(
         vector_blob = sqlite_vec.serialize_float32(query_embedding)
         return conn.execute(
             """
-            SELECT c.id, c.text, c.metadata, vec_distance_cosine(e.embedding, ?) AS distance
+            SELECT c.id, c.source_type, c.text, c.metadata, vec_distance_cosine(e.embedding, ?) AS distance
             FROM chunk_embeddings e
             JOIN chunks c ON c.id = e.chunk_id
             WHERE c.project_id = ?
@@ -306,7 +381,7 @@ def _retrieve_project_chunks_for_question(
     except sqlite3.Error:
         return conn.execute(
             """
-            SELECT id, text, metadata
+            SELECT id, source_type, text, metadata
             FROM chunks
             WHERE project_id = ?
             ORDER BY id DESC
@@ -345,7 +420,7 @@ def _build_tools(conn: sqlite3.Connection, default_project_id: int):
             vector_blob = sqlite_vec.serialize_float32(query_embedding)
             result = conn.execute(
                 """
-                SELECT c.id, c.text, c.metadata, vec_distance_cosine(e.embedding, ?) AS distance
+                SELECT c.id, c.source_type, c.text, c.metadata, vec_distance_cosine(e.embedding, ?) AS distance
                 FROM chunk_embeddings e
                 JOIN chunks c ON c.id = e.chunk_id
                 WHERE c.project_id = ?
@@ -358,6 +433,7 @@ def _build_tools(conn: sqlite3.Connection, default_project_id: int):
                 rows.append(
                     {
                         "id": int(row["id"]),
+                        "source_type": str(row["source_type"]),
                         "text": str(row["text"]),
                         "metadata": json.loads(row["metadata"]),
                         "distance": float(row["distance"]),
@@ -366,7 +442,7 @@ def _build_tools(conn: sqlite3.Connection, default_project_id: int):
         except sqlite3.Error:
             fallback = conn.execute(
                 """
-                SELECT id, text, metadata
+                SELECT id, source_type, text, metadata
                 FROM chunks
                 WHERE project_id = ?
                 ORDER BY id DESC
@@ -378,6 +454,7 @@ def _build_tools(conn: sqlite3.Connection, default_project_id: int):
                 rows.append(
                     {
                         "id": int(row["id"]),
+                        "source_type": str(row["source_type"]),
                         "text": str(row["text"]),
                         "metadata": json.loads(row["metadata"]),
                         "distance": None,
@@ -386,7 +463,17 @@ def _build_tools(conn: sqlite3.Connection, default_project_id: int):
 
         response_payload = {
             "results": rows,
-            "sources": [{"type": "chunk", "id": item["id"]} for item in rows],
+            "sources": [
+                {
+                    "type": "chunk",
+                    "id": item["id"],
+                    "source_type": item["source_type"],
+                    "text": item["text"],
+                    "metadata": item["metadata"],
+                    "distance": item["distance"],
+                }
+                for item in rows
+            ],
         }
         return json.dumps(response_payload, ensure_ascii=False)
 
