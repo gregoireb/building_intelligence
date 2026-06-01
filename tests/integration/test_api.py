@@ -4,13 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-from httpx import ASGITransport, AsyncClient
+from fastapi.testclient import TestClient
 
 
-@pytest.mark.asyncio
-async def test_projects_crud_and_file_upload(tmp_path: Path, monkeypatch) -> None:
-    """Exercise core project CRUD and file upload endpoints."""
+def test_projects_first_load_persists_and_supports_crud(tmp_path: Path, monkeypatch) -> None:
+    """Exercise first-load DB init, restart persistence, and core CRUD/file endpoints."""
     db_path = tmp_path / "api.sqlite3"
     files_root = tmp_path / "projects"
     files_root.mkdir(parents=True, exist_ok=True)
@@ -20,20 +18,15 @@ async def test_projects_crud_and_file_upload(tmp_path: Path, monkeypatch) -> Non
     monkeypatch.setattr("backend.core.paths.PROJECT_FILES_DIR", files_root)
     monkeypatch.setattr("backend.db.database.PROJECT_FILES_DIR", files_root)
     monkeypatch.setattr("backend.core.storage.PROJECT_FILES_DIR", files_root)
-    monkeypatch.setattr("backend.main.load_model", lambda: None)
-
-    from backend.db.database import get_connection, init_db
     from backend.main import app
 
-    conn = get_connection()
-    try:
-        init_db(conn)
-    finally:
-        conn.close()
+    with TestClient(app) as client:
+        # First-load regression check: startup init must create schema before first request.
+        first_list_resp = client.get("/api/v1/projects")
+        assert first_list_resp.status_code == 200
+        assert first_list_resp.json() == []
 
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        create_resp = await client.post(
+        create_resp = client.post(
             "/api/v1/projects",
             json={
                 "name": "Project API",
@@ -46,15 +39,15 @@ async def test_projects_crud_and_file_upload(tmp_path: Path, monkeypatch) -> Non
         project_id = int(created["id"])
         assert created["file_count"] == 0
 
-        list_resp = await client.get("/api/v1/projects")
+        list_resp = client.get("/api/v1/projects")
         assert list_resp.status_code == 200
         assert any(int(item["id"]) == project_id for item in list_resp.json())
 
-        detail_resp = await client.get(f"/api/v1/projects/{project_id}")
+        detail_resp = client.get(f"/api/v1/projects/{project_id}")
         assert detail_resp.status_code == 200
         assert int(detail_resp.json()["id"]) == project_id
 
-        upload_resp = await client.post(
+        upload_resp = client.post(
             f"/api/v1/projects/{project_id}/files",
             files={"uploaded_file": ("sample.txt", b"simple text file", "text/plain")},
         )
@@ -63,12 +56,18 @@ async def test_projects_crud_and_file_upload(tmp_path: Path, monkeypatch) -> Non
         assert int(file_payload["project_id"]) == project_id
         assert file_payload["filename"] == "sample.txt"
 
-        files_resp = await client.get(f"/api/v1/projects/{project_id}/files")
+        files_resp = client.get(f"/api/v1/projects/{project_id}/files")
         assert files_resp.status_code == 200
         assert any(item["filename"] == "sample.txt" for item in files_resp.json())
 
-        delete_resp = await client.delete(f"/api/v1/projects/{project_id}")
+    # Simulate service restart: project should still be visible from the same db file.
+    with TestClient(app) as restarted_client:
+        after_restart_resp = restarted_client.get("/api/v1/projects")
+        assert after_restart_resp.status_code == 200
+        assert any(int(item["id"]) == project_id for item in after_restart_resp.json())
+
+        delete_resp = restarted_client.delete(f"/api/v1/projects/{project_id}")
         assert delete_resp.status_code == 204
 
-        missing_resp = await client.get(f"/api/v1/projects/{project_id}")
+        missing_resp = restarted_client.get(f"/api/v1/projects/{project_id}")
         assert missing_resp.status_code == 404
