@@ -19,13 +19,13 @@ dependencies = [
     # Embeddings
     "torch>=2.2.0",
     "sentence-transformers>=3.0.0",
-    # LLM / agents
-    "langchain>=1.0.0",
-    "langchain-core>=0.3.0",
-    "langchain-groq>=1.0.0",
+    # LLM
     # DB
     "sqlite-vec>=0.1.0",
+    "groq>=1.4.0",
     "chonkie>=1.6.7",
+    "langgraph>=1.2.2",
+    "langchain-core>=0.3.0",
 ]
 
 [project.optional-dependencies]

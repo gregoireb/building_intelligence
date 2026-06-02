@@ -121,7 +121,7 @@ def test_routing_and_content(case: dict[str, Any], monkeypatch, connection) -> N
     project_id = create_project(connection, name="Quality Suite")
 
     monkeypatch.setattr(
-        "backend.rag.chain.create_agent",
+        "backend.rag.chain.create_react_agent",
         lambda *_args, **_kwargs: _FakeAgent(case["messages"]),
     )
 

@@ -138,7 +138,7 @@ def _insert_carbon_reports(conn: sqlite3.Connection, chunks: list[Chunk], projec
 def _rebuild_project_router(conn: sqlite3.Connection, project_id: int) -> None:
     """Placeholder for project retrieval refresh after ingestion.
 
-    With the current tool-calling agent architecture there is no per-project router
+    With the current LangGraph tool-calling architecture there is no per-project router
     index to rebuild. We still keep this explicit hook because ingestion can take 10-30s
     and this is where any async post-processing/index refresh should live.
     """
