@@ -10,12 +10,12 @@ import { FileUpload } from '../components/FileList/FileUpload'
 import { getFileStatus, getFiles, getProject } from '../services/api'
 import type { PipelineStatus } from '../types'
 
-type DetailTab = 'files' | 'chat' | 'cadastre' | 'carbon'
+type DetailTab = 'cadastre' | 'files' | 'chat' | 'carbon'
 
 export function ProjectDetail(): JSX.Element {
   const params = useParams<{ projectId: string }>()
   const projectId = Number(params.projectId)
-  const [activeTab, setActiveTab] = useState<DetailTab>('files')
+  const [activeTab, setActiveTab] = useState<DetailTab>('cadastre')
   const [refreshTick, setRefreshTick] = useState(0)
 
   const projectQuery = useQuery({
@@ -69,7 +69,7 @@ export function ProjectDetail(): JSX.Element {
       )}
 
       <nav className="flex flex-wrap gap-2">
-        {(['files', 'chat', 'cadastre', 'carbon'] as const).map((tab) => (
+        {(['cadastre', 'files', 'chat', 'carbon'] as const).map((tab) => (
           <button
             key={tab}
             type="button"
