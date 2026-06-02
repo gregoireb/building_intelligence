@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Building Intelligence — Stack</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: #0a0f1e;
+      color: #f1f5f9;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+
+    .container {
+      text-align: center;
+      max-width: 900px;
+      padding: 0 2rem;
+    }
+
+    .tag {
+      font-size: 0.75rem;
+      font-weight: 600;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: #64748b;
+      margin-bottom: 2rem;
+    }
+
+    h1 {
+      font-size: 2.4rem;
+      font-weight: 700;
+      color: #f8fafc;
+      margin-bottom: 0.6rem;
+      letter-spacing: -0.02em;
+    }
+
+    h1 span { color: #3b82f6; }
+
+    .divider {
+      width: 48px;
+      height: 2px;
+      background: #3b82f6;
+      margin: 1.8rem auto;
+      border-radius: 2px;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 1rem;
+      margin-bottom: 2.5rem;
+    }
+
+    .card {
+      background: #111827;
+      border: 1px solid #1e293b;
+      border-radius: 12px;
+      padding: 1.2rem 1rem;
+    }
+
+    .card-label {
+      font-size: 0.65rem;
+      font-weight: 600;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: #3b82f6;
+      margin-bottom: 0.6rem;
+    }
+
+    .card-value {
+      font-size: 0.95rem;
+      font-weight: 600;
+      color: #e2e8f0;
+      line-height: 1.5;
+    }
+
+    .footer {
+      font-size: 0.78rem;
+      color: #475569;
+      letter-spacing: 0.06em;
+    }
+
+    .footer span {
+      color: #64748b;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <p class="tag">Technical Architecture</p>
+    <h1>Building <span>Intelligence</span></h1>
+
+    <div class="divider"></div>
+
+    <div class="grid">
+      <div class="card">
+        <p class="card-label">Backend</p>
+        <p class="card-value">Python 3.12<br/>FastAPI · Pydantic v2</p>
+      </div>
+      <div class="card">
+        <p class="card-label">AI / Agent</p>
+        <p class="card-value">LangChain ReAct<br/>Llama 3.1 · Groq</p>
+      </div>
+      <div class="card">
+        <p class="card-label">Vector Store</p>
+        <p class="card-value">SQLite + sqlite-vec<br/>all-MiniLM-L6-v2</p>
+      </div>
+      <div class="card">
+        <p class="card-label">Data Sources</p>
+        <p class="card-value">PDF · IFC / BIM<br/>Geoportail Luxembourg</p>
+      </div>
+      <div class="card">
+        <p class="card-label">Frontend</p>
+        <p class="card-value">React 18 · Vite<br/>TypeScript · Tailwind</p>
+      </div>
+      <div class="card">
+        <p class="card-label">Deployment</p>
+        <p class="card-value">Docker Compose<br/>Single command</p>
+      </div>
+    </div>
+
+    <p class="footer">Built for <span>SECO Group</span> — June 2026</p>
+  </div>
+</body>
+</html>
