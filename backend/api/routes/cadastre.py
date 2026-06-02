@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import html
 import json
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 
-from backend.api.schemas import CadastreCoordinates, CadastreSummary
+from backend.api.schemas import CadastreCoordinates, CadastreGeometry, CadastreSummary
 from backend.db.database import get_db_connection, get_project
 
 router = APIRouter(prefix="/api/v1/projects/{project_id}/cadastre", tags=["cadastre"])
@@ -49,6 +50,67 @@ def _extract_coordinates(value: Any) -> CadastreCoordinates | None:
     return None
 
 
+def _is_lon_lat_pair(value: Any) -> bool:
+    return (
+        isinstance(value, (list, tuple))
+        and len(value) >= 2
+        and isinstance(value[0], (int, float))
+        and isinstance(value[1], (int, float))
+    )
+
+
+def _extract_geometry(value: Any) -> CadastreGeometry | None:
+    if not isinstance(value, list) or not value:
+        return None
+
+    first = value[0]
+    if (
+        isinstance(first, list)
+        and first
+        and isinstance(first[0], list)
+        and first[0]
+        and _is_lon_lat_pair(first[0])
+    ):
+        return CadastreGeometry(type="Polygon", coordinates=value)
+
+    if (
+        isinstance(first, list)
+        and first
+        and isinstance(first[0], list)
+        and first[0]
+        and isinstance(first[0][0], list)
+        and first[0][0]
+        and _is_lon_lat_pair(first[0][0])
+    ):
+        return CadastreGeometry(type="MultiPolygon", coordinates=value)
+
+    return None
+
+
+def _load_latest_api_metadata(conn, project_id: int) -> tuple[dict[str, Any] | None, str | None]:
+    chunk_row = conn.execute(
+        """
+        SELECT metadata, created_at
+        FROM chunks
+        WHERE project_id = ? AND source_type = 'api' AND file_id IS NULL
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (project_id,),
+    ).fetchone()
+    if chunk_row is None:
+        return None, None
+
+    try:
+        metadata = json.loads(str(chunk_row["metadata"]))
+    except json.JSONDecodeError:
+        metadata = {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+    created_at = str(chunk_row["created_at"]) if chunk_row["created_at"] is not None else None
+    return metadata, created_at
+
+
 def _status_from_run(project: dict[str, Any], run_row: Any) -> tuple[str, str | None, str | None]:
     if run_row is None:
         if project.get("address"):
@@ -68,6 +130,91 @@ def _status_from_run(project: dict[str, Any], run_row: Any) -> tuple[str, str | 
     return run_status or "unavailable", last_updated, error_message
 
 
+def _ring_to_kml_coordinates(ring: list[Any]) -> str:
+    values: list[str] = []
+    for point in ring:
+        if _is_lon_lat_pair(point):
+            values.append(f"{float(point[0])},{float(point[1])},0")
+    return " ".join(values)
+
+
+def _polygon_to_kml(polygon: list[Any]) -> str:
+    if not polygon:
+        return ""
+
+    outer_ring = polygon[0] if isinstance(polygon[0], list) else []
+    outer_coordinates = _ring_to_kml_coordinates(outer_ring)
+    inner_sections: list[str] = []
+    for ring in polygon[1:]:
+        if isinstance(ring, list):
+            inner_coordinates = _ring_to_kml_coordinates(ring)
+            if inner_coordinates:
+                inner_sections.append(
+                    "<innerBoundaryIs><LinearRing><coordinates>"
+                    f"{inner_coordinates}"
+                    "</coordinates></LinearRing></innerBoundaryIs>"
+                )
+    if not outer_coordinates:
+        return ""
+    return (
+        "<Polygon><outerBoundaryIs><LinearRing><coordinates>"
+        f"{outer_coordinates}"
+        "</coordinates></LinearRing></outerBoundaryIs>"
+        f"{''.join(inner_sections)}"
+        "</Polygon>"
+    )
+
+
+def _geometry_to_kml(geometry: CadastreGeometry) -> str:
+    if geometry.type == "Polygon":
+        return _polygon_to_kml(geometry.coordinates)
+
+    if geometry.type == "MultiPolygon":
+        polygons = [segment for segment in geometry.coordinates if isinstance(segment, list)]
+        polygon_sections = [section for section in (_polygon_to_kml(polygon) for polygon in polygons) if section]
+        if not polygon_sections:
+            return ""
+        return f"<MultiGeometry>{''.join(polygon_sections)}</MultiGeometry>"
+
+    return ""
+
+
+def _build_kml_document(project: dict[str, Any], metadata: dict[str, Any], geometry: CadastreGeometry) -> str:
+    raw_project_name = str(project.get("name") or f"Project {project['id']}")
+    raw_cadastre_name = str(metadata.get("cadastral_reference") or raw_project_name)
+    raw_normalized_address = str(metadata.get("address") or project.get("address") or "Unknown address")
+    project_name = html.escape(raw_project_name)
+    cadastre_name = html.escape(raw_cadastre_name)
+    surface_value = metadata.get("surface_m2")
+    surface_text = f"{float(surface_value):.2f} m2" if isinstance(surface_value, (int, float)) else "Unknown"
+    polygon_markup = _geometry_to_kml(geometry)
+    if not polygon_markup:
+        msg = "Parcel geometry is not available for KML export."
+        raise HTTPException(status_code=404, detail=msg)
+
+    description = html.escape(
+        f"Address: {raw_normalized_address}; Cadastre: {metadata.get('cadastral_reference') or 'unknown'}; "
+        f"Surface: {surface_text}"
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<kml xmlns="http://www.opengis.net/kml/2.2">'
+        "<Document>"
+        f"<name>{project_name}</name>"
+        "<Placemark>"
+        f"<name>{cadastre_name}</name>"
+        f"<description>{description}</description>"
+        "<Style>"
+        "<LineStyle><color>ff0f5bd3</color><width>2</width></LineStyle>"
+        "<PolyStyle><color>660f5bd3</color></PolyStyle>"
+        "</Style>"
+        f"{polygon_markup}"
+        "</Placemark>"
+        "</Document>"
+        "</kml>"
+    )
+
+
 @router.get("", response_model=CadastreSummary)
 def get_project_cadastre(project_id: int) -> CadastreSummary:
     """Return the latest Geoportail-derived cadastre summary for one project."""
@@ -77,24 +224,9 @@ def get_project_cadastre(project_id: int) -> CadastreSummary:
         if project is None:
             raise HTTPException(status_code=404, detail="Project not found.")
 
-        chunk_row = conn.execute(
-            """
-            SELECT metadata, created_at
-            FROM chunks
-            WHERE project_id = ? AND source_type = 'api' AND file_id IS NULL
-            ORDER BY id DESC
-            LIMIT 1
-            """,
-            (project_id,),
-        ).fetchone()
-
-        if chunk_row is not None:
-            try:
-                metadata = json.loads(str(chunk_row["metadata"]))
-            except json.JSONDecodeError:
-                metadata = {}
-            if not isinstance(metadata, dict):
-                metadata = {}
+        metadata, created_at = _load_latest_api_metadata(conn, project_id)
+        if metadata is not None:
+            geometry = _extract_geometry(metadata.get("parcel_geometry"))
 
             return CadastreSummary(
                 project_id=project_id,
@@ -106,8 +238,9 @@ def get_project_cadastre(project_id: int) -> CadastreSummary:
                 parcel_label=_safe_str(metadata.get("parcel_label")),
                 parcel_objectid=_safe_int(metadata.get("parcel_objectid")),
                 parcel_nature_code=_safe_int(metadata.get("parcel_nature_code")),
-                has_parcel_geometry=bool(metadata.get("parcel_geometry")),
-                last_updated=str(chunk_row["created_at"]) if chunk_row["created_at"] is not None else None,
+                has_parcel_geometry=geometry is not None,
+                parcel_geometry=geometry,
+                last_updated=created_at,
                 error_message=None,
             )
 
@@ -136,5 +269,30 @@ def get_project_cadastre(project_id: int) -> CadastreSummary:
             last_updated=last_updated,
             error_message=error_message,
         )
+    finally:
+        conn.close()
+
+
+@router.get("/kml")
+def download_project_cadastre_kml(project_id: int) -> Response:
+    """Return the latest parcel geometry as a Google Earth KML document."""
+    conn = get_db_connection()
+    try:
+        project = get_project(conn, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+
+        metadata, _created_at = _load_latest_api_metadata(conn, project_id)
+        if metadata is None:
+            raise HTTPException(status_code=404, detail="No cadastre enrichment found for this project.")
+
+        geometry = _extract_geometry(metadata.get("parcel_geometry"))
+        if geometry is None:
+            raise HTTPException(status_code=404, detail="No parcel geometry found for this project.")
+
+        kml = _build_kml_document(project=project, metadata=metadata, geometry=geometry)
+        cadastral_reference = _safe_str(metadata.get("cadastral_reference")) or f"project-{project_id}"
+        headers = {"Content-Disposition": f'attachment; filename="{cadastral_reference}.kml"'}
+        return Response(content=kml, media_type="application/vnd.google-earth.kml+xml", headers=headers)
     finally:
         conn.close()

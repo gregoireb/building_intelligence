@@ -77,6 +77,11 @@ export async function getCadastreSummary(projectId: number): Promise<CadastreSum
   return data
 }
 
+export function getCadastreKmlUrl(projectId: number): string {
+  const baseUrl = String(api.defaults.baseURL ?? 'http://localhost:8000').replace(/\/$/, '')
+  return `${baseUrl}/api/v1/projects/${projectId}/cadastre/kml`
+}
+
 export async function getCarbonSummary(projectId: number): Promise<CarbonSummary> {
   const { data } = await api.get<CarbonSummary>(`/api/v1/projects/${projectId}/carbon`)
   return data

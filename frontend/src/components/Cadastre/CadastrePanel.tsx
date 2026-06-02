@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 
-import { getCadastreSummary } from '../../services/api'
+import { getCadastreKmlUrl, getCadastreSummary } from '../../services/api'
 import type { CadastreSummary } from '../../types'
 
 interface CadastrePanelProps {
@@ -36,6 +36,32 @@ function formatStatusLabel(status: string): string {
     default:
       return 'Non lance'
   }
+}
+
+function countVertices(summary: CadastreSummary | undefined): string {
+  const geometry = summary?.parcel_geometry
+  if (!geometry) {
+    return 'Unknown'
+  }
+
+  if (geometry.type === 'Polygon') {
+    const rings = Array.isArray(geometry.coordinates) ? geometry.coordinates : []
+    const outerRing = Array.isArray(rings[0]) ? rings[0] : []
+    return `${outerRing.length} vertices`
+  }
+
+  if (geometry.type === 'MultiPolygon') {
+    const polygons = Array.isArray(geometry.coordinates) ? geometry.coordinates : []
+    let total = 0
+    for (const polygon of polygons) {
+      if (Array.isArray(polygon) && Array.isArray(polygon[0])) {
+        total += polygon[0].length
+      }
+    }
+    return total > 0 ? `${total} vertices` : 'Unknown'
+  }
+
+  return 'Unknown'
 }
 
 function statusClasses(status: string): string {
@@ -81,6 +107,7 @@ export function CadastrePanel({ projectId }: CadastrePanelProps): JSX.Element {
 
   const summary = cadastreQuery.data
   const isAvailable = summary.status === 'available'
+  const kmlUrl = getCadastreKmlUrl(projectId)
 
   return (
     <section className="space-y-4">
@@ -111,14 +138,46 @@ export function CadastrePanel({ projectId }: CadastrePanelProps): JSX.Element {
       </div>
 
       {isAvailable && (
-        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-          <InfoCard label="Adresse normalisee" value={summary.normalized_address ?? 'Unknown'} />
-          <InfoCard label="Reference cadastrale" value={summary.cadastral_reference ?? 'Unknown'} />
-          <InfoCard label="Coordonnees" value={formatCoordinates(summary)} />
-          <InfoCard label="Surface parcelle" value={formatSurface(summary.surface_m2)} />
-          <InfoCard label="Libelle parcelle" value={summary.parcel_label ?? 'Unknown'} />
-          <InfoCard label="Geometrie parcelle" value={summary.has_parcel_geometry ? 'Available' : 'Unavailable'} />
-        </div>
+        <>
+          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            <InfoCard label="Adresse normalisee" value={summary.normalized_address ?? 'Unknown'} />
+            <InfoCard label="Reference cadastrale" value={summary.cadastral_reference ?? 'Unknown'} />
+            <InfoCard label="Coordonnees" value={formatCoordinates(summary)} />
+            <InfoCard label="Surface parcelle" value={formatSurface(summary.surface_m2)} />
+            <InfoCard label="Libelle parcelle" value={summary.parcel_label ?? 'Unknown'} />
+            <InfoCard label="Polygone" value={summary.has_parcel_geometry ? countVertices(summary) : 'Unavailable'} />
+          </div>
+
+          {summary.has_parcel_geometry && (
+            <div className="panel p-5">
+              <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+                <div>
+                  <h4 className="text-sm font-semibold text-ink">Export parcelle</h4>
+                  <p className="mt-1 text-sm text-slate-600">
+                    Le polygone cadastral est disponible en GeoJSON ci-dessous et en KML pour Google Earth.
+                  </p>
+                </div>
+                <a
+                  href={kmlUrl}
+                  className="inline-flex w-fit items-center rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-white"
+                >
+                  Download KML
+                </a>
+              </div>
+
+              {summary.parcel_geometry && (
+                <details className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4">
+                  <summary className="cursor-pointer text-sm font-semibold text-slate-700">
+                    Voir le polygone GeoJSON
+                  </summary>
+                  <pre className="mt-3 overflow-x-auto rounded-lg bg-slate-900 p-4 text-xs text-slate-100">
+                    {JSON.stringify(summary.parcel_geometry, null, 2)}
+                  </pre>
+                </details>
+              )}
+            </div>
+          )}
+        </>
       )}
     </section>
   )

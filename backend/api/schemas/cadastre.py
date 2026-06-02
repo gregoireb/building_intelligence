@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 
@@ -10,6 +12,13 @@ class CadastreCoordinates(BaseModel):
 
     lat: float | None = None
     lon: float | None = None
+
+
+class CadastreGeometry(BaseModel):
+    """GeoJSON-compatible parcel geometry."""
+
+    type: str
+    coordinates: list[Any]
 
 
 class CadastreSummary(BaseModel):
@@ -28,5 +37,6 @@ class CadastreSummary(BaseModel):
     parcel_objectid: int | None = None
     parcel_nature_code: int | None = None
     has_parcel_geometry: bool = False
+    parcel_geometry: CadastreGeometry | None = None
     last_updated: str | None = None
     error_message: str | None = None

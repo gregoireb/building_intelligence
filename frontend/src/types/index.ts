@@ -63,6 +63,11 @@ export interface CadastreCoordinates {
   lon?: number | null
 }
 
+export interface CadastreGeometry {
+  type: string
+  coordinates: unknown[]
+}
+
 export interface CadastreSummary {
   project_id: number
   status: string
@@ -75,6 +80,7 @@ export interface CadastreSummary {
   parcel_objectid?: number | null
   parcel_nature_code?: number | null
   has_parcel_geometry: boolean
+  parcel_geometry?: CadastreGeometry | null
   last_updated?: string | null
   error_message?: string | null
 }

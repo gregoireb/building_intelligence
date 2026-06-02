@@ -161,3 +161,12 @@ def test_cadastre_endpoint_returns_latest_geoportail_summary(tmp_path: Path, mon
         assert payload["surface_m2"] == 491.0
         assert payload["coordinates"] == {"lat": 49.604090295, "lon": 6.133074868}
         assert payload["has_parcel_geometry"] is True
+        assert payload["parcel_geometry"]["type"] == "Polygon"
+        assert payload["parcel_geometry"]["coordinates"][0][0] == [6.133, 49.604]
+
+        kml_resp = client.get(f"/api/v1/projects/{project_id}/cadastre/kml")
+        assert kml_resp.status_code == 200
+        assert "application/vnd.google-earth.kml+xml" in kml_resp.headers["content-type"]
+        assert "075D00142001319.kml" in kml_resp.headers["content-disposition"]
+        assert "<Polygon>" in kml_resp.text
+        assert "12, Avenue de la Gare 1610 Luxembourg" in kml_resp.text
