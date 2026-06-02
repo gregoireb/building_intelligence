@@ -14,7 +14,7 @@ Assistant IA pour inspecteurs SECO. L'utilisateur cree un projet avec une adress
 | Package manager | uv |
 | Database | SQLite + sqlite-vec |
 | Embeddings | sentence-transformers `all-MiniLM-L6-v2` |
-| Agent orchestration | LangGraph `create_react_agent` |
+| Agent orchestration | LangChain `create_agent` (built on LangGraph runtime) |
 | LLM | Groq `llama-3.1-8b-instant` |
 | BIM | IfcOpenShell |
 | PDF | PyMuPDF + Tesseract (OCR fallback) |
@@ -114,4 +114,5 @@ If a viewer shows empty or invalid vector tables, verify with backend runtime in
 | LLM calls per question | 2 | 2-4 |
 | Groq free tier impact | Low | Medium |
 | Interview signal | Good | Strong |
-| Added dependencies | None | `langchain-groq`, `langchain-core` |
+| Added dependencies | None | `langchain`, `langchain-groq` |
+
