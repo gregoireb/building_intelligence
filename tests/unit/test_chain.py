@@ -1,4 +1,4 @@
-﻿"""Unit tests for LangGraph ReAct tool-calling chain."""
+"""Unit tests for the LangChain agent-backed tool-calling chain."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def test_chain_single_tool_route(monkeypatch, connection) -> None:
         ToolMessage(content=json.dumps({"sources": [{"type": "sql_summary", "project_id": project_id}]}), name="sql_query", tool_call_id="t1"),
         AIMessage(content="There are structured metrics available."),
     ]
-    monkeypatch.setattr("backend.rag.chain.create_react_agent", lambda *_args, **_kwargs: _FakeAgent(messages))
+    monkeypatch.setattr("backend.rag.chain.create_agent", lambda *_args, **_kwargs: _FakeAgent(messages))
 
     result = run_chat_graph(connection, project_id, "How many records are there?")
     assert result["route"] == "sql_query"
@@ -83,7 +83,7 @@ def test_chain_multi_tool_route(monkeypatch, connection) -> None:
         ToolMessage(content=json.dumps({"sources": [{"type": "carbon_report", "material": "steel"}]}), name="carbon_summary", tool_call_id="t2"),
         AIMessage(content="Level 2 has cracks and steel drives carbon impact."),
     ]
-    monkeypatch.setattr("backend.rag.chain.create_react_agent", lambda *_args, **_kwargs: _FakeAgent(messages))
+    monkeypatch.setattr("backend.rag.chain.create_agent", lambda *_args, **_kwargs: _FakeAgent(messages))
 
     result = run_chat_graph(connection, project_id, "What are cracks on level 2 and carbon footprint?")
     assert result["route"] == "multi_tool"
@@ -128,10 +128,10 @@ def test_chain_retries_when_first_pass_skips_tools(monkeypatch, connection) -> N
     )
     agents = [first_pass, second_pass]
 
-    def _fake_create_react_agent(*_args, **_kwargs):
+    def _fake_create_agent(*_args, **_kwargs):
         return agents.pop(0)
 
-    monkeypatch.setattr("backend.rag.chain.create_react_agent", _fake_create_react_agent)
+    monkeypatch.setattr("backend.rag.chain.create_agent", _fake_create_agent)
 
     result = run_chat_graph(connection, project_id, "Which defects were observed?")
     assert result["route"] == "vector_search"
@@ -245,28 +245,12 @@ def test_grounded_fallback_sources_include_distance(connection, monkeypatch) -> 
 
     monkeypatch.setattr("backend.rag.chain.embed_text", lambda _query: embedding)
 
-    class _FakeCompletions:
-        @staticmethod
-        def create(**_kwargs):
-            class _Message:
+    class _FakeModel:
+        def invoke(self, _messages):
+            class _Result:
                 content = "Grounded answer"
 
-            class _Choice:
-                message = _Message()
-
-            class _Response:
-                choices = [_Choice()]
-
-            return _Response()
-
-    class _FakeChat:
-        completions = _FakeCompletions()
-
-    class _FakeClient:
-        chat = _FakeChat()
-
-    class _FakeModel:
-        _client = _FakeClient()
+            return _Result()
 
     monkeypatch.setattr(chain_module, "_get_model", lambda: _FakeModel())
 

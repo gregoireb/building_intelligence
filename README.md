@@ -29,13 +29,13 @@ Strict separation between backend and frontend - swappable independently.
 
 ```text
 building-intelligence/
-|-- backend/        <- FastAPI · Python 3.12 · uv
+|-- backend/        <- FastAPI - Python 3.12 - uv
 |   |-- api/        <- REST endpoints (/api/v1/...)
 |   |-- pipeline/   <- connectors (PDF, IFC, API) + transforms
 |   |-- rag/        <- embeddings + retrieval + LLM
 |   |-- db/         <- SQLite + sqlite-vec
 |   `-- core/       <- config, settings
-|-- frontend/       <- React 18 · Vite · TypeScript · Tailwind
+|-- frontend/       <- React 18 - Vite - TypeScript - Tailwind
 |-- data/samples/   <- sample PDF and IFC files
 `-- tests/
 ```
@@ -72,7 +72,7 @@ This means the cadastral context is visible directly in the project UI and is al
 | Package manager | uv |
 | Database | SQLite + sqlite-vec (vector search) |
 | Embeddings | sentence-transformers `all-MiniLM-L6-v2` |
-| Agentic orchestration | LangGraph |
+| Agentic orchestration | LangChain `create_agent` (built on LangGraph runtime) |
 | BIM parsing | IfcOpenShell |
 | PDF parsing | PyMuPDF + Tesseract (OCR fallback) |
 | LLM | Groq - `llama-3.1-8b-instant` (free tier) |
@@ -203,11 +203,11 @@ GET    /health
 
 ## Routing architecture trade-offs
 
-| Dimension | Custom router | LangGraph |
+| Dimension | Custom router | LangChain agent |
 |----------|---------------|-----------|
 | Routing logic | Keyword frequency | LLM decision |
-| Dependencies | None | `langgraph` |
-| Explainability | Low | High - graph is inspectable |
+| Dependencies | None | `langchain`, `langchain-groq` |
+| Explainability | Low | High - tool execution is inspectable |
 | Industry alignment | Poor | Strong |
 | Complexity | Low | Medium |
 
@@ -257,3 +257,4 @@ Embodied carbon (scope A1-A3) is estimated from IFC material quantities x ICE Da
 ---
 
 *Deadline: Friday 5 June 2026*
+
