@@ -45,7 +45,7 @@ building-intelligence/
 |--------|--------|-----------------|
 | Inspection reports (synthetic) | PDF (text + scanned) | Defects, observations, dates |
 | IFC/BIM open models | `.ifc` | Materials, elements, storeys, quantities |
-| geoportail.lu WFS | API | Surface, usage, coordinates, cadastral reference |
+| geoportail.lu (API v4 + OGC Features) | API | Surface, parcel polygon, coordinates, cadastral reference |
 
 **Extensible by design** — adding a new source means implementing one class (`DataConnector`), nothing else changes.
 

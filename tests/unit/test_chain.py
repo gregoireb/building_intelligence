@@ -172,6 +172,30 @@ def test_sql_query_tool_returns_real_metrics(connection) -> None:
     assert metrics["geoportail_surface_m2"] == 120.0
 
 
+def test_retrieve_project_chunks_falls_back_without_embeddings(connection, monkeypatch) -> None:
+    """Chunk retrieval should avoid embedding queries when a project has no stored vectors."""
+    project_id = create_project(connection, name="API Only", address="Luxembourg")
+    create_chunk(
+        connection,
+        project_id=project_id,
+        file_id=None,
+        source_type="api",
+        text="Building at 12, Avenue de la Gare 1610 Luxembourg; coordinates: 49.604090295, 6.133074868.",
+        metadata={"coordinates": [6.133074868, 49.604090295]},
+    )
+
+    from backend.rag import chain as chain_module
+
+    monkeypatch.setattr(
+        "backend.rag.chain.embed_text",
+        lambda _query: (_ for _ in ()).throw(AssertionError("embed_text should not be called without embeddings")),
+    )
+
+    rows = chain_module._retrieve_project_chunks_for_question(connection, project_id, "quelles sont les coordonnees ?")
+    assert rows
+    assert "Avenue de la Gare" in str(rows[0]["text"])
+
+
 def test_vector_search_tool_sources_include_distance(connection, monkeypatch) -> None:
     """vector_search should carry per-source distance in the tool `sources` payload."""
     project_id = create_project(connection, name="Vector Sources")

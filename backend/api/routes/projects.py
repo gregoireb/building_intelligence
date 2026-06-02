@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, status
+import logging
+
+from fastapi import APIRouter, BackgroundTasks, HTTPException, status
 
 from backend.api.schemas import ProjectCreate, ProjectResponse
 from backend.core.storage import delete_project as delete_project_files
@@ -13,8 +15,10 @@ from backend.db.database import (
     get_project_with_file_count,
     list_projects,
 )
+from backend.pipeline.orchestrator import embed_project_chunks, ingest_project_address
 
 router = APIRouter(prefix="/api/v1/projects", tags=["projects"])
+logger = logging.getLogger(__name__)
 
 
 def _project_with_file_count(row: dict) -> ProjectResponse:
@@ -29,6 +33,17 @@ def _project_with_file_count(row: dict) -> ProjectResponse:
     )
 
 
+def _embed_project_address_chunks(project_id: int) -> None:
+    """Complete background embedding for API chunks created during project creation."""
+    conn = get_db_connection()
+    try:
+        embed_project_chunks(project_id=project_id, conn=conn)
+    except Exception as exc:
+        logger.warning("Geoportail embedding failed for project %s: %s", project_id, exc)
+    finally:
+        conn.close()
+
+
 @router.get("", response_model=list[ProjectResponse])
 def get_projects() -> list[ProjectResponse]:
     """List every project with a computed file count."""
@@ -40,7 +55,7 @@ def get_projects() -> list[ProjectResponse]:
 
 
 @router.post("", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
-def post_project(payload: ProjectCreate) -> ProjectResponse:
+def post_project(payload: ProjectCreate, background_tasks: BackgroundTasks) -> ProjectResponse:
     """Create a new project from name/description/address payload."""
     conn = get_db_connection()
     try:
@@ -50,6 +65,18 @@ def post_project(payload: ProjectCreate) -> ProjectResponse:
             description=payload.description,
             address=payload.address,
         )
+        if payload.address and payload.address.strip():
+            try:
+                enrichment_result = ingest_project_address(
+                    project_id=project_id,
+                    address=payload.address,
+                    conn=conn,
+                    embed_vectors=False,
+                )
+                if enrichment_result.get("status") == "success" and int(enrichment_result.get("chunk_count", 0)) > 0:
+                    background_tasks.add_task(_embed_project_address_chunks, project_id)
+            except Exception as exc:
+                logger.warning("Geoportail enrichment failed for project %s: %s", project_id, exc)
         row = get_project(conn, project_id)
         if row is None:
             raise HTTPException(status_code=500, detail="Project created but cannot be loaded.")

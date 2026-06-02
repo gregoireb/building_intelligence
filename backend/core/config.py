@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     API_HOST: str = "0.0.0.0"
     API_PORT: int = 8000
     LOG_LEVEL: str = "INFO"
+    GEOPORTAIL_GEOCODE_URL: str = "https://apiv4.geoportail.lu/geocode/search"
+    GEOPORTAIL_PARCELS_URL: str = "https://features.geoportail.lu/collections/359/items"
     GEOPORTAIL_WFS_URL: str = "https://map.geoportail.lu/geowebcache/service/wfs"
     GEOPORTAIL_WFS_TYPENAME: str = "cadastre:batiments"
     GEOPORTAIL_TIMEOUT_SECONDS: int = 20

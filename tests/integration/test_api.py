@@ -19,6 +19,18 @@ def test_projects_first_load_persists_and_supports_crud(tmp_path: Path, monkeypa
     monkeypatch.setattr("backend.db.database.PROJECT_FILES_DIR", files_root)
     monkeypatch.setattr("backend.core.storage.PROJECT_FILES_DIR", files_root)
     from backend.main import app
+    enrichment_calls: list[tuple[int, str, bool]] = []
+    embedding_calls: list[int] = []
+
+    def _fake_ingest_project_address(project_id: int, address: str, conn, embed_vectors: bool = True) -> dict:  # noqa: ANN001
+        enrichment_calls.append((project_id, address, embed_vectors))
+        return {"project_id": project_id, "status": "success", "chunk_count": 1, "error_msg": "", "duration_ms": 1}
+
+    def _fake_embed_project_address_chunks(project_id: int) -> None:
+        embedding_calls.append(project_id)
+
+    monkeypatch.setattr("backend.api.routes.projects.ingest_project_address", _fake_ingest_project_address)
+    monkeypatch.setattr("backend.api.routes.projects._embed_project_address_chunks", _fake_embed_project_address_chunks)
 
     with TestClient(app) as client:
         # First-load regression check: startup init must create schema before first request.
@@ -38,6 +50,8 @@ def test_projects_first_load_persists_and_supports_crud(tmp_path: Path, monkeypa
         created = create_resp.json()
         project_id = int(created["id"])
         assert created["file_count"] == 0
+        assert enrichment_calls == [(project_id, "10 rue de test", False)]
+        assert embedding_calls == [project_id]
 
         list_resp = client.get("/api/v1/projects")
         assert list_resp.status_code == 200

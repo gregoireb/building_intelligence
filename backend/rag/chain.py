@@ -364,21 +364,8 @@ def _retrieve_project_chunks_for_question(
     question: str,
     limit: int = 8,
 ) -> list[sqlite3.Row]:
-    query_embedding = embed_text(question)
-    try:
-        vector_blob = sqlite_vec.serialize_float32(query_embedding)
-        return conn.execute(
-            """
-            SELECT c.id, c.source_type, c.text, c.metadata, vec_distance_cosine(e.embedding, ?) AS distance
-            FROM chunk_embeddings e
-            JOIN chunks c ON c.id = e.chunk_id
-            WHERE c.project_id = ?
-            ORDER BY distance ASC
-            LIMIT ?
-            """,
-            (vector_blob, project_id, int(limit)),
-        ).fetchall()
-    except sqlite3.Error:
+    has_embeddings = _project_has_embeddings(conn, project_id)
+    if not has_embeddings:
         return conn.execute(
             """
             SELECT id, source_type, text, metadata
@@ -389,6 +376,50 @@ def _retrieve_project_chunks_for_question(
             """,
             (project_id, int(limit)),
         ).fetchall()
+
+    query_embedding = embed_text(question)
+    try:
+        vector_blob = sqlite_vec.serialize_float32(query_embedding)
+        rows = conn.execute(
+            """
+            SELECT c.id, c.source_type, c.text, c.metadata, vec_distance_cosine(e.embedding, ?) AS distance
+            FROM chunk_embeddings e
+            JOIN chunks c ON c.id = e.chunk_id
+            WHERE c.project_id = ?
+            ORDER BY distance ASC
+            LIMIT ?
+            """,
+            (vector_blob, project_id, int(limit)),
+        ).fetchall()
+        if rows:
+            return rows
+    except sqlite3.Error:
+        pass
+
+    return conn.execute(
+        """
+        SELECT id, source_type, text, metadata
+        FROM chunks
+        WHERE project_id = ?
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (project_id, int(limit)),
+    ).fetchall()
+
+
+def _project_has_embeddings(conn: sqlite3.Connection, project_id: int) -> bool:
+    row = conn.execute(
+        """
+        SELECT 1
+        FROM chunk_embeddings e
+        JOIN chunks c ON c.id = e.chunk_id
+        WHERE c.project_id = ?
+        LIMIT 1
+        """,
+        (project_id,),
+    ).fetchone()
+    return row is not None
 
 
 @lru_cache(maxsize=1)
@@ -414,32 +445,36 @@ def _build_tools(conn: sqlite3.Connection, default_project_id: int):
     def vector_search(query: str, project_id: int | None = None) -> str:
         """Retrieve semantically similar chunks from sqlite-vec for narrative questions."""
         current_project_id = project_id if project_id is not None else default_project_id
-        query_embedding = embed_text(query)
         rows: list[dict[str, Any]] = []
-        try:
-            vector_blob = sqlite_vec.serialize_float32(query_embedding)
-            result = conn.execute(
-                """
-                SELECT c.id, c.source_type, c.text, c.metadata, vec_distance_cosine(e.embedding, ?) AS distance
-                FROM chunk_embeddings e
-                JOIN chunks c ON c.id = e.chunk_id
-                WHERE c.project_id = ?
-                ORDER BY distance ASC
-                LIMIT 8
-                """,
-                (vector_blob, current_project_id),
-            ).fetchall()
-            for row in result:
-                rows.append(
-                    {
-                        "id": int(row["id"]),
-                        "source_type": str(row["source_type"]),
-                        "text": str(row["text"]),
-                        "metadata": json.loads(row["metadata"]),
-                        "distance": float(row["distance"]),
-                    }
-                )
-        except sqlite3.Error:
+        if _project_has_embeddings(conn, current_project_id):
+            query_embedding = embed_text(query)
+            try:
+                vector_blob = sqlite_vec.serialize_float32(query_embedding)
+                result = conn.execute(
+                    """
+                    SELECT c.id, c.source_type, c.text, c.metadata, vec_distance_cosine(e.embedding, ?) AS distance
+                    FROM chunk_embeddings e
+                    JOIN chunks c ON c.id = e.chunk_id
+                    WHERE c.project_id = ?
+                    ORDER BY distance ASC
+                    LIMIT 8
+                    """,
+                    (vector_blob, current_project_id),
+                ).fetchall()
+                for row in result:
+                    rows.append(
+                        {
+                            "id": int(row["id"]),
+                            "source_type": str(row["source_type"]),
+                            "text": str(row["text"]),
+                            "metadata": json.loads(row["metadata"]),
+                            "distance": float(row["distance"]),
+                        }
+                    )
+            except sqlite3.Error:
+                rows = []
+
+        if not rows:
             fallback = conn.execute(
                 """
                 SELECT id, source_type, text, metadata
