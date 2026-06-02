@@ -1,6 +1,7 @@
 import axios from 'axios'
 
 import type {
+  CadastreSummary,
   CarbonSummary,
   ChatMessage,
   ChatResponse,
@@ -69,6 +70,11 @@ export async function getChatHistory(projectId: number): Promise<ChatMessage[]> 
 
 export async function clearChat(projectId: number): Promise<void> {
   await api.delete(`/api/v1/projects/${projectId}/chat`)
+}
+
+export async function getCadastreSummary(projectId: number): Promise<CadastreSummary> {
+  const { data } = await api.get<CadastreSummary>(`/api/v1/projects/${projectId}/cadastre`)
+  return data
 }
 
 export async function getCarbonSummary(projectId: number): Promise<CarbonSummary> {
