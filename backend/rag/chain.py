@@ -27,22 +27,12 @@ def run_chat_graph(conn: sqlite3.Connection, project_id: int, question: str) -> 
     _validate_connection(conn)
 
     tools = _build_tools(conn, project_id)
-    try:
-        messages = _invoke_react_agent(
-            tools=tools,
-            project_id=project_id,
-            question=question,
-            system_prompt=AGENT_SYSTEM_PROMPT,
-        )
-    except Exception as exc:
-        if _is_agent_tool_call_failure(exc):
-            logger.warning(
-                "Agent tool call failed for project %s; using grounded fallback answer.",
-                project_id,
-                exc_info=True,
-            )
-            return _build_grounded_fallback_answer(conn, project_id, question)
-        raise
+    messages = _invoke_react_agent(
+        tools=tools,
+        project_id=project_id,
+        question=question,
+        system_prompt=AGENT_SYSTEM_PROMPT,
+    )
     output = _agent_output_from_messages(messages)
 
     # If the model skipped tools, force one retry with an explicit tool-call requirement.
@@ -50,22 +40,12 @@ def run_chat_graph(conn: sqlite3.Connection, project_id: int, question: str) -> 
         retry_prompt = (
             f"{AGENT_SYSTEM_PROMPT} Before your final answer, you MUST call at least one tool."
         )
-        try:
-            retry_messages = _invoke_react_agent(
-                tools=tools,
-                project_id=project_id,
-                question=question,
-                system_prompt=retry_prompt,
-            )
-        except Exception as exc:
-            if _is_agent_tool_call_failure(exc):
-                logger.warning(
-                    "Retrying agent tool call failed for project %s; using grounded fallback answer.",
-                    project_id,
-                    exc_info=True,
-                )
-                return _build_grounded_fallback_answer(conn, project_id, question)
-            raise
+        retry_messages = _invoke_react_agent(
+            tools=tools,
+            project_id=project_id,
+            question=question,
+            system_prompt=retry_prompt,
+        )
         retry_output = _agent_output_from_messages(retry_messages)
         if retry_output["sources"]:
             output = retry_output
@@ -148,21 +128,6 @@ def _apply_grounded_response_guard(
     if answer and has_sources and not _looks_hallucinated(answer):
         return output
     return _build_grounded_fallback_answer(conn, project_id, question)
-
-
-def _is_agent_tool_call_failure(exc: Exception) -> bool:
-    """Detect provider-side tool-calling failures that should degrade gracefully."""
-    body = getattr(exc, "body", None)
-    if isinstance(body, dict):
-        error = body.get("error")
-        if isinstance(error, dict):
-            code = str(error.get("code") or "").lower()
-            message = str(error.get("message") or "").lower()
-            if code == "tool_use_failed" or "failed to call a function" in message:
-                return True
-
-    error_text = str(exc).lower()
-    return "tool_use_failed" in error_text or "failed to call a function" in error_text
 
 
 def _looks_hallucinated(answer: str) -> bool:

@@ -139,38 +139,6 @@ def test_chain_retries_when_first_pass_skips_tools(monkeypatch, connection) -> N
     assert not agents
 
 
-def test_chain_falls_back_when_provider_tool_call_fails(monkeypatch, connection) -> None:
-    """Provider-side tool call failures should degrade to grounded fallback instead of crashing."""
-    project_id = create_project(connection, name="Tool Failure")
-    create_chunk(
-        connection,
-        project_id=project_id,
-        file_id=None,
-        source_type="api",
-        text="Coordinates: 49.604090295, 6.133074868.",
-        metadata={"coordinates": [6.133074868, 49.604090295]},
-    )
-
-    def _raise_tool_failure(*_args, **_kwargs):
-        raise RuntimeError(
-            "tool_use_failed: Failed to call a function. invalid_request_error"
-        )
-
-    fallback_result = {
-        "route": "grounded_fallback",
-        "response": "The project coordinates are 49.604090295, 6.133074868.",
-        "sources": [{"type": "chunk", "id": 1, "source_type": "api", "text": "Coordinates"}],
-    }
-
-    from backend.rag import chain as chain_module
-
-    monkeypatch.setattr("backend.rag.chain.create_agent", _raise_tool_failure)
-    monkeypatch.setattr(chain_module, "_build_grounded_fallback_answer", lambda *_args, **_kwargs: fallback_result)
-
-    result = run_chat_graph(connection, project_id, "What are the coordinates?")
-    assert result == fallback_result
-
-
 def test_sql_query_tool_returns_real_metrics(connection) -> None:
     """sql_query tool should return useful quantities (area/volume/year), not only chunk counts."""
     project_id = create_project(connection, name="Metrics", address="Luxembourg")

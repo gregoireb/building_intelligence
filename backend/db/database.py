@@ -57,9 +57,7 @@ def get_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
     Side effects:
         Loads the sqlite-vec extension on the connection.
     """
-    # LangChain agents may execute tools in worker threads, so chat-time reads
-    # must be allowed to reuse the same SQLite connection across threads.
-    connection = sqlite3.connect(_resolve_db_path(db_path), check_same_thread=False)
+    connection = sqlite3.connect(_resolve_db_path(db_path))
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON;")
     connection.enable_load_extension(True)
