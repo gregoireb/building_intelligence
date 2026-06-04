@@ -58,6 +58,33 @@ export interface ChatMessage {
   created_at: string
 }
 
+export interface CadastreCoordinates {
+  lat?: number | null
+  lon?: number | null
+}
+
+export interface CadastreGeometry {
+  type: string
+  coordinates: unknown[]
+}
+
+export interface CadastreSummary {
+  project_id: number
+  status: string
+  source: string
+  normalized_address?: string | null
+  cadastral_reference?: string | null
+  surface_m2?: number | null
+  coordinates?: CadastreCoordinates | null
+  parcel_label?: string | null
+  parcel_objectid?: number | null
+  parcel_nature_code?: number | null
+  has_parcel_geometry: boolean
+  parcel_geometry?: CadastreGeometry | null
+  last_updated?: string | null
+  error_message?: string | null
+}
+
 export interface CarbonRow {
   material: string
   volume_m3: number

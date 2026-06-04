@@ -16,6 +16,20 @@ from backend.rag.chain import run_chat_graph
 router = APIRouter(prefix="/api/v1/projects/{project_id}/chat", tags=["chat"])
 
 
+def _distance_to_similarity(distance: object) -> float | None:
+    if not isinstance(distance, (int, float)):
+        return None
+    similarity = 1.0 - float(distance)
+    return max(0.0, min(1.0, similarity))
+
+
+def _public_route_name(route_name: object) -> str:
+    normalized = str(route_name or "unknown")
+    if normalized == "grounded_fallback":
+        return "grounded_answer"
+    return normalized
+
+
 def _to_source_chunk(item: dict[str, Any]) -> SourceChunk:
     metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
     return SourceChunk(
@@ -24,7 +38,7 @@ def _to_source_chunk(item: dict[str, Any]) -> SourceChunk:
         source_id=str(item.get("source_id") or item.get("id") or "unknown"),
         page=metadata.get("page") if isinstance(metadata.get("page"), int) else None,
         storey=metadata.get("storey") if isinstance(metadata.get("storey"), str) else None,
-        score=float(item["distance"]) if isinstance(item.get("distance"), (int, float)) else None,
+        score=_distance_to_similarity(item.get("distance")),
     )
 
 
@@ -60,7 +74,7 @@ async def ask_project_chat(project_id: int, payload: ChatRequest) -> ChatRespons
         return ChatResponse(
             answer=answer,
             sources=sources,
-            route_used=str(result.get("route") or "unknown"),
+            route_used=_public_route_name(result.get("route")),
             created_at=datetime.now(tz=timezone.utc),
         )
     finally:

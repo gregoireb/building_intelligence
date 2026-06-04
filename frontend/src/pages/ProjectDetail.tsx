@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useParams } from 'react-router-dom'
 
+import { CadastrePanel } from '../components/Cadastre/CadastrePanel'
 import { Chat } from '../components/Chat/Chat'
 import { CarbonDashboard } from '../components/CarbonDashboard/CarbonDashboard'
 import { FileList } from '../components/FileList/FileList'
@@ -9,12 +10,12 @@ import { FileUpload } from '../components/FileList/FileUpload'
 import { getFileStatus, getFiles, getProject } from '../services/api'
 import type { PipelineStatus } from '../types'
 
-type DetailTab = 'files' | 'chat' | 'carbon'
+type DetailTab = 'cadastre' | 'files' | 'chat' | 'carbon'
 
 export function ProjectDetail(): JSX.Element {
   const params = useParams<{ projectId: string }>()
   const projectId = Number(params.projectId)
-  const [activeTab, setActiveTab] = useState<DetailTab>('files')
+  const [activeTab, setActiveTab] = useState<DetailTab>('cadastre')
   const [refreshTick, setRefreshTick] = useState(0)
 
   const projectQuery = useQuery({
@@ -68,7 +69,7 @@ export function ProjectDetail(): JSX.Element {
       )}
 
       <nav className="flex flex-wrap gap-2">
-        {(['files', 'chat', 'carbon'] as const).map((tab) => (
+        {(['cadastre', 'files', 'chat', 'carbon'] as const).map((tab) => (
           <button
             key={tab}
             type="button"
@@ -77,7 +78,7 @@ export function ProjectDetail(): JSX.Element {
               activeTab === tab ? 'bg-accent text-white' : 'bg-slate-100 text-slate-700'
             }`}
           >
-            {tab === 'files' ? 'Files' : tab === 'chat' ? 'Chat' : 'Carbon'}
+            {tab === 'files' ? 'Files' : tab === 'chat' ? 'Chat' : tab === 'cadastre' ? 'Cadastre' : 'Carbon'}
           </button>
         ))}
       </nav>
@@ -107,6 +108,9 @@ export function ProjectDetail(): JSX.Element {
 
       {activeTab === 'chat' && (
         <Chat projectId={projectId} />
+      )}
+      {activeTab === 'cadastre' && (
+        <CadastrePanel projectId={projectId} />
       )}
       {activeTab === 'carbon' && (
         <CarbonDashboard projectId={projectId} />

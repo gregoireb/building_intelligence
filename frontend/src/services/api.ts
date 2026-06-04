@@ -1,6 +1,7 @@
 import axios from 'axios'
 
 import type {
+  CadastreSummary,
   CarbonSummary,
   ChatMessage,
   ChatResponse,
@@ -67,15 +68,18 @@ export async function getChatHistory(projectId: number): Promise<ChatMessage[]> 
   return data
 }
 
-export async function getSuggestions(projectId: number): Promise<string[]> {
-  const { data } = await api.get<string[]>('/api/v1/query/suggestions', {
-    params: { project_id: projectId },
-  })
+export async function clearChat(projectId: number): Promise<void> {
+  await api.delete(`/api/v1/projects/${projectId}/chat`)
+}
+
+export async function getCadastreSummary(projectId: number): Promise<CadastreSummary> {
+  const { data } = await api.get<CadastreSummary>(`/api/v1/projects/${projectId}/cadastre`)
   return data
 }
 
-export async function clearChat(projectId: number): Promise<void> {
-  await api.delete(`/api/v1/projects/${projectId}/chat`)
+export function getCadastreKmlUrl(projectId: number): string {
+  const baseUrl = String(api.defaults.baseURL ?? 'http://localhost:8000').replace(/\/$/, '')
+  return `${baseUrl}/api/v1/projects/${projectId}/cadastre/kml`
 }
 
 export async function getCarbonSummary(projectId: number): Promise<CarbonSummary> {

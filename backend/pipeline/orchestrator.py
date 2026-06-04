@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sqlite3
 import time
@@ -89,7 +90,7 @@ def _insert_chunks_with_ids(
     conn: sqlite3.Connection,
     chunks: list[Chunk],
     project_id: int,
-    file_id: int,
+    file_id: int | None,
     source_type: SourceType,
 ) -> list[int]:
     chunk_ids: list[int] = []
@@ -137,12 +138,151 @@ def _insert_carbon_reports(conn: sqlite3.Connection, chunks: list[Chunk], projec
 def _rebuild_project_router(conn: sqlite3.Connection, project_id: int) -> None:
     """Placeholder for project retrieval refresh after ingestion.
 
-    With the current LangGraph tool-calling architecture there is no per-project router
+    With the current tool-calling agent architecture there is no per-project router
     index to rebuild. We still keep this explicit hook because ingestion can take 10-30s
     and this is where any async post-processing/index refresh should live.
     """
     _ = conn
     _ = project_id
+
+
+def _load_unembedded_chunks(
+    conn: sqlite3.Connection,
+    project_id: int,
+    source_type: SourceType,
+    file_id: int | None = None,
+) -> list[Chunk]:
+    """Load persisted chunks that do not yet have a vector embedding."""
+    if file_id is None:
+        rows = conn.execute(
+            """
+            SELECT c.id, c.source_type, c.text, c.metadata
+            FROM chunks c
+            LEFT JOIN chunk_embeddings e ON e.chunk_id = c.id
+            WHERE c.project_id = ? AND c.source_type = ? AND e.chunk_id IS NULL
+            ORDER BY c.id ASC
+            """,
+            (project_id, source_type.value),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT c.id, c.source_type, c.text, c.metadata
+            FROM chunks c
+            LEFT JOIN chunk_embeddings e ON e.chunk_id = c.id
+            WHERE c.project_id = ? AND c.file_id = ? AND c.source_type = ? AND e.chunk_id IS NULL
+            ORDER BY c.id ASC
+            """,
+            (project_id, file_id, source_type.value),
+        ).fetchall()
+
+    chunks: list[Chunk] = []
+    for row in rows:
+        metadata = json.loads(str(row["metadata"]))
+        metadata["db_chunk_id"] = int(row["id"])
+        chunk_id = metadata.get("chunk_id")
+        chunks.append(
+            Chunk(
+                text=str(row["text"]),
+                source_type=source_type,
+                source_id=f"{source_type.value}:{row['id']}",
+                metadata=metadata,
+                chunk_id=str(chunk_id) if chunk_id else "",
+            )
+        )
+    return chunks
+
+
+def embed_project_chunks(
+    project_id: int,
+    conn: sqlite3.Connection,
+    source_type: SourceType = SourceType.API,
+    file_id: int | None = None,
+) -> int:
+    """Embed already-persisted project chunks that do not yet have vectors."""
+    pending_chunks = _load_unembedded_chunks(conn, project_id, source_type=source_type, file_id=file_id)
+    if not pending_chunks:
+        return 0
+
+    embedded_chunks = embed_chunks(pending_chunks)
+    return store_embeddings(conn, embedded_chunks)
+
+
+def ingest_project_address(
+    project_id: int,
+    address: str,
+    conn: sqlite3.Connection,
+    embed_vectors: bool = True,
+) -> dict[str, Any]:
+    """Enrich one project from its address and optionally embed persisted chunks."""
+    start = time.perf_counter()
+    source_type = SourceType.API
+    chunk_count = 0
+    error_msg = ""
+
+    try:
+        connector = _get_connector(source_type=source_type, file_path=None, address=address)
+    except Exception as exc:
+        duration_ms = int((time.perf_counter() - start) * 1000)
+        error_msg = str(exc)
+        create_pipeline_run(
+            connection=conn,
+            project_id=project_id,
+            file_id=None,
+            status="failed",
+            chunk_count=0,
+            error_msg=error_msg,
+            duration_ms=duration_ms,
+        )
+        return {
+            "project_id": project_id,
+            "status": "failed",
+            "chunk_count": 0,
+            "error_msg": error_msg,
+            "duration_ms": duration_ms,
+        }
+
+    result: ExtractionResult = connector.run()
+    if result.status in {ConnectorStatus.SUCCESS, ConnectorStatus.PARTIAL}:
+        status_label = result.status.value
+        db_chunk_ids = _insert_chunks_with_ids(
+            conn=conn,
+            chunks=result.chunks,
+            project_id=project_id,
+            file_id=None,
+            source_type=source_type,
+        )
+        chunk_count = len(db_chunk_ids)
+        if embed_vectors:
+            embedding_chunks = _build_chunks_for_embedding_storage(result.chunks, db_chunk_ids)
+            embedded_chunks = embed_chunks(embedding_chunks)
+            store_embeddings(conn, embedded_chunks)
+        _rebuild_project_router(conn, project_id)
+        error_msg = result.error_message or ""
+    else:
+        status_label = "failed"
+        if result.error_message:
+            error_msg = result.error_message
+        elif result.validation.errors:
+            error_msg = "; ".join(result.validation.errors)
+
+    duration_ms = int((time.perf_counter() - start) * 1000)
+    create_pipeline_run(
+        connection=conn,
+        project_id=project_id,
+        file_id=None,
+        status=status_label,
+        chunk_count=chunk_count,
+        error_msg=error_msg or None,
+        duration_ms=duration_ms,
+    )
+    return {
+        "project_id": project_id,
+        "status": status_label,
+        "chunk_count": chunk_count,
+        "error_msg": error_msg,
+        "duration_ms": duration_ms,
+    }
 
 
 async def ingest_file(
