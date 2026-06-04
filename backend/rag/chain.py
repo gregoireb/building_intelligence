@@ -1,19 +1,18 @@
-"""LangChain agent-backed tool-calling chain for project Q&A."""
+﻿"""LangGraph ReAct tool-calling chain for project Q&A."""
 
 from __future__ import annotations
 
 import json
 import logging
-import re
 import sqlite3
 from functools import lru_cache
 from typing import Any
 
+from groq import Groq
 import sqlite_vec
-from langchain.agents import create_agent
-from langchain_groq import ChatGroq
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
+from langgraph.prebuilt import create_react_agent
 
 from backend.core.config import settings
 from backend.rag.embedder import embed_text
@@ -22,76 +21,91 @@ from backend.rag.prompts import AGENT_SYSTEM_PROMPT
 logger = logging.getLogger(__name__)
 
 
+class _GroqToolCallingModel:
+    """Minimal LangGraph-compatible tool-calling chat model backed by Groq SDK."""
+
+    def __init__(
+        self,
+        client: Groq,
+        model_name: str,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self._client = client
+        self._model_name = model_name
+        self._tools = tools or []
+
+    def bind_tools(self, tools: list[Any], **_kwargs: Any) -> "_GroqToolCallingModel":
+        bound = [_tool_to_openai_dict(item) for item in tools]
+        return _GroqToolCallingModel(
+            client=self._client,
+            model_name=self._model_name,
+            tools=bound,
+        )
+
+    def invoke(self, messages: Any, _config: Any | None = None) -> AIMessage:
+        if isinstance(messages, dict):
+            sequence = messages.get("messages", [])
+        else:
+            sequence = messages
+
+        payload = _to_groq_messages(sequence)
+        completion = self._client.chat.completions.create(
+            model=self._model_name,
+            messages=payload,
+            tools=self._tools or None,
+            tool_choice="auto" if self._tools else "none",
+            temperature=0,
+        )
+        message = completion.choices[0].message
+        tool_calls: list[dict[str, Any]] = []
+        for tool_call in message.tool_calls or []:
+            arguments = tool_call.function.arguments or "{}"
+            try:
+                parsed_args = json.loads(arguments)
+            except json.JSONDecodeError:
+                parsed_args = {}
+            tool_calls.append(
+                {
+                    "id": tool_call.id,
+                    "name": tool_call.function.name,
+                    "args": parsed_args,
+                    "type": "tool_call",
+                }
+            )
+        return AIMessage(content=message.content or "", tool_calls=tool_calls)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Support both direct invoke-style calls and LangGraph dynamic model resolution."""
+        if len(args) >= 2:
+            # LangGraph dynamic model path: callable(state, runtime) -> runnable/model.
+            return self
+        if len(args) == 1:
+            return self.invoke(args[0], kwargs.get("config"))
+        return self
+
+
 def run_chat_graph(conn: sqlite3.Connection, project_id: int, question: str) -> dict[str, Any]:
     """Run a tool-calling ReAct agent and return response plus sources."""
     _validate_connection(conn)
 
     tools = _build_tools(conn, project_id)
     try:
-        messages = _invoke_react_agent(
-            tools=tools,
-            project_id=project_id,
-            question=question,
-            system_prompt=AGENT_SYSTEM_PROMPT,
+        # LangGraph 1.x uses state_modifier; some installed variants still expect prompt.
+        agent = create_react_agent(
+            _get_model(),
+            tools,
+            state_modifier=AGENT_SYSTEM_PROMPT,
         )
-    except Exception as exc:
-        if _is_agent_tool_call_failure(exc):
-            logger.warning(
-                "Agent tool call failed for project %s; using grounded fallback answer.",
-                project_id,
-                exc_info=True,
-            )
-            return _build_grounded_fallback_answer(conn, project_id, question)
-        raise
-    output = _agent_output_from_messages(messages)
-
-    # If the model skipped tools, force one retry with an explicit tool-call requirement.
-    if output["route"] == "vector_search" and not output["sources"]:
-        retry_prompt = (
-            f"{AGENT_SYSTEM_PROMPT} Before your final answer, you MUST call at least one tool."
+    except TypeError:
+        agent = create_react_agent(
+            _get_model(),
+            tools,
+            prompt=AGENT_SYSTEM_PROMPT,
         )
-        try:
-            retry_messages = _invoke_react_agent(
-                tools=tools,
-                project_id=project_id,
-                question=question,
-                system_prompt=retry_prompt,
-            )
-        except Exception as exc:
-            if _is_agent_tool_call_failure(exc):
-                logger.warning(
-                    "Retrying agent tool call failed for project %s; using grounded fallback answer.",
-                    project_id,
-                    exc_info=True,
-                )
-                return _build_grounded_fallback_answer(conn, project_id, question)
-            raise
-        retry_output = _agent_output_from_messages(retry_messages)
-        if retry_output["sources"]:
-            output = retry_output
-
-    return _apply_grounded_response_guard(conn, project_id, question, output)
-
-
-def _invoke_react_agent(
-    tools: list[Any],
-    project_id: int,
-    question: str,
-    system_prompt: str,
-) -> list[Any]:
-    """Invoke LangChain's agent once and return produced message objects."""
-    agent = create_agent(
-        model=_get_model(),
-        tools=tools,
-        system_prompt=system_prompt,
-    )
     agent_input = {"messages": [{"role": "user", "content": f"project_id={project_id}\nquestion={question}"}]}
     result = agent.invoke(agent_input, {"recursion_limit": int(settings.AGENT_RECURSION_LIMIT)})
-    return result.get("messages", [])
 
-
-def _agent_output_from_messages(messages: list[Any]) -> dict[str, Any]:
-    """Extract route, answer text, and deduplicated sources from agent messages."""
+    messages = result.get("messages", [])
     response = ""
     for message in reversed(messages):
         if isinstance(message, AIMessage) and isinstance(message.content, str) and message.content.strip():
@@ -128,11 +142,12 @@ def _agent_output_from_messages(messages: list[Any]) -> dict[str, Any]:
     else:
         route = "multi_tool"
 
-    return {
+    output = {
         "route": route,
         "response": response,
         "sources": deduped_sources,
     }
+    return _apply_grounded_response_guard(conn, project_id, question, output)
 
 
 def _apply_grounded_response_guard(
@@ -148,21 +163,6 @@ def _apply_grounded_response_guard(
     if answer and has_sources and not _looks_hallucinated(answer):
         return output
     return _build_grounded_fallback_answer(conn, project_id, question)
-
-
-def _is_agent_tool_call_failure(exc: Exception) -> bool:
-    """Detect provider-side tool-calling failures that should degrade gracefully."""
-    body = getattr(exc, "body", None)
-    if isinstance(body, dict):
-        error = body.get("error")
-        if isinstance(error, dict):
-            code = str(error.get("code") or "").lower()
-            message = str(error.get("message") or "").lower()
-            if code == "tool_use_failed" or "failed to call a function" in message:
-                return True
-
-    error_text = str(exc).lower()
-    return "tool_use_failed" in error_text or "failed to call a function" in error_text
 
 
 def _looks_hallucinated(answer: str) -> bool:
@@ -195,28 +195,7 @@ def _build_grounded_fallback_answer(conn: sqlite3.Connection, project_id: int, q
     source_refs: list[dict[str, Any]] = []
     for row in rows:
         chunk_id = int(row["id"])
-        metadata: dict[str, Any] = {}
-        try:
-            parsed_metadata = json.loads(str(row["metadata"]))
-            if isinstance(parsed_metadata, dict):
-                metadata = parsed_metadata
-        except (json.JSONDecodeError, TypeError):
-            metadata = {}
-
-        distance_value = None
-        if "distance" in row.keys() and isinstance(row["distance"], (int, float)):
-            distance_value = float(row["distance"])
-
-        source_refs.append(
-            {
-                "type": "chunk",
-                "id": chunk_id,
-                "source_type": str(row["source_type"]) if "source_type" in row.keys() else "chunk",
-                "text": str(row["text"]).strip(),
-                "metadata": metadata,
-                "distance": distance_value,
-            }
-        )
+        source_refs.append({"type": "chunk", "id": chunk_id})
         text = str(row["text"]).strip()
         if text:
             context_blocks.append(f"[chunk {chunk_id}] {text}")
@@ -224,11 +203,9 @@ def _build_grounded_fallback_answer(conn: sqlite3.Connection, project_id: int, q
     facts = _project_grounding_facts(conn, project_id)
     prompt = (
         "You are answering a construction project question.\n"
-        "Use only the provided chunk context and structured facts.\n"
-        "Provide the best possible answer from available evidence first.\n"
-        "If details are missing, explicitly state which parts are unknown.\n"
-        "Write naturally and directly.\n"
-        "Do not start with phrases like 'Based on the provided context' or 'From the context'.\n"
+        "Use only the provided chunk context.\n"
+        "Use structured facts when available.\n"
+        "If context is insufficient, say so clearly.\n"
         "Do not invent APIs, tools, URLs, or external references.\n"
         "Keep the answer concise and factual.\n\n"
         f"Question: {question}\n\n"
@@ -236,14 +213,16 @@ def _build_grounded_fallback_answer(conn: sqlite3.Connection, project_id: int, q
         "Context:\n"
         + "\n\n".join(context_blocks)
     )
-    completion = _get_model().invoke(
-        [
-            ("system", "Answer strictly from context."),
-            ("human", prompt),
-        ]
+    completion = _get_model()._client.chat.completions.create(
+        model=settings.GROQ_MODEL,
+        messages=[
+            {"role": "system", "content": "Answer strictly from context."},
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0,
+        tool_choice="none",
     )
-    grounded_answer = str(completion.content or "").strip()
-    grounded_answer = _strip_generic_leadin(grounded_answer)
+    grounded_answer = (completion.choices[0].message.content or "").strip()
     if not grounded_answer:
         grounded_answer = "I could not derive a reliable answer from the available project context."
 
@@ -260,21 +239,6 @@ def _build_grounded_fallback_answer(conn: sqlite3.Connection, project_id: int, q
         "response": grounded_answer,
         "sources": deduped_sources,
     }
-
-
-def _strip_generic_leadin(answer: str) -> str:
-    """Remove repetitive boilerplate lead-ins to keep answers natural."""
-    if not answer:
-        return answer
-    compact = re.sub(r"\s+", " ", answer).strip()
-    patterns = (
-        r"^based on (the )?(provided )?context[:,]?\s*",
-        r"^from (the )?(provided )?context[:,]?\s*",
-        r"^according to (the )?(provided )?context[:,]?\s*",
-    )
-    for pattern in patterns:
-        compact = re.sub(pattern, "", compact, flags=re.IGNORECASE)
-    return compact.strip()
 
 
 def _project_grounding_facts(conn: sqlite3.Connection, project_id: int) -> str:
@@ -325,25 +289,12 @@ def _retrieve_project_chunks_for_question(
     question: str,
     limit: int = 8,
 ) -> list[sqlite3.Row]:
-    has_embeddings = _project_has_embeddings(conn, project_id)
-    if not has_embeddings:
-        return conn.execute(
-            """
-            SELECT id, source_type, text, metadata
-            FROM chunks
-            WHERE project_id = ?
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (project_id, int(limit)),
-        ).fetchall()
-
     query_embedding = embed_text(question)
     try:
         vector_blob = sqlite_vec.serialize_float32(query_embedding)
-        rows = conn.execute(
+        return conn.execute(
             """
-            SELECT c.id, c.source_type, c.text, c.metadata, vec_distance_cosine(e.embedding, ?) AS distance
+            SELECT c.id, c.text, c.metadata, vec_distance_cosine(e.embedding, ?) AS distance
             FROM chunk_embeddings e
             JOIN chunks c ON c.id = e.chunk_id
             WHERE c.project_id = ?
@@ -352,45 +303,25 @@ def _retrieve_project_chunks_for_question(
             """,
             (vector_blob, project_id, int(limit)),
         ).fetchall()
-        if rows:
-            return rows
     except sqlite3.Error:
-        pass
-
-    return conn.execute(
-        """
-        SELECT id, source_type, text, metadata
-        FROM chunks
-        WHERE project_id = ?
-        ORDER BY id DESC
-        LIMIT ?
-        """,
-        (project_id, int(limit)),
-    ).fetchall()
-
-
-def _project_has_embeddings(conn: sqlite3.Connection, project_id: int) -> bool:
-    row = conn.execute(
-        """
-        SELECT 1
-        FROM chunk_embeddings e
-        JOIN chunks c ON c.id = e.chunk_id
-        WHERE c.project_id = ?
-        LIMIT 1
-        """,
-        (project_id,),
-    ).fetchone()
-    return row is not None
+        return conn.execute(
+            """
+            SELECT id, text, metadata
+            FROM chunks
+            WHERE project_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (project_id, int(limit)),
+        ).fetchall()
 
 
 @lru_cache(maxsize=1)
-def _get_model() -> ChatGroq:
-    """Singleton LangChain ChatGroq model used by the agent runtime."""
-    return ChatGroq(
-        model=settings.GROQ_MODEL,
-        temperature=0,
-        max_retries=2,
-        groq_api_key=settings.GROQ_API_KEY or None,
+def _get_model() -> _GroqToolCallingModel:
+    """Singleton Groq-backed tool-calling chat model adapter."""
+    return _GroqToolCallingModel(
+        client=Groq(api_key=settings.GROQ_API_KEY),
+        model_name=settings.GROQ_MODEL,
     )
 
 
@@ -408,39 +339,34 @@ def _build_tools(conn: sqlite3.Connection, default_project_id: int):
     def vector_search(query: str, project_id: int | None = None) -> str:
         """Retrieve semantically similar chunks from sqlite-vec for narrative questions."""
         current_project_id = project_id if project_id is not None else default_project_id
+        query_embedding = embed_text(query)
         rows: list[dict[str, Any]] = []
-        if _project_has_embeddings(conn, current_project_id):
-            query_embedding = embed_text(query)
-            try:
-                vector_blob = sqlite_vec.serialize_float32(query_embedding)
-                result = conn.execute(
-                    """
-                    SELECT c.id, c.source_type, c.text, c.metadata, vec_distance_cosine(e.embedding, ?) AS distance
-                    FROM chunk_embeddings e
-                    JOIN chunks c ON c.id = e.chunk_id
-                    WHERE c.project_id = ?
-                    ORDER BY distance ASC
-                    LIMIT 8
-                    """,
-                    (vector_blob, current_project_id),
-                ).fetchall()
-                for row in result:
-                    rows.append(
-                        {
-                            "id": int(row["id"]),
-                            "source_type": str(row["source_type"]),
-                            "text": str(row["text"]),
-                            "metadata": json.loads(row["metadata"]),
-                            "distance": float(row["distance"]),
-                        }
-                    )
-            except sqlite3.Error:
-                rows = []
-
-        if not rows:
+        try:
+            vector_blob = sqlite_vec.serialize_float32(query_embedding)
+            result = conn.execute(
+                """
+                SELECT c.id, c.text, c.metadata, vec_distance_cosine(e.embedding, ?) AS distance
+                FROM chunk_embeddings e
+                JOIN chunks c ON c.id = e.chunk_id
+                WHERE c.project_id = ?
+                ORDER BY distance ASC
+                LIMIT 8
+                """,
+                (vector_blob, current_project_id),
+            ).fetchall()
+            for row in result:
+                rows.append(
+                    {
+                        "id": int(row["id"]),
+                        "text": str(row["text"]),
+                        "metadata": json.loads(row["metadata"]),
+                        "distance": float(row["distance"]),
+                    }
+                )
+        except sqlite3.Error:
             fallback = conn.execute(
                 """
-                SELECT id, source_type, text, metadata
+                SELECT id, text, metadata
                 FROM chunks
                 WHERE project_id = ?
                 ORDER BY id DESC
@@ -452,7 +378,6 @@ def _build_tools(conn: sqlite3.Connection, default_project_id: int):
                 rows.append(
                     {
                         "id": int(row["id"]),
-                        "source_type": str(row["source_type"]),
                         "text": str(row["text"]),
                         "metadata": json.loads(row["metadata"]),
                         "distance": None,
@@ -461,17 +386,7 @@ def _build_tools(conn: sqlite3.Connection, default_project_id: int):
 
         response_payload = {
             "results": rows,
-            "sources": [
-                {
-                    "type": "chunk",
-                    "id": item["id"],
-                    "source_type": item["source_type"],
-                    "text": item["text"],
-                    "metadata": item["metadata"],
-                    "distance": item["distance"],
-                }
-                for item in rows
-            ],
+            "sources": [{"type": "chunk", "id": item["id"]} for item in rows],
         }
         return json.dumps(response_payload, ensure_ascii=False)
 
@@ -567,3 +482,71 @@ def _build_tools(conn: sqlite3.Connection, default_project_id: int):
         return json.dumps(response_payload, ensure_ascii=False)
 
     return [vector_search, sql_query, carbon_summary]
+
+
+def _to_groq_messages(messages: list[Any]) -> list[dict[str, Any]]:
+    """Convert LangChain/LangGraph message objects to Groq chat payload format."""
+    converted: list[dict[str, Any]] = []
+    for item in messages:
+        role = getattr(item, "type", None)
+        content = getattr(item, "content", "")
+
+        if role == "human":
+            converted.append({"role": "user", "content": str(content)})
+            continue
+        if role == "system":
+            converted.append({"role": "system", "content": str(content)})
+            continue
+        if role == "tool":
+            tool_call_id = getattr(item, "tool_call_id", None)
+            name = getattr(item, "name", None)
+            converted.append(
+                {
+                    "role": "tool",
+                    "content": str(content),
+                    "tool_call_id": tool_call_id,
+                    "name": name,
+                }
+            )
+            continue
+        if role == "ai":
+            tool_calls = getattr(item, "tool_calls", None) or []
+            if tool_calls:
+                rendered = []
+                for call in tool_calls:
+                    args = call.get("args", {})
+                    rendered.append(
+                        {
+                            "id": call.get("id"),
+                            "type": "function",
+                            "function": {
+                                "name": call.get("name"),
+                                "arguments": json.dumps(args, ensure_ascii=False),
+                            },
+                        }
+                    )
+                converted.append({"role": "assistant", "content": str(content), "tool_calls": rendered})
+            else:
+                converted.append({"role": "assistant", "content": str(content)})
+            continue
+
+        logger.warning("Unknown message type '%s'; coercing to user role.", role)
+        converted.append({"role": "user", "content": str(content)})
+    return converted
+
+
+def _tool_to_openai_dict(item: Any) -> dict[str, Any]:
+    """Build OpenAI-compatible tool schema dict from LangChain tool metadata."""
+    tool_name = getattr(item, "name", None)
+    description = getattr(item, "description", None) or ""
+    args_schema = getattr(item, "args", None) or {}
+    if not isinstance(args_schema, dict):
+        args_schema = {"type": "object", "properties": {}}
+    return {
+        "type": "function",
+        "function": {
+            "name": str(tool_name),
+            "description": str(description),
+            "parameters": args_schema,
+        },
+    }

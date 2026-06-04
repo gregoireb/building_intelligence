@@ -8,6 +8,10 @@ Turns heterogeneous building data - inspection PDFs, IFC/BIM models, and cadastr
 
 Built as a take-home challenge for [SECO Group](https://groupseco.lu) (AI & Data Engineer position).
 
+Implementation note: this project was built with the help of AI coding agents, specifically Claude Code and Codex.
+
+Frontend note: this was my first React project. I chose to build the frontend in React because it was the technology used for the challenge and aligns with the stack used at SECO, so it felt more relevant to learn and apply it directly in that context.
+
 ---
 
 ## The problem
@@ -72,7 +76,7 @@ This means the cadastral context is visible directly in the project UI and is al
 | Package manager | uv |
 | Database | SQLite + sqlite-vec (vector search) |
 | Embeddings | sentence-transformers `all-MiniLM-L6-v2` |
-| Agentic orchestration | LangChain `create_agent` (built on LangGraph runtime) |
+| Agentic orchestration | LangGraph `create_react_agent` |
 | BIM parsing | IfcOpenShell |
 | PDF parsing | PyMuPDF + Tesseract (OCR fallback) |
 | LLM | Groq - `llama-3.1-8b-instant` (free tier) |
@@ -203,10 +207,10 @@ GET    /health
 
 ## Routing architecture trade-offs
 
-| Dimension | Custom router | LangChain agent |
+| Dimension | Custom router | LangGraph agent |
 |----------|---------------|-----------|
 | Routing logic | Keyword frequency | LLM decision |
-| Dependencies | None | `langchain`, `langchain-groq` |
+| Dependencies | None | `langgraph`, `groq`, `langchain-core` |
 | Explainability | Low | High - tool execution is inspectable |
 | Industry alignment | Poor | Strong |
 | Complexity | Low | Medium |
