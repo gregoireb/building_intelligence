@@ -223,6 +223,11 @@ Embodied carbon (scope A1-A3) is estimated from IFC material quantities x ICE Da
 
 ## Demo assets
 
+### Demo video
+<video src="docs/assets/video.mp4" controls width="100%"></video>
+
+If the embedded player is not available in your Markdown viewer, open [the demo video](docs/assets/video.mp4) directly.
+
 ### Project overview
 ![Project board](docs/assets/project_board.png)
 
