@@ -20,6 +20,9 @@ export function Projects(): JSX.Element {
   const projectsQuery = useQuery({
     queryKey: ['projects'],
     queryFn: getProjects,
+    retry: 10,
+    retryDelay: (attemptIndex) => Math.min(1000 * (attemptIndex + 1), 5000),
+    refetchOnReconnect: true,
   })
 
   const createMutation = useMutation({
