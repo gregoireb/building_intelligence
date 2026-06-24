@@ -260,8 +260,7 @@ If the embedded player is not available in your Markdown viewer, open [the demo 
 - Real-time IoT integration (MQTT -> time-series anomaly detection)
 - Computer vision on inspection photos (crack detection, YOLOv8)
 - Multi-building portfolio view with CSRD dashboard
-- Automated report generation (PDF export)
-- Fine-tuned embedding model on construction domain vocabulary
+
 
 ---
 
