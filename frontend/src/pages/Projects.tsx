@@ -1,0 +1,156 @@
+import { useMemo, useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useNavigate } from 'react-router-dom'
+
+import { createProject, deleteProject, getProjects } from '../services/api'
+import type { ProjectCreate } from '../types'
+
+const EMPTY_FORM: ProjectCreate = {
+  name: '',
+  description: '',
+  address: '',
+}
+
+export function Projects(): JSX.Element {
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
+  const [isModalOpen, setIsModalOpen] = useState(false)
+  const [form, setForm] = useState<ProjectCreate>(EMPTY_FORM)
+
+  const projectsQuery = useQuery({
+    queryKey: ['projects'],
+    queryFn: getProjects,
+    retry: 10,
+    retryDelay: (attemptIndex) => Math.min(1000 * (attemptIndex + 1), 5000),
+    refetchOnReconnect: true,
+  })
+
+  const createMutation = useMutation({
+    mutationFn: createProject,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['projects'] })
+      setForm(EMPTY_FORM)
+      setIsModalOpen(false)
+    },
+  })
+
+  const deleteMutation = useMutation({
+    mutationFn: deleteProject,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['projects'] })
+    },
+  })
+
+  const projects = useMemo(() => projectsQuery.data ?? [], [projectsQuery.data])
+
+  return (
+    <section className="space-y-5">
+      <div className="flex items-center justify-between">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">Projects</p>
+          <h2 className="mt-1 text-2xl font-semibold text-ink">Building dossiers</h2>
+        </div>
+        <button
+          type="button"
+          className="rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-white"
+          onClick={() => setIsModalOpen(true)}
+        >
+          New project
+        </button>
+      </div>
+
+      {projectsQuery.isLoading && <p className="text-sm text-slate-600">Loading projects...</p>}
+      {projectsQuery.isError && (
+        <p className="text-sm font-medium text-red-600">Unable to load projects. Please retry.</p>
+      )}
+
+      <div className="grid gap-4 md:grid-cols-2">
+        {projects.map((project) => (
+          <article key={project.id} className="panel p-4">
+            <button
+              type="button"
+              className="w-full text-left"
+              onClick={() => navigate(`/projects/${project.id}`)}
+            >
+              <h3 className="text-lg font-semibold text-ink">{project.name}</h3>
+              <p className="mt-1 text-sm text-slate-600">{project.description || 'No description provided.'}</p>
+              <p className="mt-2 text-xs text-slate-500">{project.address || 'No address'}</p>
+              <p className="mt-3 text-xs font-semibold uppercase tracking-wide text-slate-500">
+                Files: {project.file_count}
+              </p>
+            </button>
+            <button
+              type="button"
+              className="mt-3 rounded-md border border-slate-200 px-3 py-1 text-xs font-semibold text-slate-600 hover:border-red-200 hover:text-red-700"
+              onClick={() => {
+                void deleteMutation.mutateAsync(project.id)
+              }}
+            >
+              Delete project
+            </button>
+          </article>
+        ))}
+      </div>
+
+      {!projectsQuery.isLoading && projects.length === 0 && (
+        <div className="panel p-6 text-center text-sm text-slate-600">
+          No projects yet. Create your first dossier.
+        </div>
+      )}
+
+      {isModalOpen && (
+        <div className="fixed inset-0 z-20 grid place-items-center bg-slate-900/30 p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-white p-5 shadow-xl">
+            <h3 className="text-lg font-semibold text-ink">Create project</h3>
+            <div className="mt-4 space-y-3">
+              <input
+                type="text"
+                placeholder="Name"
+                value={form.name}
+                onChange={(event) => setForm((prev) => ({ ...prev, name: event.target.value }))}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+              />
+              <textarea
+                placeholder="Description"
+                value={form.description ?? ''}
+                onChange={(event) => setForm((prev) => ({ ...prev, description: event.target.value }))}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                rows={3}
+              />
+              <input
+                type="text"
+                placeholder="Address"
+                value={form.address ?? ''}
+                onChange={(event) => setForm((prev) => ({ ...prev, address: event.target.value }))}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                className="rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                onClick={() => setIsModalOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="rounded-lg bg-accent px-3 py-2 text-sm font-semibold text-white disabled:opacity-60"
+                disabled={!form.name.trim() || createMutation.isPending}
+                onClick={() => {
+                  void createMutation.mutateAsync({
+                    name: form.name.trim(),
+                    description: form.description?.trim() || null,
+                    address: form.address?.trim() || null,
+                  })
+                }}
+              >
+                {createMutation.isPending ? 'Creating...' : 'Create'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  )
+}

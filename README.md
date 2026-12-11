@@ -1,0 +1,248 @@
+# Building Intelligence
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Python 3.12](https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white)](backend/pyproject.toml)
+[![Runs with Docker Compose](https://img.shields.io/badge/docker--compose-ready-2496ED?logo=docker&logoColor=white)](#docker)
+
+**Open-source AI assistant for building inspection data.**
+
+Building Intelligence turns heterogeneous building data (inspection reports in PDF, IFC/BIM models, and open cadastral data) into structured, sourced answers. It runs on PostgreSQL + pgvector, open-source multilingual embeddings, and a pluggable LLM (Mistral by default, Claude supported). Inspectors and asset managers ask questions in natural language and get grounded responses with traceable citations.
+
+![Chat interface](docs/assets/chat_board.png)
+
+---
+
+## Why
+
+A building inspector typically receives, for each site, a PDF report from a previous visit, an IFC model from the architect, and cadastral context tied to the address. Answering a client question such as *"Is the 2nd-floor slab at risk?"* means manually cross-referencing those documents, which takes 20–40 minutes per question.
+
+Building Intelligence gives a single chat interface over all of those sources. Files are uploaded once, the project address is enriched automatically, and answers come back in seconds with their sources.
+
+## Features
+
+- **Multi-source ingestion**: native and scanned PDFs (OCR fallback), IFC/BIM models, and Luxembourg Geoportail cadastral data.
+- **Agentic RAG**: a LangGraph tool-calling agent picks between vector search, SQL queries and carbon summaries, and can combine them in a single answer.
+- **Multilingual retrieval**: `BAAI/bge-m3` embeddings match questions and documents across French, German and English.
+- **Pluggable LLM**: Mistral or Anthropic Claude, selected through configuration.
+- **Sourced answers**: every response lists the chunks and documents it relies on.
+- **Cadastre view**: parcel reference, surface, polygon and KML export per project.
+- **Embodied carbon (CSRD)**: A1–A3 estimate per material from IFC quantities × ICE Database v3 factors, reported under ESRS E1-6.
+- **Extensible connectors**: adding a data source means implementing a single class.
+
+Example questions:
+
+- *"What structural defects were observed on the 2nd floor?"*
+- *"What is the estimated embodied carbon of this building?"*
+- *"Which elements are at risk of corrosion?"*
+- *"What is the cadastral reference, parcel surface, and polygon for this site?"*
+
+## Architecture
+
+The backend owns all business logic and exposes it through a REST API. The frontend is a thin UI layer. Each side can be replaced independently.
+
+```text
+building-intelligence/
+|-- backend/        <- FastAPI - Python 3.12 - uv
+|   |-- api/        <- REST endpoints (/api/v1/...)
+|   |-- pipeline/   <- connectors (PDF, IFC, Geoportail) + orchestrator
+|   |-- rag/        <- embeddings, retrieval, LLM agent
+|   |-- db/         <- PostgreSQL + pgvector access layer
+|   `-- core/       <- configuration
+|-- frontend/       <- React 18 - Vite - TypeScript - Tailwind
+|-- data/samples/   <- synthetic sample PDF and IFC files
+|-- scripts/        <- seeding and end-to-end checks
+`-- tests/
+```
+
+See [docs/architecture.md](docs/architecture.md) for the agent loop and ingestion flows.
+
+### Agent loop
+
+```text
+question -> LLM reasons -> tool call(s): vector_search | sql_query | carbon_summary
+         -> tool outputs -> LLM reasons again (optionally calls another tool)
+         -> final sourced answer
+```
+
+## Data sources
+
+| Source | Format | What is extracted |
+|--------|--------|-------------------|
+| Inspection reports | PDF (text + scanned) | Defects, observations, dates |
+| BIM models | `.ifc` | Materials, elements, storeys, quantities |
+| geoportail.lu (API v4 + OGC Features) | REST API | Cadastral reference, parcel surface, polygon, coordinates, KML |
+
+Adding a source means implementing `extract`, `validate` and `to_chunks` on a `DataConnector` subclass ([backend/pipeline/connectors/base.py](backend/pipeline/connectors/base.py)). Nothing else changes.
+
+## Tech stack
+
+| Layer | Technology |
+|-------|-----------|
+| API | FastAPI + Pydantic v2 |
+| Package manager | uv |
+| Database | PostgreSQL 17 + pgvector (HNSW cosine index) |
+| Embeddings | sentence-transformers `BAAI/bge-m3` (1024 dims, multilingual, open source) |
+| Agent orchestration | LangGraph `create_react_agent` |
+| LLM | Mistral `mistral-large-latest` (default) or Anthropic Claude, via LangChain |
+| BIM parsing | IfcOpenShell |
+| PDF parsing | PyMuPDF + Tesseract (OCR fallback) |
+| Frontend | React 18 + Vite + TypeScript + Tailwind + React Query |
+
+## Getting started
+
+### Prerequisites
+
+- Python 3.12+ and [uv](https://docs.astral.sh/uv/)
+- Node.js 20+
+- Docker (for PostgreSQL + pgvector)
+- Tesseract OCR (for scanned PDFs)
+- An LLM API key: [Mistral](https://console.mistral.ai) (default, free "Experiment" plan available) or [Anthropic](https://console.anthropic.com)
+
+### Configuration
+
+```bash
+cp .env.example .env
+# set MISTRAL_API_KEY (or LLM_PROVIDER=anthropic + ANTHROPIC_API_KEY)
+```
+
+All settings are documented in [.env.example](.env.example) and defined in [backend/core/config.py](backend/core/config.py).
+
+### Database
+
+```bash
+docker compose up -d db
+```
+
+This starts PostgreSQL 17 with the pgvector extension on `localhost:5432` (change it with `POSTGRES_PORT`). The schema is created automatically when the backend starts.
+
+### Backend
+
+```bash
+cd backend
+uv sync
+uv run uvicorn main:app --reload
+# API:  http://localhost:8000
+# Docs: http://localhost:8000/docs
+```
+
+The first ingestion downloads the embedding model (~2 GB for `BAAI/bge-m3`) into the Hugging Face cache.
+
+### Frontend
+
+```bash
+cd frontend
+npm install
+npm run dev
+# UI: http://localhost:5173
+```
+
+### Sample data
+
+```bash
+cd backend
+uv run python ../scripts/seed.py
+```
+
+This creates a demo project and ingests the synthetic samples from [data/samples/](data/samples/README.md).
+
+## Docker
+
+```bash
+docker compose up --build -d
+```
+
+| Service | URL |
+|---------|-----|
+| Frontend | http://localhost:5173 |
+| Backend API | http://localhost:8000 |
+| Swagger docs | http://localhost:8000/docs |
+| Health check | http://localhost:8000/health |
+
+Persistence:
+
+- PostgreSQL data lives in the `pgdata` Docker volume.
+- Uploaded files are stored under `./data/projects` (bind mount).
+- The embedding model is cached in the `hf-cache` volume, so it is downloaded only once.
+
+## API
+
+```text
+GET    /api/v1/projects
+POST   /api/v1/projects
+GET    /api/v1/projects/{id}
+DELETE /api/v1/projects/{id}
+
+GET    /api/v1/projects/{id}/cadastre
+GET    /api/v1/projects/{id}/cadastre/kml
+
+POST   /api/v1/projects/{id}/files
+GET    /api/v1/projects/{id}/files
+GET    /api/v1/projects/{id}/files/{file_id}/status
+DELETE /api/v1/projects/{id}/files/{file_id}
+
+POST   /api/v1/projects/{id}/chat
+GET    /api/v1/projects/{id}/chat
+DELETE /api/v1/projects/{id}/chat
+
+GET    /api/v1/projects/{id}/carbon
+
+GET    /health
+```
+
+Full interactive documentation is available at `/docs` when the backend is running.
+
+## Tests
+
+Tests run against a real PostgreSQL server; each test creates and drops its own database.
+
+```bash
+docker compose up -d db
+cd backend
+uv sync --extra dev
+uv run pytest ../tests
+```
+
+Set `TEST_DATABASE_URL` to use another server. Tests use the small `all-MiniLM-L6-v2` model (override with `TEST_EMBEDDING_MODEL`) and never call a real LLM.
+
+## Configuration reference
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `DATABASE_URL` | `postgresql://building:building@localhost:5432/building_intelligence` | PostgreSQL connection string |
+| `LLM_PROVIDER` | `mistral` | `mistral` or `anthropic` |
+| `LLM_MODEL` | `mistral-large-latest` | Model name for the chosen provider |
+| `MISTRAL_API_KEY` / `ANTHROPIC_API_KEY` | — | Key for the chosen provider |
+| `EMBEDDING_MODEL` | `BAAI/bge-m3` | Any model listed in `backend/core/embedding_constants.py` |
+
+Changing `EMBEDDING_MODEL` changes the vector dimension: the backend refuses to start until the `chunk_embeddings` table is dropped and project chunks are re-embedded. See [.env.example](.env.example) for every setting.
+
+## Carbon module limitations
+
+Embodied carbon is estimated with generic ICE Database v3 factors. Results are indicative and **not certifiable** without supplier Environmental Product Declarations (EPDs). The UI states this clearly.
+
+## Screenshots
+
+| Projects | Files |
+|----------|-------|
+| ![Projects](docs/assets/project_board.png) | ![Files](docs/assets/files_board.png) |
+
+| Cadastre | Carbon dashboard |
+|----------|------------------|
+| ![Cadastre](docs/assets/cadastre_board.png) | ![Carbon](docs/assets/csrd_carbon_board.png) |
+
+## Roadmap
+
+- [ ] Schema migrations with Alembic and a connection pool
+- [ ] Re-embedding command for embedding model changes
+- [ ] Supplier EPD database for certifiable carbon figures
+- [ ] Multi-building portfolio view with CSRD dashboard
+- [ ] IoT / BMS time-series integration (MQTT)
+- [ ] Additional open data sources (Copernicus, ADEME carbon API)
+
+## Contributing
+
+Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+## License
+
+Released under the [MIT License](LICENSE).
