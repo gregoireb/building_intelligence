@@ -1,0 +1,245 @@
+# Seed QA dataset for the citation-grounded evaluation harness (ticket #92).
+#
+# Schema (validated by `backend.eval.dataset`, run `python -m backend.eval validate`):
+#   id                 unique, stable identifier (used in reports and --questions filters)
+#   language           language of the QUESTION: fr | de | nl | en
+#   question           natural-language question as an inspector would ask it
+#   documents          corpus document ids the question is about (informational, may be empty)
+#   unanswerable       true when the corpus does NOT contain the answer -> the system must abstain
+#   expected_passages  supporting evidence: corpus `doc` id, 1-based `page`, verbatim `quote`
+#                      (quote must appear in that page of corpus.yaml; whitespace/case-insensitive)
+#   answer_facts       atomic facts the answer must state; each fact is a list of accepted variants
+#                      (matched case/accent-insensitively on word boundaries)
+#   tags               free-form labels for slicing results (defect taxonomy, cross_lingual, ...)
+#
+# Unanswerable questions have no expected_passages and no answer_facts.
+
+version: 1
+corpus: corpus.yaml
+questions:
+  # ---------------------------------------------------------------- French
+  - id: fr-01
+    language: fr
+    question: "Quelle est l'ouverture maximale des fissures de la façade sud de la Résidence Les Tilleuls ?"
+    documents: [rapport_inspection_fr]
+    expected_passages:
+      - doc: rapport_inspection_fr
+        page: 1
+        quote: "L'ouverture maximale mesurée est de 0,4 mm."
+    answer_facts:
+      - ["0,4 mm", "0.4 mm", "0,4mm", "0.4mm"]
+    tags: [crack, numeric]
+
+  - id: fr-02
+    language: fr
+    question: "Quels désordres ont été constatés sur les balcons du 3e étage ?"
+    documents: [rapport_inspection_fr]
+    expected_passages:
+      - doc: rapport_inspection_fr
+        page: 1
+        quote: "Les garde-corps métalliques des balcons du 3e étage présentent une corrosion avancée au niveau des fixations."
+      - doc: rapport_inspection_fr
+        page: 1
+        quote: "des éclats de béton (épaufrures) laissent apparaître les armatures"
+    answer_facts:
+      - ["corrosion", "corrodé", "corrodés", "corrodées"]
+      - ["épaufrure", "épaufrures", "éclats de béton", "armatures"]
+    tags: [corrosion, spalling, multi_passage]
+
+  - id: fr-03
+    language: fr
+    question: "Quel est le coût estimé des travaux et avant quelle date faut-il traiter les fissures de façade ?"
+    documents: [rapport_inspection_fr]
+    expected_passages:
+      - doc: rapport_inspection_fr
+        page: 2
+        quote: "Coût estimé des travaux : 85 000 EUR HT."
+      - doc: rapport_inspection_fr
+        page: 2
+        quote: "Traiter les fissures de la façade sud par injection et reprise d'enduit avant le 30 septembre 2026."
+    answer_facts:
+      - ["85 000", "85000", "85.000", "85,000", "85 k"]
+      - ["30 septembre 2026", "30/09/2026", "2026-09-30"]
+    tags: [cost, deadline, multi_passage]
+
+  - id: fr-04
+    language: fr
+    question: "Quelle est la classe de performance énergétique de la Résidence Les Tilleuls ?"
+    documents: [rapport_inspection_fr]
+    unanswerable: true
+    tags: [energy, abstention, hard_negative]
+
+  # ---------------------------------------------------------------- German
+  - id: de-01
+    language: de
+    question: "Wie hoch ist der gemessene Chloridgehalt im Beton der Tiefgarage?"
+    documents: [pruefbericht_de]
+    expected_passages:
+      - doc: pruefbericht_de
+        page: 1
+        quote: "Der gemessene Chloridgehalt im Beton beträgt bis zu 0,6 % bezogen auf die Zementmasse"
+    answer_facts:
+      - ["0,6 %", "0,6%", "0.6 %", "0.6%"]
+    tags: [corrosion, numeric]
+
+  - id: de-02
+    language: de
+    question: "Welche Schäden wurden am Flachdach festgestellt?"
+    documents: [pruefbericht_de]
+    expected_passages:
+      - doc: pruefbericht_de
+        page: 2
+        quote: "Die Dachabdichtung des Flachdachs ist im Bereich der Attika an mehreren Stellen abgelöst."
+    answer_facts:
+      - ["Dachabdichtung", "Abdichtung"]
+      - ["Attika"]
+    tags: [moisture]
+
+  - id: de-03
+    language: de
+    question: "Wie hoch sind die geschätzten Instandsetzungskosten für das Bürogebäude Am Stadtpark?"
+    documents: [pruefbericht_de]
+    expected_passages:
+      - doc: pruefbericht_de
+        page: 2
+        quote: "Geschätzte Kosten der Instandsetzung: 240 000 EUR netto."
+    answer_facts:
+      - ["240 000", "240000", "240.000", "240,000"]
+    tags: [cost]
+
+  - id: de-04
+    language: de
+    question: "Wann wurde die Aufzugsanlage des Bürogebäudes Am Stadtpark zuletzt geprüft?"
+    documents: [pruefbericht_de]
+    unanswerable: true
+    tags: [abstention, hard_negative]
+
+  # ---------------------------------------------------------------- Dutch
+  - id: nl-01
+    language: nl
+    question: "Hoe breed zijn de scheuren in de westgevel van basisschool De Linde?"
+    documents: [inspectierapport_nl]
+    expected_passages:
+      - doc: inspectierapport_nl
+        page: 1
+        quote: "De scheurwijdte bedraagt maximaal 3 mm."
+    answer_facts:
+      - ["3 mm", "3mm"]
+    tags: [crack, numeric]
+
+  - id: nl-02
+    language: nl
+    question: "Wat is het gemeten vochtgehalte van de houten dakspanten?"
+    documents: [inspectierapport_nl]
+    expected_passages:
+      - doc: inspectierapport_nl
+        page: 2
+        quote: "Het gemeten vochtgehalte van het hout bedraagt 24 %."
+    answer_facts:
+      - ["24 %", "24%"]
+    tags: [moisture, numeric]
+
+  - id: nl-03
+    language: nl
+    question: "Wat is de vermoedelijke oorzaak van de scheuren in de westgevel?"
+    documents: [inspectierapport_nl]
+    expected_passages:
+      - doc: inspectierapport_nl
+        page: 1
+        quote: "Vermoedelijke oorzaak is ongelijkmatige zetting van de fundering aan de westzijde."
+    answer_facts:
+      - ["zetting", "verzakking"]
+      - ["fundering"]
+    tags: [crack, deformation]
+
+  - id: nl-04
+    language: nl
+    question: "Is er asbest aangetroffen in basisschool De Linde?"
+    documents: [inspectierapport_nl]
+    unanswerable: true
+    tags: [abstention, hard_negative]
+
+  # ---------------------------------------------------------------- English
+  - id: en-01
+    language: en
+    question: "Where was corrosion observed on the steel frame of the Riverside Logistics Hall, and how much section loss is estimated?"
+    documents: [inspection_report_en]
+    expected_passages:
+      - doc: inspection_report_en
+        page: 1
+        quote: "Corrosion was observed at the base plates of the steel columns along grid line 4."
+      - doc: inspection_report_en
+        page: 1
+        quote: "Section loss is estimated at 10 % on the two most affected columns."
+    answer_facts:
+      - ["base plate", "base plates"]
+      - ["grid line 4"]
+      - ["10 %", "10%", "10 percent"]
+    tags: [corrosion, numeric, multi_passage]
+
+  - id: en-02
+    language: en
+    question: "What is the maximum measured deformation of the warehouse ground floor slab?"
+    documents: [inspection_report_en]
+    expected_passages:
+      - doc: inspection_report_en
+        page: 2
+        quote: "a maximum measured deformation of 12 mm over a 3 m straight edge"
+    answer_facts:
+      - ["12 mm", "12mm"]
+    tags: [deformation, numeric]
+
+  - id: en-03
+    language: en
+    question: "Which fire safety issue was identified in the warehouse and what action is recommended?"
+    documents: [inspection_report_en]
+    expected_passages:
+      - doc: inspection_report_en
+        page: 2
+        quote: "Two fire doors between the warehouse and the office block do not close fully"
+      - doc: inspection_report_en
+        page: 2
+        quote: "Repair the fire doors immediately."
+    answer_facts:
+      - ["fire door", "fire doors"]
+      - ["immediately", "immediate", "without delay"]
+    tags: [other, multi_passage]
+
+  - id: en-04
+    language: en
+    question: "When is the sprinkler system of the Riverside Logistics Hall due for its next inspection?"
+    documents: [inspection_report_en]
+    unanswerable: true
+    tags: [abstention, hard_negative]
+
+  # ---------------------------------------------------------------- Cross-lingual
+  - id: xl-01
+    language: en
+    question: "What moisture content was measured in the timber roof rafters of De Linde primary school?"
+    documents: [inspectierapport_nl]
+    expected_passages:
+      - doc: inspectierapport_nl
+        page: 2
+        quote: "Het gemeten vochtgehalte van het hout bedraagt 24 %."
+    answer_facts:
+      - ["24 %", "24%"]
+    tags: [moisture, numeric, cross_lingual]
+
+  - id: xl-02
+    language: fr
+    question: "Quel est le coût estimé des réparations de l'entrepôt Riverside Logistics Hall ?"
+    documents: [inspection_report_en]
+    expected_passages:
+      - doc: inspection_report_en
+        page: 2
+        quote: "Estimated repair cost: 130 000 EUR excluding VAT."
+    answer_facts:
+      - ["130 000", "130000", "130.000", "130,000"]
+    tags: [cost, cross_lingual]
+
+  - id: xl-03
+    language: de
+    question: "Welche Energieeffizienzklasse hat die Basisschool De Linde?"
+    documents: [inspectierapport_nl]
+    unanswerable: true
+    tags: [energy, abstention, cross_lingual]
