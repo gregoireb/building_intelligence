@@ -24,6 +24,16 @@ from backend.core.config import settings
 TEST_EMBEDDING_MODEL = os.getenv("TEST_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    """Register custom markers (here rather than in an ini file: tests run from the repo root)."""
+    config.addinivalue_line(
+        "markers", "eval: QA evaluation harness tests (deselect with -m 'not eval'; DB tests skip without PostgreSQL)"
+    )
+    config.addinivalue_line(
+        "markers", "llm_eval: answer evaluation calling a live LLM API (skipped unless RUN_LLM_EVAL=1)"
+    )
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _test_settings() -> Iterator[None]:
     """Pin settings that must not depend on the developer's local .env."""
