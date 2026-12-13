@@ -1,0 +1,44 @@
+# Architecture Decision Records
+
+MADR-style records of significant architecture decisions. Numbered, never renumbered; a superseded
+ADR stays and links to its successor.
+
+| ADR | Title | Status | Tickets |
+|---|---|---|---|
+| [0001](0001-multi-tenancy-and-data-isolation.md) | Multi-tenancy model and data isolation (shared schema + RLS) | Proposed | #2, #85 |
+| [0002](0002-role-based-access-control.md) | Role-based access control | Proposed | #3 |
+| [0003](0003-module-registry.md) | Module registry and per-tenant enablement | Proposed | #5 |
+
+Spikes live in [`spikes/`](spikes/) (throw-away SQL/code backing a decision; never run them against
+the application database).
+
+## Implementation plan for ADRs 0001-0003
+
+Ordered, ticket-sized steps. Each step is shippable on its own and keeps the suite green.
+
+| # | Step | ADR | Depends on |
+|---|---|---|---|
+| 1 | Security fix: remove the LLM-controlled `project_id` argument from agent tools and from `AGENT_SYSTEM_PROMPT`; scope tools from server context only (`backend/rag/chain.py`, `backend/rag/prompts.py`). | 0001 | - |
+| 2 | SQL migration runner (`backend/db/migrate.py`, `schema_migrations`), baseline `core/0001` from current `init_db()` DDL; startup verifies migrations. | 0003 | - |
+| 3 | Split DB roles: `bi_owner` (migrations) and `bi_app` (`NOSUPERUSER NOBYPASSRLS`), `DATABASE_MIGRATION_URL` setting, Compose init script, startup guard rejecting superuser/BYPASSRLS runtime roles. | 0001 | 2 |
+| 4 | Tenancy schema: `tenants`, `tenant_identities`, `users`, default tenant, `tenant_id` columns with backfill, composite FKs, indexes; denormalize `tenant_id`/`project_id` on `chunk_embeddings`. | 0001 | 2 |
+| 5 | `TenantContext` + `tenant_tx` helper; refactor `backend/db/database.py` helpers, all routes, orchestrator background jobs and agent tools to run in short tenant transactions (RLS still off). | 0001 | 4 |
+| 6 | Auth context: `resolve_tenant` (issuer + tenant claim, `X-Tenant` selection among token-asserted tenants), JIT user provisioning, dev-mode tenant/role settings with environment guard. | 0002 | 5, feat/auth-oidc |
+| 7 | Enable + force RLS and policies on all tenant tables; isolation tests: catalog, fail-closed, WITH CHECK, runtime-role guard. | 0001 | 3, 5 |
+| 8 | Tenant-aware vector search: iterative HNSW scan settings, materialized-candidates query with re-sort, small-tenant recall test. | 0001 | 7 |
+| 9 | Tenant-scoped storage: `storage_key`, `data/tenants/<t>/projects/<p>/files/<id>_<name>`, path assertions, one-off data move script. | 0001 | 4 |
+| 10 | RBAC core: `backend/core/rbac.py` matrix, `tenant_memberships`, `project_memberships`, `tenant_role_mappings`, `require_*_permission` dependencies, bootstrap admin. | 0002 | 6 |
+| 11 | Apply permissions to every route (`AUTH_ENFORCEMENT` off/log/enforce), project list filtered by membership, per-user chat threads, "no unguarded route" test and role x endpoint matrix tests. | 0002 | 10 |
+| 12 | Membership and tenant admin API: project members, tenant users/roles, IdP group mappings. | 0002 | 10 |
+| 13 | `GET /api/v1/me` (user, available tenants, tenant role, per-project permissions, modules) and frontend auth context, tenant switcher, permission-aware UI. | 0002 | 11 |
+| 14 | Module registry backend: `ModuleSpec`, registry, existing routers wrapped as modules, agent tools as `ToolSpec`s filtered by permission. | 0003 | 2, 10 |
+| 15 | Per-tenant enablement: `tenant_modules`, `require_module` (404 when disabled), module dependencies, `/me.modules`. | 0003 | 14 |
+| 16 | Extract module hooks: carbon (`_insert_carbon_reports`) and cadastre enrichment (project creation) into `on_chunks_persisted` / `on_project_created`. | 0003 | 14 |
+| 17 | Frontend module manifests: dynamic project tabs and routes in `ProjectDetail.tsx` / `App.tsx`. | 0003 | 13, 15 |
+| 18 | Audit log: `audit_events` append-only table, writes and denials recorded, `audit.read` endpoint. | 0002 | 11 |
+| 19 | Licensed corpora (#85): `corpora`, `project_corpora`, corpus upload, retrieval over enabled corpora, licence-expiry purge, canary isolation test. | 0001 | 8, 9, 15 |
+| 20 | Cross-tenant API isolation suite enumerating all routes, run in CI against a non-bypass role. | 0001 | 11 |
+
+Later / not scheduled: multi-tenant Entra issuer allow-list (ADR 0002), project-membership RLS
+hardening (ADR 0002), `chunk_embeddings` partitioning for very large tenants (ADR 0001),
+dedicated-database "silo tier" (ADR 0001), entry-point plugins (ADR 0003).
