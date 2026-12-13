@@ -33,8 +33,10 @@ The application is single-tenant. Everything below is grounded in the current `p
 
 Constraints: PostgreSQL 17 + pgvector only (no SQLite), plain SQL with `%s` placeholders, `uv`,
 settings only via `backend/core/config.py` (see `CLAUDE.md`). Authentication arrives through OIDC
-JWTs (branch `feat/auth-oidc`, `CurrentUser` dependency with claims `sub`, `email`, `name`,
-`roles`/`groups`, `org`).
+JWTs (branch `feat/auth-oidc`: `CurrentUser` in `backend/core/auth.py` exposes `sub`, `email`,
+`name`, `preferred_username`, `roles`, `groups`, `issuer` and `tenant_id`, the latter read from
+`tid` / `tenant_id` / `tenant` / `org_id` / Keycloak `organization`, overridable with
+`OIDC_TENANT_CLAIM`).
 
 ## Decision drivers
 
@@ -114,8 +116,11 @@ transaction setting `app.tenant_id`. The runtime DB role is `NOSUPERUSER NOBYPAS
 4. The API runs as a dedicated `bi_app` role (`NOSUPERUSER NOBYPASSRLS`), never as the Compose
    superuser. Migrations run as `bi_owner`. The backend refuses to start if its runtime role has
    `rolsuper` or `rolbypassrls`.
-5. The tenant is derived only from the validated OIDC `org` claim (mapped to `tenants.idp_org_id`),
-   never from a path, header or body parameter.
+5. The tenant is derived only from the validated token: the pair (`CurrentUser.issuer`,
+   external tenant value from the tenant claim) is looked up in `tenant_identities`. A request
+   header may only **select** among tenants asserted by the token (multi-organization users,
+   ADR 0002 "Tenant resolution"); it never grants access to a tenant by itself. Paths and bodies
+   never carry the tenant.
 6. Escape hatch for regulated customers: the same schema can be deployed in a dedicated database
    for one tenant (Option C as a "silo tier") by routing on `tenants.database_url`. Not built now;
    the design does not preclude it because all code paths already go through a tenant context.
@@ -136,10 +141,21 @@ CREATE TABLE tenants (
     id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     slug         TEXT NOT NULL UNIQUE,
     name         TEXT NOT NULL,
-    idp_org_id   TEXT UNIQUE,           -- value of the OIDC "org" claim
     status       TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Maps an IdP tenant identifier to an application tenant. (issuer, external_id) rather than
+-- a single column so that several issuers (one Keycloak realm, several Entra tenants) can
+-- coexist; see ADR 0002 "Tenant resolution".
+CREATE TABLE tenant_identities (
+    tenant_id    UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    issuer       TEXT NOT NULL,          -- exact "iss" value
+    external_id  TEXT NOT NULL,          -- Entra "tid", Keycloak organization alias/id, ...
+    PRIMARY KEY (issuer, external_id)
+);
+-- Not tenant-owned (it is read before the tenant is known): bi_app gets SELECT only, written by
+-- the platform admin path.
 
 CREATE TABLE users (                     -- JIT-provisioned from the token (ADR 0002)
     id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -415,7 +431,7 @@ Built on the existing per-test throw-away database fixture (`tests/conftest.py`,
 The fixture additionally creates a unique `NOBYPASSRLS` role per session (roles are cluster-global,
 so it is dropped at teardown) and runs the app with it.
 
-1. **Catalog test**: every table in `public` except an explicit allowlist (`tenants`, `users`,
+1. **Catalog test**: every table in `public` except an explicit allowlist (`tenants`, `tenant_identities`, `users`,
    `schema_migrations`, module catalogue) has a `tenant_id` column, `relrowsecurity` and
    `relforcerowsecurity` true, and a policy with both `qual` and `with_check` (`pg_class`,
    `pg_policies`). A new module table without RLS fails CI.
@@ -475,8 +491,8 @@ Negative / costs:
 
 1. Introduce the migration runner (ADR 0003) and capture the current `init_db` DDL as baseline
    migration `core/0001`.
-2. Create `tenants`, `users`; insert one `default` tenant (its `idp_org_id` configured by the
-   operator).
+2. Create `tenants`, `tenant_identities`, `users`; insert one `default` tenant and its identity
+   row (issuer + external tenant value configured by the operator).
 3. Add nullable `tenant_id` columns; backfill all rows with the default tenant
    (`chunk_embeddings` via join on `chunks`); add `project_id`/`corpus_id` to `chunk_embeddings`.
 4. Set `NOT NULL`, add `UNIQUE (tenant_id, id)` and composite FKs, drop old single-column FKs,

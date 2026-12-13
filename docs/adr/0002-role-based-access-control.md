@@ -24,8 +24,13 @@ Inside one tenant (ADR 0001), different people need different rights: an inspect
 reports, a reviewer verifies them, a viewer only reads, an auditor reads everything but changes
 nothing. Access is mostly **per project**: an inspector works on a few buildings, not all of them.
 
-Authentication is handled separately: the `CurrentUser` dependency (branch `feat/auth-oidc`)
-validates an OIDC JWT and exposes claims `sub`, `email`, `name`, `roles`/`groups`, `org`.
+Authentication is handled separately: the `CurrentUser` dependency (branch `feat/auth-oidc`,
+`backend/core/auth.py`) validates an OIDC JWT against **one exact issuer** and exposes `sub`,
+`email`, `name`, `preferred_username`, `roles` (Entra `roles`, Keycloak realm/client roles),
+`groups`, `issuer` and `tenant_id` (from `tid` / `tenant_id` / `tenant` / `org_id` / Keycloak
+`organization`; claim paths overridable via `OIDC_ROLES_CLAIM`, `OIDC_GROUPS_CLAIM`,
+`OIDC_TENANT_CLAIM`). `tenant_id` is `None` when the token carries several organizations or none.
+With `AUTH_ENABLED=false` a fixed `dev_user()` without roles or tenant is returned.
 This ADR decides what roles exist, what each may do per module, where role assignments live and how
 the backend enforces them.
 
@@ -129,7 +134,8 @@ Notes:
 ### Option C: Hybrid (chosen)
 
 - **IdP** is authoritative for identity (`sub`, `email`, `name`), **tenant membership**
-  (`org` claim, mapped to `tenants.idp_org_id`) and, optionally, **tenant roles** via groups.
+  (tenant claim, mapped through `tenant_identities`, ADR 0001) and, optionally, **tenant roles**
+  via groups/roles.
 - **App DB** is authoritative for **project memberships and project roles**, and stores the
   effective tenant role.
 - Per tenant, a `tenant_role_mappings` table maps IdP group/role values to `tenant_admin` /
@@ -204,8 +210,9 @@ CREATE TABLE audit_events (
 ### Enforcement in the backend
 
 ```
-JWT --(feat/auth-oidc)--> CurrentUser{sub, email, name, roles, groups, org}
-    --> get_auth_context():   tenant = tenants WHERE idp_org_id = org     (403 if unknown/suspended)
+JWT --(feat/auth-oidc)--> CurrentUser{sub, email, name, roles, groups, tenant_id, issuer}
+    --> get_auth_context():   tenant = resolve_tenant(user, X-Tenant header)   (see below;
+                                       403 if unknown, not asserted by the token, or suspended)
                               user   = upsert users (issuer, sub)          (JIT provisioning)
                               tenant_role = mapping(groups/roles) or tenant_memberships
                               -> AuthContext{tenant_id, user_id, tenant_role, can_create_projects}
@@ -235,7 +242,49 @@ JWT --(feat/auth-oidc)--> CurrentUser{sub, email, name, roles, groups, org}
   disable controls; all calls still go through `frontend/src/services/api.ts`, which attaches the
   bearer token.
 
-Optional hardening (later): an RLS policy on `projects` and child tables that also requires a
+### Tenant resolution and authentication edge cases
+
+These answer the open points raised by the `feat/auth-oidc` implementation.
+
+**1. Multi-tenant Entra ID apps (`/common` / `/organizations` authority).** Not supported in the
+first iteration: one deployment trusts one exact issuer (current validator behaviour), which covers
+one Keycloak realm hosting several organizations, or one Entra tenant. When multi-tenant Entra is
+needed, the validator accepts a token only if its `iss`
+(`https://login.microsoftonline.com/{tid}/v2.0`) is the issuer of a registered
+`tenant_identities` row (allow-list read from the DB and cached), and additionally checks that the
+`tid` claim equals the `{tid}` in `iss`. Never accept issuers by pattern alone: any Entra tenant in
+the world could otherwise sign in. Tenant onboarding then means inserting the customer's `tid`
+into `tenant_identities` (after admin consent in Entra).
+
+**2. Users in several organizations (Keycloak `organization` with more than one entry).** The
+active tenant is selected per request with an `X-Tenant` header (application tenant slug), but
+only among the tenants **asserted by the token**:
+
+- `CurrentUser` must expose the full list of external tenant values (`tenant_ids: list[str]`, in
+  addition to the existing single `tenant_id`); requested change on `feat/auth-oidc`.
+- `resolve_tenant`: candidates = `tenant_identities` rows matching (`issuer`, each value of
+  `tenant_ids`) for active tenants. Exactly one candidate and no header -> that tenant. Header
+  present -> it must name one of the candidates, else 403. Several candidates and no header ->
+  400 `tenant_selection_required` listing the candidate slugs. Zero candidates -> 403.
+- Preferred where the IdP supports it: request a token scoped to one organization (Keycloak
+  `organization:<alias>` scope), which yields a single value and needs no header.
+- `GET /api/v1/me` returns `available_tenants`; the frontend shows a tenant switcher and sends
+  `X-Tenant` from `services/api.ts`. React Query caches are keyed by tenant and cleared on switch.
+- App-only "guest" memberships (an external consultant invited without an IdP organization) are
+  out of scope; tenant access always requires an IdP assertion.
+
+**3. Development mode (`AUTH_ENABLED=false`).** `dev_user()` has no tenant and no roles, so the
+auth context is completed from settings in `backend/core/config.py`:
+`AUTH_DEV_TENANT_SLUG` (default `default`, created at startup if missing), `AUTH_DEV_TENANT_ROLE`
+(default `tenant_admin`) and `AUTH_DEV_CAN_CREATE_PROJECTS` (default `true`). The dev user goes
+through the same `tenant_tx` and RLS path as real users, so local development exercises isolation.
+Safety: the backend refuses to start with `AUTH_ENABLED=false` unless `ENVIRONMENT` is `dev` or
+`test`. RBAC and isolation tests do not use dev mode; they use tokens signed by a test key
+(validator configured with a local JWKS) so every role can be exercised.
+
+### Optional hardening
+
+Later: an RLS policy on `projects` and child tables that also requires a
 `project_memberships` row for `app_current_user()` (or a tenant-wide role). Not in the first
 iteration: it complicates background jobs and admin views, and the tenant boundary, the one that
 must never fail, is already enforced in the database.
@@ -253,7 +302,7 @@ must never fail, is already enforced in the database.
    finding.
 5. Agent: a viewer's tool list excludes tools whose module is disabled; carbon tool absent without
    `carbon.read`.
-6. IdP mapping: token groups change -> tenant role changes on next request; removed from `org` ->
+6. IdP mapping: token groups change -> tenant role changes on next request; tenant claim no longer contains the tenant ->
    403.
 
 ## Consequences
