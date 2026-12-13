@@ -167,6 +167,8 @@ Persistence:
 ## API
 
 ```text
+GET    /api/v1/me
+
 GET    /api/v1/projects
 POST   /api/v1/projects
 GET    /api/v1/projects/{id}
@@ -191,6 +193,9 @@ GET    /health
 
 Full interactive documentation is available at `/docs` when the backend is running.
 
+All `/api/v1` routes require an OIDC bearer token when `AUTH_ENABLED=true` (`/health` stays open).
+See [docs/authentication.md](docs/authentication.md) for Keycloak and Microsoft Entra ID setup.
+
 ## Tests
 
 Tests run against a real PostgreSQL server; each test creates and drops its own database.
@@ -213,6 +218,9 @@ Set `TEST_DATABASE_URL` to use another server. Tests use the small `all-MiniLM-L
 | `LLM_MODEL` | `mistral-large-latest` | Model name for the chosen provider |
 | `MISTRAL_API_KEY` / `ANTHROPIC_API_KEY` | — | Key for the chosen provider |
 | `EMBEDDING_MODEL` | `BAAI/bge-m3` | Any model listed in `backend/core/embedding_constants.py` |
+| `AUTH_ENABLED` | `false` | Require OIDC tokens on `/api/v1` (see [docs/authentication.md](docs/authentication.md)) |
+| `OIDC_ISSUER_URL` / `OIDC_AUDIENCE` | — | Token issuer and accepted audiences |
+| `VITE_AUTH_ENABLED` | `false` | Enable the SPA login (Authorization Code + PKCE) |
 
 Changing `EMBEDDING_MODEL` changes the vector dimension: the backend refuses to start until the `chunk_embeddings` table is dropped and project chunks are re-embedded. See [.env.example](.env.example) for every setting.
 

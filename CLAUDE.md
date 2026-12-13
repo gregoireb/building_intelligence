@@ -28,6 +28,8 @@ building-intelligence/
 
 **The backend exposes everything via REST API (`/api/v1/...`).**
 
+**Every `/api/v1` router is protected by the `get_current_user` OIDC dependency (`backend/api/dependencies.py`); see `docs/authentication.md`.**
+
 
 ---
 
@@ -62,6 +64,7 @@ Adding a new source = implementing these 3 methods. Nothing else changes.
 ### API routes
 
 ```
+GET    /api/v1/me
 GET    /api/v1/projects
 POST   /api/v1/projects
 GET    /api/v1/projects/{id}
