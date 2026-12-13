@@ -74,6 +74,7 @@ DELETE /api/v1/projects/{id}/files/{file_id}
 
 POST   /api/v1/projects/{id}/chat
 GET    /api/v1/projects/{id}/chat
+GET    /api/v1/projects/{id}/chat/export
 DELETE /api/v1/projects/{id}/chat
 
 GET    /api/v1/projects/{id}/carbon
