@@ -72,6 +72,12 @@ export async function clearChat(projectId: number): Promise<void> {
   await api.delete(`/api/v1/projects/${projectId}/chat`)
 }
 
+// JSON export of the conversation; carries machine-readable AI-generated content markers.
+export function getChatExportUrl(projectId: number): string {
+  const baseUrl = String(api.defaults.baseURL ?? 'http://localhost:8000').replace(/\/$/, '')
+  return `${baseUrl}/api/v1/projects/${projectId}/chat/export`
+}
+
 export async function getCadastreSummary(projectId: number): Promise<CadastreSummary> {
   const { data } = await api.get<CadastreSummary>(`/api/v1/projects/${projectId}/cadastre`)
   return data

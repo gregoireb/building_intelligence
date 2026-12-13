@@ -43,11 +43,21 @@ export interface SourceChunk {
   score?: number | null
 }
 
+// Machine-readable marker of AI-generated content (EU AI Act Art. 50).
+export interface AIProvenance {
+  ai_generated: boolean
+  generated_by?: { provider: string; model: string } | null
+  generated_at?: string | null
+  system: string
+  system_version?: string | null
+}
+
 export interface ChatResponse {
   answer: string
   sources: SourceChunk[]
   route_used: string
   created_at: string
+  provenance: AIProvenance
 }
 
 export interface ChatMessage {
@@ -56,6 +66,7 @@ export interface ChatMessage {
   content: string
   sources: SourceChunk[]
   created_at: string
+  provenance?: AIProvenance | null
 }
 
 export interface CadastreCoordinates {
