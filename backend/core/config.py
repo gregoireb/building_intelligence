@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Annotated
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from backend.core.embedding_constants import DEFAULT_EMBEDDING_MODEL
@@ -58,10 +58,41 @@ class Settings(BaseSettings):
     GEOPORTAIL_TIMEOUT_SECONDS: int = 20
     GEOPORTAIL_MAX_FEATURES: int = 5
 
-    @field_validator("CORS_ORIGINS", mode="before")
+    # Authentication (OIDC). Disabled by default so local dev and tests need no identity provider.
+    AUTH_ENABLED: bool = False
+    # Issuer URL exactly as it appears in the token `iss` claim, e.g.
+    # Keycloak: https://sso.example.com/realms/<realm>
+    # Entra ID: https://login.microsoftonline.com/<tenant-id>/v2.0
+    OIDC_ISSUER_URL: str = ""
+    # Accepted `aud` values (comma-separated list or JSON array). At least one is required.
+    OIDC_AUDIENCE: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # Client ID of the API / SPA registration. Used to read Keycloak client roles.
+    OIDC_CLIENT_ID: str = ""
+    # Optional JWKS URL override. When empty it is discovered from
+    # <OIDC_ISSUER_URL>/.well-known/openid-configuration.
+    OIDC_JWKS_URL: str = ""
+    OIDC_ALGORITHMS: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["RS256"])
+    OIDC_JWKS_CACHE_SECONDS: int = 3600
+    OIDC_HTTP_TIMEOUT_SECONDS: int = 5
+    OIDC_LEEWAY_SECONDS: int = 30
+    # Dotted claim paths. When OIDC_ROLES_CLAIM is empty, roles are collected from `roles`
+    # (Entra ID app roles), `realm_access.roles` and `resource_access.<OIDC_CLIENT_ID>.roles`
+    # (Keycloak).
+    OIDC_ROLES_CLAIM: str = ""
+    OIDC_GROUPS_CLAIM: str = "groups"
+    # When empty, the first present claim among `tid`, `tenant_id`, `tenant`, `org_id`,
+    # `organization` is used.
+    OIDC_TENANT_CLAIM: str = ""
+
+    # Fixed identity returned when AUTH_ENABLED is false.
+    AUTH_DEV_USER_SUB: str = "dev-user"
+    AUTH_DEV_USER_EMAIL: str = "dev@localhost"
+    AUTH_DEV_USER_NAME: str = "Local Developer"
+
+    @field_validator("CORS_ORIGINS", "OIDC_AUDIENCE", "OIDC_ALGORITHMS", mode="before")
     @classmethod
-    def _parse_cors_origins(cls, value: object) -> list[str] | object:
-        """Accept JSON array or comma-separated origins from env vars."""
+    def _parse_str_list(cls, value: object) -> list[str] | object:
+        """Accept a JSON array or a comma-separated string for list settings."""
         if isinstance(value, str):
             candidate = value.strip()
             if not candidate:
@@ -69,10 +100,10 @@ class Settings(BaseSettings):
             if candidate.startswith("["):
                 loaded = json.loads(candidate)
                 if not isinstance(loaded, list):
-                    msg = "CORS_ORIGINS JSON value must be a list."
+                    msg = "List settings given as JSON must be arrays."
                     raise ValueError(msg)
-                return [str(origin).strip() for origin in loaded if str(origin).strip()]
-            return [origin.strip() for origin in candidate.split(",") if origin.strip()]
+                return [str(item).strip() for item in loaded if str(item).strip()]
+            return [item.strip() for item in candidate.split(",") if item.strip()]
         return value
 
     @field_validator("LLM_PROVIDER", mode="before")
@@ -80,6 +111,23 @@ class Settings(BaseSettings):
     def _normalize_provider(cls, value: object) -> object:
         """Normalize provider names so `Mistral` and `mistral` are equivalent."""
         return value.strip().lower() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _check_auth_settings(self) -> Settings:
+        """Fail fast when authentication is enabled without an issuer or audience."""
+        if self.AUTH_ENABLED:
+            missing = [
+                name
+                for name, value in (
+                    ("OIDC_ISSUER_URL", self.OIDC_ISSUER_URL),
+                    ("OIDC_AUDIENCE", self.OIDC_AUDIENCE),
+                )
+                if not value
+            ]
+            if missing:
+                msg = f"AUTH_ENABLED=true requires: {', '.join(missing)}."
+                raise ValueError(msg)
+        return self
 
 
 settings = Settings()

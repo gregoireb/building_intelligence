@@ -6,10 +6,18 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.api.routes import cadastre_router, carbon_router, chat_router, files_router, projects_router
+from backend.api.dependencies import get_current_user
+from backend.api.routes import (
+    cadastre_router,
+    carbon_router,
+    chat_router,
+    files_router,
+    me_router,
+    projects_router,
+)
 from backend.core.config import settings
 from backend.db.database import init_db
 logger = logging.getLogger(__name__)
@@ -31,11 +39,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(projects_router)
-app.include_router(files_router)
-app.include_router(chat_router)
-app.include_router(carbon_router)
-app.include_router(cadastre_router)
+# Every /api/v1 router requires an authenticated user; /health stays open.
+API_V1_ROUTERS = (
+    me_router,
+    projects_router,
+    files_router,
+    chat_router,
+    carbon_router,
+    cadastre_router,
+)
+for api_router in API_V1_ROUTERS:
+    app.include_router(api_router, dependencies=[Depends(get_current_user)])
 
 
 @app.get("/health", tags=["health"])
