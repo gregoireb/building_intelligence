@@ -101,6 +101,7 @@ export function Projects(): JSX.Element {
               onClick={() => {
                 deleteMutation.mutate(project.id)
               }}
+              aria-label={`Delete project ${project.name}`}
             >
               Delete project
             </button>
@@ -116,30 +117,65 @@ export function Projects(): JSX.Element {
 
       {isModalOpen && (
         <div className="fixed inset-0 z-20 grid place-items-center bg-slate-900/30 p-4">
-          <div className="w-full max-w-lg rounded-2xl bg-white p-5 shadow-xl">
-            <h3 className="text-lg font-semibold text-ink">Create project</h3>
+          <form
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="create-project-title"
+            className="w-full max-w-lg rounded-2xl bg-white p-5 shadow-xl"
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                setIsModalOpen(false)
+              }
+            }}
+            onSubmit={(event) => {
+              event.preventDefault()
+              if (!form.name.trim() || createMutation.isPending) {
+                return
+              }
+              createMutation.mutate({
+                name: form.name.trim(),
+                description: form.description?.trim() || null,
+                address: form.address?.trim() || null,
+              })
+            }}
+          >
+            <h3 id="create-project-title" className="text-lg font-semibold text-ink">
+              Create project
+            </h3>
             <div className="mt-4 space-y-3">
-              <input
-                type="text"
-                placeholder="Name"
-                value={form.name}
-                onChange={(event) => setForm((prev) => ({ ...prev, name: event.target.value }))}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
-              />
-              <textarea
-                placeholder="Description"
-                value={form.description ?? ''}
-                onChange={(event) => setForm((prev) => ({ ...prev, description: event.target.value }))}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
-                rows={3}
-              />
-              <input
-                type="text"
-                placeholder="Address"
-                value={form.address ?? ''}
-                onChange={(event) => setForm((prev) => ({ ...prev, address: event.target.value }))}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
-              />
+              <label className="block text-sm font-medium text-slate-700">
+                Name
+                <input
+                  type="text"
+                  required
+                  autoFocus
+                  value={form.name}
+                  onChange={(event) => setForm((prev) => ({ ...prev, name: event.target.value }))}
+                  className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-normal"
+                />
+              </label>
+              <label className="block text-sm font-medium text-slate-700">
+                Description
+                <textarea
+                  value={form.description ?? ''}
+                  onChange={(event) => setForm((prev) => ({ ...prev, description: event.target.value }))}
+                  className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-normal"
+                  rows={3}
+                />
+              </label>
+              <label className="block text-sm font-medium text-slate-700">
+                Address
+                <input
+                  type="text"
+                  value={form.address ?? ''}
+                  onChange={(event) => setForm((prev) => ({ ...prev, address: event.target.value }))}
+                  aria-describedby="create-project-address-hint"
+                  className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-normal"
+                />
+                <span id="create-project-address-hint" className="mt-1 block text-xs font-normal text-slate-500">
+                  Used to fetch cadastral data from Geoportail Luxembourg.
+                </span>
+              </label>
             </div>
             {createMutation.isError && (
               <p role="alert" className="mt-3 text-sm font-medium text-red-600">
@@ -155,21 +191,14 @@ export function Projects(): JSX.Element {
                 Cancel
               </button>
               <button
-                type="button"
+                type="submit"
                 className="rounded-lg bg-accent px-3 py-2 text-sm font-semibold text-white disabled:opacity-60"
                 disabled={!form.name.trim() || createMutation.isPending}
-                onClick={() => {
-                  createMutation.mutate({
-                    name: form.name.trim(),
-                    description: form.description?.trim() || null,
-                    address: form.address?.trim() || null,
-                  })
-                }}
               >
                 {createMutation.isPending ? 'Creating...' : 'Create'}
               </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
     </section>

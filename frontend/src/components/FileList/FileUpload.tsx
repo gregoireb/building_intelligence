@@ -94,11 +94,11 @@ export function FileUpload({ projectId, onUploaded }: FileUploadProps): JSX.Elem
         }}
         onDragOver={(event) => event.preventDefault()}
       >
-        <label className="inline-flex cursor-pointer items-center rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-white">
+        <label className="inline-flex cursor-pointer items-center rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-white focus-within:ring-2 focus-within:ring-accent focus-within:ring-offset-2">
           Browse file
           <input
             type="file"
-            className="hidden"
+            className="sr-only"
             accept=".pdf,.ifc,.csv"
             onChange={(event) => {
               void handleInputChange(event)
@@ -115,7 +115,7 @@ export function FileUpload({ projectId, onUploaded }: FileUploadProps): JSX.Elem
               style={{ width: `${progress}%` }}
             />
           </div>
-          <p className="mt-2 text-xs text-slate-600">Uploading and processing...</p>
+          <p role="status" className="mt-2 text-xs text-slate-600">Uploading and processing...</p>
         </div>
       )}
 
@@ -126,7 +126,7 @@ export function FileUpload({ projectId, onUploaded }: FileUploadProps): JSX.Elem
         </p>
       )}
 
-      {error && <p className="mt-3 text-sm font-medium text-red-600">{error}</p>}
+      {error && <p role="alert" className="mt-3 text-sm font-medium text-red-600">{error}</p>}
     </div>
   )
 }

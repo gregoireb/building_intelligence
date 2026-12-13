@@ -122,6 +122,7 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
             value={input}
             onChange={(event) => setInput(event.target.value)}
             placeholder="Ask about defects, structure, or carbon footprint..."
+            aria-label="Question about this project"
             className="flex-1 rounded-xl border border-slate-200 px-3 py-2 text-sm"
           />
           <button

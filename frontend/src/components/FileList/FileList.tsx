@@ -36,7 +36,7 @@ export function FileList({ projectId, files, statuses, onDeleted }: FileListProp
   }
 
   return (
-    <div className="panel overflow-hidden">
+    <div className="panel overflow-x-auto">
       <table className="min-w-full divide-y divide-slate-200">
         <thead className="bg-slate-50">
           <tr className="text-left text-xs uppercase tracking-wide text-slate-500">
@@ -45,7 +45,9 @@ export function FileList({ projectId, files, statuses, onDeleted }: FileListProp
             <th className="px-4 py-3">Status</th>
             <th className="px-4 py-3">Date</th>
             <th className="px-4 py-3">Chunks</th>
-            <th className="px-4 py-3" />
+            <th className="px-4 py-3">
+              <span className="sr-only">Actions</span>
+            </th>
           </tr>
         </thead>
         <tbody className="divide-y divide-slate-100 bg-white text-sm text-slate-700">
@@ -71,6 +73,7 @@ export function FileList({ projectId, files, statuses, onDeleted }: FileListProp
                     onClick={() => {
                       void handleDelete(file.id)
                     }}
+                    aria-label={`Delete ${file.filename}`}
                   >
                     Delete
                   </button>
