@@ -9,7 +9,9 @@ Start one locally with:  docker compose up -d db
 
 from __future__ import annotations
 
+import json
 import os
+import time
 import uuid
 from collections.abc import Iterator
 
@@ -35,11 +37,14 @@ def _test_settings() -> Iterator[None]:
         "LLM_PROVIDER": settings.LLM_PROVIDER,
         "LLM_MODEL": settings.LLM_MODEL,
         "MISTRAL_API_KEY": settings.MISTRAL_API_KEY,
+        "AUTH_ENABLED": settings.AUTH_ENABLED,
     }
     settings.EMBEDDING_MODEL = TEST_EMBEDDING_MODEL
     settings.LLM_PROVIDER = "mistral"
     settings.LLM_MODEL = "mistral-large-latest"
     settings.MISTRAL_API_KEY = settings.MISTRAL_API_KEY or "test-key"
+    # Auth tests enable it explicitly; everything else runs as the fixed dev user.
+    settings.AUTH_ENABLED = False
     load_model.cache_clear()
     get_chat_model.cache_clear()
     try:
@@ -93,3 +98,76 @@ def connection(database_url: str) -> Iterator[psycopg.Connection]:
         yield conn
     finally:
         conn.close()
+
+
+TEST_OIDC_ISSUER = "https://idp.test/realms/building"
+TEST_OIDC_AUDIENCE = "building-intelligence-api"
+TEST_OIDC_JWKS_URL = "https://idp.test/realms/building/protocol/openid-connect/certs"
+
+
+class FakeOIDCProvider:
+    """In-memory identity provider: an RSA key pair, its JWKS and a token factory."""
+
+    def __init__(self) -> None:
+        import jwt
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        self.kid = "test-key-1"
+        self.private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        public_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(self.private_key.public_key()))
+        public_jwk.update({"kid": self.kid, "use": "sig", "alg": "RS256"})
+        self.jwks: dict = {"keys": [public_jwk]}
+        self.jwks_fetches = 0
+
+    def token(self, *, private_key=None, kid: str | None = None, **overrides) -> str:  # noqa: ANN001
+        """Return a signed access token; keyword overrides replace (None removes) claims."""
+        import jwt
+
+        now = int(time.time())
+        claims: dict = {
+            "iss": TEST_OIDC_ISSUER,
+            "aud": TEST_OIDC_AUDIENCE,
+            "sub": "user-123",
+            "iat": now,
+            "exp": now + 300,
+            "email": "inspector@example.com",
+            "name": "Ada Inspector",
+        }
+        for key, value in overrides.items():
+            if value is None:
+                claims.pop(key, None)
+            else:
+                claims[key] = value
+        return jwt.encode(
+            claims,
+            private_key or self.private_key,
+            algorithm="RS256",
+            headers={"kid": kid or self.kid},
+        )
+
+
+@pytest.fixture()
+def oidc_provider(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeOIDCProvider]:
+    """Enable auth against a local fake issuer whose JWKS is served without network."""
+    import jwt
+
+    from backend.core.auth import clear_token_validator_cache
+
+    provider = FakeOIDCProvider()
+
+    def _fetch_data(client: jwt.PyJWKClient) -> dict:
+        assert client.uri == TEST_OIDC_JWKS_URL
+        provider.jwks_fetches += 1
+        return provider.jwks
+
+    monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", _fetch_data)
+    monkeypatch.setattr(settings, "AUTH_ENABLED", True)
+    monkeypatch.setattr(settings, "OIDC_ISSUER_URL", TEST_OIDC_ISSUER)
+    monkeypatch.setattr(settings, "OIDC_AUDIENCE", [TEST_OIDC_AUDIENCE])
+    monkeypatch.setattr(settings, "OIDC_JWKS_URL", TEST_OIDC_JWKS_URL)
+    monkeypatch.setattr(settings, "OIDC_CLIENT_ID", TEST_OIDC_AUDIENCE)
+    clear_token_validator_cache()
+    try:
+        yield provider
+    finally:
+        clear_token_validator_cache()
