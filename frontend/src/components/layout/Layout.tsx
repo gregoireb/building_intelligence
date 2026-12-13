@@ -1,4 +1,8 @@
+import { useQuery } from '@tanstack/react-query'
 import { NavLink, Outlet, useNavigate } from 'react-router-dom'
+
+import { getCurrentUser } from '../../services/api'
+import { authEnabled, logout } from '../../services/auth'
 
 const navItems = [
   { label: 'Projects', to: '/' },
@@ -6,6 +10,8 @@ const navItems = [
 
 export function Layout(): JSX.Element {
   const navigate = useNavigate()
+  const meQuery = useQuery({ queryKey: ['me'], queryFn: getCurrentUser, staleTime: 5 * 60 * 1000 })
+  const user = meQuery.data
 
   return (
     <div className="min-h-screen">
@@ -36,6 +42,21 @@ export function Layout(): JSX.Element {
           >
             + New Project
           </button>
+          {user && (
+            <div className="mt-6 border-t border-slate-200 pt-4 text-sm">
+              <p className="font-medium text-ink">{user.name || user.preferred_username || user.sub}</p>
+              {user.email && <p className="truncate text-slate-600">{user.email}</p>}
+              {authEnabled && (
+                <button
+                  type="button"
+                  className="mt-3 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-100"
+                  onClick={() => void logout()}
+                >
+                  Sign out
+                </button>
+              )}
+            </div>
+          )}
         </aside>
         <main className="panel p-5 md:p-6">
           <Outlet />

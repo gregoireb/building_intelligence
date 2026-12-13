@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 
-import { getCadastreKmlUrl, getCadastreSummary } from '../../services/api'
+import { getCadastreKml, getCadastreSummary } from '../../services/api'
 import type { CadastreSummary } from '../../types'
 
 interface CadastrePanelProps {
@@ -107,7 +107,16 @@ export function CadastrePanel({ projectId }: CadastrePanelProps): JSX.Element {
 
   const summary = cadastreQuery.data
   const isAvailable = summary.status === 'available'
-  const kmlUrl = getCadastreKmlUrl(projectId)
+
+  const downloadKml = async (): Promise<void> => {
+    const blob = await getCadastreKml(projectId)
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `${summary.cadastral_reference || `project-${projectId}`}.kml`
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 0)
+  }
 
   return (
     <section className="space-y-4">
@@ -157,12 +166,13 @@ export function CadastrePanel({ projectId }: CadastrePanelProps): JSX.Element {
                     Le polygone cadastral est disponible en GeoJSON ci-dessous et en KML pour Google Earth.
                   </p>
                 </div>
-                <a
-                  href={kmlUrl}
+                <button
+                  type="button"
+                  onClick={() => void downloadKml()}
                   className="inline-flex w-fit items-center rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-white"
                 >
                   Download KML
-                </a>
+                </button>
               </div>
 
               {summary.parcel_geometry && (

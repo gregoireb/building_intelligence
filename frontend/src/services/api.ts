@@ -1,15 +1,17 @@
-import axios from 'axios'
+import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios'
 
 import type {
   CadastreSummary,
   CarbonSummary,
   ChatMessage,
   ChatResponse,
+  CurrentUser,
   FileResponse,
   PipelineStatus,
   ProjectCreate,
   ProjectResponse,
 } from '../types'
+import { authEnabled, getAccessToken, login, renewToken } from './auth'
 
 // Base URL comes from Vite env (`VITE_API_URL`) to decouple frontend code from deployment URL.
 // Every HTTP call goes through this module so changing backend host/version is a single-file edit.
@@ -17,6 +19,40 @@ const api = axios.create({
   baseURL: import.meta.env.VITE_API_URL ?? 'http://localhost:8000',
   timeout: 30000,
 })
+
+// Attach the OIDC access token (no-op when auth is disabled).
+api.interceptors.request.use(async (config) => {
+  const token = await getAccessToken()
+  if (token) {
+    config.headers.Authorization = `Bearer ${token}`
+  }
+  return config
+})
+
+type RetriableConfig = InternalAxiosRequestConfig & { _authRetried?: boolean }
+
+// On 401: renew the token once and replay the request; otherwise send the user to sign in.
+api.interceptors.response.use(undefined, async (error: AxiosError) => {
+  const config = error.config as RetriableConfig | undefined
+  if (!authEnabled || error.response?.status !== 401 || !config) {
+    throw error
+  }
+  if (!config._authRetried) {
+    config._authRetried = true
+    const token = await renewToken()
+    if (token) {
+      config.headers.Authorization = `Bearer ${token}`
+      return api.request(config)
+    }
+  }
+  await login()
+  throw error
+})
+
+export async function getCurrentUser(): Promise<CurrentUser> {
+  const { data } = await api.get<CurrentUser>('/api/v1/me')
+  return data
+}
 
 export async function getProjects(): Promise<ProjectResponse[]> {
   const { data } = await api.get<ProjectResponse[]>('/api/v1/projects')
@@ -77,9 +113,12 @@ export async function getCadastreSummary(projectId: number): Promise<CadastreSum
   return data
 }
 
-export function getCadastreKmlUrl(projectId: number): string {
-  const baseUrl = String(api.defaults.baseURL ?? 'http://localhost:8000').replace(/\/$/, '')
-  return `${baseUrl}/api/v1/projects/${projectId}/cadastre/kml`
+// Fetched through the client (not a plain link) so the bearer token is sent.
+export async function getCadastreKml(projectId: number): Promise<Blob> {
+  const { data } = await api.get<Blob>(`/api/v1/projects/${projectId}/cadastre/kml`, {
+    responseType: 'blob',
+  })
+  return data
 }
 
 export async function getCarbonSummary(projectId: number): Promise<CarbonSummary> {
