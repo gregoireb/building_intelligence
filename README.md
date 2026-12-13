@@ -204,6 +204,8 @@ uv run pytest ../tests
 
 Set `TEST_DATABASE_URL` to use another server. Tests use the small `all-MiniLM-L6-v2` model (override with `TEST_EMBEDDING_MODEL`) and never call a real LLM.
 
+The citation-grounded QA evaluation harness (retrieval recall@k/MRR, opt-in answer, citation and abstention metrics on a FR/DE/NL/EN synthetic corpus) is documented in [docs/eval.md](docs/eval.md).
+
 ## Configuration reference
 
 | Variable | Default | Purpose |
