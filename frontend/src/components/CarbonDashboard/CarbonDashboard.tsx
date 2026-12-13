@@ -53,7 +53,7 @@ export function CarbonDashboard({ projectId }: CarbonDashboardProps): JSX.Elemen
   if (!hasIfcFile) {
     return (
       <div className="panel p-6 text-sm text-slate-600">
-        Uploadez un fichier IFC pour voir le bilan carbone.
+        Upload an IFC file in the Files tab to see the embodied carbon summary.
       </div>
     )
   }
