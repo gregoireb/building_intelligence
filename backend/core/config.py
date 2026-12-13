@@ -22,6 +22,10 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    # System identity, stamped on AI-generated content (EU AI Act Art. 50 provenance).
+    APP_NAME: str = "Building Intelligence"
+    APP_VERSION: str = "0.1.0"
+
     DATABASE_URL: str = (
         "postgresql://building:building@localhost:5432/building_intelligence"
     )
