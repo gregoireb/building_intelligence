@@ -1,4 +1,4 @@
-import axios from 'axios'
+import axios, { isAxiosError } from 'axios'
 
 import type {
   CadastreSummary,
@@ -17,6 +17,28 @@ const api = axios.create({
   baseURL: import.meta.env.VITE_API_URL ?? 'http://localhost:8000',
   timeout: 30000,
 })
+
+/** True when the backend answered 404 (e.g. unknown project id). */
+export function isNotFoundError(error: unknown): boolean {
+  return isAxiosError(error) && error.response?.status === 404
+}
+
+/** Turn any request error into a short message suitable for the UI. */
+export function getErrorMessage(error: unknown, fallback = 'Something went wrong. Please retry.'): string {
+  if (isAxiosError(error)) {
+    const detail: unknown = error.response?.data?.detail
+    if (typeof detail === 'string' && detail.trim()) {
+      return detail
+    }
+    if (error.code === 'ECONNABORTED') {
+      return 'The server took too long to respond. Please retry.'
+    }
+    if (!error.response) {
+      return 'Cannot reach the server. Check your connection and retry.'
+    }
+  }
+  return fallback
+}
 
 export async function getProjects(): Promise<ProjectResponse[]> {
   const { data } = await api.get<ProjectResponse[]>('/api/v1/projects')

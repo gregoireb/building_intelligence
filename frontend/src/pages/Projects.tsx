@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
 
-import { createProject, deleteProject, getProjects } from '../services/api'
+import { createProject, deleteProject, getErrorMessage, getProjects } from '../services/api'
 import type { ProjectCreate } from '../types'
 
 const EMPTY_FORM: ProjectCreate = {
@@ -20,7 +20,7 @@ export function Projects(): JSX.Element {
   const projectsQuery = useQuery({
     queryKey: ['projects'],
     queryFn: getProjects,
-    retry: 10,
+    retry: 3,
     retryDelay: (attemptIndex) => Math.min(1000 * (attemptIndex + 1), 5000),
     refetchOnReconnect: true,
   })
@@ -61,7 +61,23 @@ export function Projects(): JSX.Element {
 
       {projectsQuery.isLoading && <p className="text-sm text-slate-600">Loading projects...</p>}
       {projectsQuery.isError && (
-        <p className="text-sm font-medium text-red-600">Unable to load projects. Please retry.</p>
+        <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+          <span>Unable to load projects. {getErrorMessage(projectsQuery.error)}</span>
+          <button
+            type="button"
+            className="rounded-lg border border-red-200 bg-white px-3 py-1 text-xs font-semibold text-red-700 hover:bg-red-100"
+            onClick={() => {
+              void projectsQuery.refetch()
+            }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+      {deleteMutation.isError && (
+        <p role="alert" className="text-sm font-medium text-red-600">
+          Unable to delete the project. {getErrorMessage(deleteMutation.error)}
+        </p>
       )}
 
       <div className="grid gap-4 md:grid-cols-2">
@@ -83,7 +99,7 @@ export function Projects(): JSX.Element {
               type="button"
               className="mt-3 rounded-md border border-slate-200 px-3 py-1 text-xs font-semibold text-slate-600 hover:border-red-200 hover:text-red-700"
               onClick={() => {
-                void deleteMutation.mutateAsync(project.id)
+                deleteMutation.mutate(project.id)
               }}
             >
               Delete project
@@ -92,7 +108,7 @@ export function Projects(): JSX.Element {
         ))}
       </div>
 
-      {!projectsQuery.isLoading && projects.length === 0 && (
+      {projectsQuery.isSuccess && projects.length === 0 && (
         <div className="panel p-6 text-center text-sm text-slate-600">
           No projects yet. Create your first dossier.
         </div>
@@ -125,6 +141,11 @@ export function Projects(): JSX.Element {
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
               />
             </div>
+            {createMutation.isError && (
+              <p role="alert" className="mt-3 text-sm font-medium text-red-600">
+                Unable to create the project. {getErrorMessage(createMutation.error)}
+              </p>
+            )}
             <div className="mt-5 flex items-center justify-end gap-2">
               <button
                 type="button"
@@ -138,7 +159,7 @@ export function Projects(): JSX.Element {
                 className="rounded-lg bg-accent px-3 py-2 text-sm font-semibold text-white disabled:opacity-60"
                 disabled={!form.name.trim() || createMutation.isPending}
                 onClick={() => {
-                  void createMutation.mutateAsync({
+                  createMutation.mutate({
                     name: form.name.trim(),
                     description: form.description?.trim() || null,
                     address: form.address?.trim() || null,
