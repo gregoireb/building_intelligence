@@ -10,7 +10,8 @@ Request flow::
            -> ProjectAccess {auth, project_id, project_role, permissions}
 
 Every `/api/v1` route declares exactly one requirement dependency built here (`require_identity`,
-`require_tenant_member`, `require_permission` or `require_project_permission`); the dependency
+`require_local_identity`, `require_tenant_member`, `require_permission`,
+`require_project_permission`, or `require_anonymous` for the pre-login `/api/v1/auth` routes); the dependency
 carries an `RbacRequirement` marker that the "no unguarded route" test reads.
 
 Status codes: 404 when the project does not exist or is not visible to the user (no project
@@ -30,7 +31,7 @@ from uuid import UUID
 
 from fastapi import Depends, HTTPException, status
 
-from backend.api.dependencies import CurrentUserDep, RequestConnection, TenantDep
+from backend.api.dependencies import CurrentUserDep, RequestConnection, TenantDep, require_local_session
 from backend.core import rbac
 from backend.core.auth import CurrentUser
 from backend.core.config import settings
@@ -45,7 +46,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class RbacRequirement:
-    """Marker attached to every requirement dependency (`scope`: identity, tenant or project).
+    """Marker attached to every requirement dependency (`scope`: public, identity, tenant or project).
 
     `permissions` are alternatives: any one of them is enough. Empty for `identity` (authenticated
     caller, no tenant) and for `require_tenant_member` (any active member of the tenant).
@@ -276,6 +277,31 @@ def require_identity() -> Callable[..., CurrentUser]:
         return user
 
     return _mark(_require_identity, RbacRequirement("identity"))
+
+
+def require_anonymous() -> Callable[..., None]:
+    """No authentication: the pre-login endpoints under `/api/v1/auth` (login, refresh, reset,
+    invitation acceptance). They carry their own protections (rate limits, CSRF, one-time
+    tokens); the route registry test only allows this marker under `/api/v1/auth/`."""
+
+    def _require_anonymous() -> None:
+        return None
+
+    return _mark(_require_anonymous, RbacRequirement("public"))
+
+
+def require_local_identity() -> Callable[..., CurrentUser]:
+    """A caller signed in with a local account whose session is still open (no tenant)."""
+
+    def _require_local_identity(user: CurrentUserDep, conn: RequestConnection) -> CurrentUser:
+        if user.auth_method != "local":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail="Only local accounts have a password here."
+            )
+        require_local_session(conn, user)
+        return user
+
+    return _mark(_require_local_identity, RbacRequirement("identity"))
 
 
 def require_tenant_member() -> Callable[..., AuthContext]:

@@ -7,12 +7,12 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
 
 from backend.api.dependencies import get_current_user
-from backend.api.middleware import SecurityMiddleware
+from backend.api.middleware import ScopedCORSMiddleware, SecurityMiddleware
 from backend.api.routes import (
     admin_router,
+    auth_router,
     cadastre_router,
     carbon_router,
     chat_router,
@@ -53,15 +53,7 @@ app = FastAPI(
 # Order matters: the last middleware added is the outermost. CORS wraps the security middleware so
 # its 413/500 responses still carry CORS headers and the browser can read them.
 app.add_middleware(SecurityMiddleware, settings=settings)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.CORS_ORIGINS,
-    allow_credentials=settings.CORS_ALLOW_CREDENTIALS,
-    allow_methods=settings.CORS_ALLOW_METHODS,
-    allow_headers=settings.CORS_ALLOW_HEADERS,
-    expose_headers=settings.CORS_EXPOSE_HEADERS,
-    max_age=settings.CORS_MAX_AGE_SECONDS,
-)
+app.add_middleware(ScopedCORSMiddleware, settings=settings)
 
 # Every /api/v1 router requires an authenticated user; /health stays open. Each route also
 # declares one RBAC requirement (backend/api/authorization.py; tests/integration/test_rbac_api.py
@@ -78,6 +70,9 @@ API_V1_ROUTERS = (
 )
 for api_router in API_V1_ROUTERS:
     app.include_router(api_router, dependencies=[Depends(get_current_user)])
+# Local accounts (/api/v1/auth): login and friends run before authentication; each route declares
+# its own requirement (anonymous or local identity).
+app.include_router(auth_router)
 
 
 @app.get("/health", tags=["health"])

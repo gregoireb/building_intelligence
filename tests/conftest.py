@@ -369,20 +369,23 @@ class LocalAuth:
     """Local accounts enabled with a throw-away Ed25519 signing key (see `local_auth`)."""
 
     private_key: object
+    notifications: list  # backend.core.notifier.Notification objects sent
 
 
 @pytest.fixture()
 def local_auth(monkeypatch: pytest.MonkeyPatch) -> Iterator[LocalAuth]:
-    """Enable local accounts: fresh signing key, cheap argon2 parameters.
+    """Enable local accounts: fresh signing key, cheap argon2 parameters, recorded notifications.
 
     Combine with `oidc_provider` to run both issuers side by side.
     """
     from cryptography.hazmat.primitives.asymmetric import ed25519
 
+    from backend.core import notifier
     from backend.core.local_tokens import LocalKeyRing, make_local_key, reset_keyring
 
     key = ed25519.Ed25519PrivateKey.generate()
     signing = make_local_key(key)
+    sent: list = []
     monkeypatch.setattr(settings, "AUTH_ENABLED", True)
     monkeypatch.setattr(settings, "LOCAL_AUTH_ENABLED", True)
     monkeypatch.setattr(settings, "LOCAL_AUTH_ISSUER", TEST_LOCAL_ISSUER)
@@ -391,8 +394,11 @@ def local_auth(monkeypatch: pytest.MonkeyPatch) -> Iterator[LocalAuth]:
     monkeypatch.setattr(settings, "LOCAL_AUTH_ARGON2_TIME_COST", 1)
     monkeypatch.setattr(settings, "LOCAL_AUTH_ARGON2_MEMORY_KIB", 8192)
     monkeypatch.setattr(settings, "LOCAL_AUTH_ARGON2_PARALLELISM", 1)
+    recorder = type("RecordingNotifier", (), {"send": lambda self, notification: sent.append(notification)})()
+    notifier.set_notifier(recorder)
     reset_keyring(LocalKeyRing(signing=signing, keys={signing.kid: signing}))
     try:
-        yield LocalAuth(private_key=key)
+        yield LocalAuth(private_key=key, notifications=sent)
     finally:
         reset_keyring()
+        notifier.set_notifier(None)

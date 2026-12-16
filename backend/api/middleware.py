@@ -177,3 +177,41 @@ class SecurityMiddleware:
                 (time.perf_counter() - started) * 1000,
             )
             request_id_var.reset(token)
+
+
+AUTH_PATH_PREFIX = "/api/v1/auth/"
+
+
+class ScopedCORSMiddleware:
+    """CORS from settings, with credentials allowed on `/api/v1/auth/*` only (local accounts).
+
+    The SPA calls the API with a bearer header, so credentials stay off everywhere
+    (CORS_ALLOW_CREDENTIALS, default false) except the local-account endpoints, whose refresh
+    token is an HttpOnly cookie scoped to that path: a cross-origin SPA must send
+    `credentials: "include"` there and the browser needs `Access-Control-Allow-Credentials`.
+    Origins are always the explicit CORS_ORIGINS list (a wildcard is refused at settings load).
+    """
+
+    def __init__(self, app: ASGIApp, settings: Settings) -> None:
+        from starlette.middleware.cors import CORSMiddleware
+
+        common = {
+            "allow_origins": settings.CORS_ORIGINS,
+            "allow_methods": settings.CORS_ALLOW_METHODS,
+            "allow_headers": settings.CORS_ALLOW_HEADERS,
+            "expose_headers": settings.CORS_EXPOSE_HEADERS,
+            "max_age": settings.CORS_MAX_AGE_SECONDS,
+        }
+        self.settings = settings
+        self.default = CORSMiddleware(app, allow_credentials=settings.CORS_ALLOW_CREDENTIALS, **common)
+        self.auth = CORSMiddleware(app, allow_credentials=True, **common)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] == "http"
+            and self.settings.LOCAL_AUTH_ENABLED
+            and str(scope.get("path", "")).startswith(AUTH_PATH_PREFIX)
+        ):
+            await self.auth(scope, receive, send)
+            return
+        await self.default(scope, receive, send)
