@@ -23,6 +23,15 @@ Role-based access control (ADR 0002): bootstrap the first tenant admin, map IdP 
 OIDC_ISSUER_URL); `--email` needs a user who signed in once. A role set here is kept until a
 tenant admin changes it, unless a `map-role` mapping matches the user's token (the IdP wins).
 
+Local password accounts (LOCAL_AUTH_ENABLED): bootstrap a user without an identity provider.
+
+    python -m backend.tenants add-local-user acme --email ada@example.com --role tenant_admin
+
+It creates an invitation and prints a one-time link (and its token): opening it in the SPA, or
+`POST /api/v1/auth/invitations/accept {"token": ..., "password": ...}`, sets the password and
+signs the user in. If the email already has a local account, the link adds it to the tenant
+(its current password is required). The link expires after LOCAL_AUTH_INVITATION_TTL_SECONDS.
+
 `--issuer` is the exact token `iss` (OIDC_ISSUER_URL); `--external-id` is the value of the tenant
 claim (Entra `tid`, Keycloak organization alias, `OIDC_TENANT_CLAIM`, ...). A user reaches a
 tenant only when the token's (issuer, tenant claim value) pair is mapped here.
@@ -93,6 +102,14 @@ def _parser() -> argparse.ArgumentParser:
     mapping.add_argument("--role", required=True, choices=_TENANT_ROLES)
     mapping.add_argument("--can-create-projects", action="store_true")
 
+    local = sub.add_parser(
+        "add-local-user", help="Invite a local (password) account into a tenant; prints a one-time link."
+    )
+    local.add_argument("slug")
+    local.add_argument("--email", required=True)
+    local.add_argument("--role", required=True, choices=_TENANT_ROLES)
+    local.add_argument("--can-create-projects", action="store_true")
+
     members = sub.add_parser("members", help="List a tenant's members and their roles.")
     members.add_argument("slug")
     return parser
@@ -111,6 +128,28 @@ def _resolve_user(conn: Connection, args: argparse.Namespace) -> object:
         identities = "; ".join(", ".join(row["identities"]) for row in users)
         raise ValueError(f"Several users have email '{args.email}' ({identities}): use --sub and --issuer.")
     return users[0]["id"]
+
+
+def _add_local_user(conn: Connection, args: argparse.Namespace) -> int:
+    from backend.api.schemas.auth import check_email
+    from backend.core import local_auth
+
+    if not settings.LOCAL_AUTH_ENABLED:
+        print("WARNING LOCAL_AUTH_ENABLED is false: the link works once local accounts are enabled.", file=sys.stderr)
+    tenant = tenant_context_for_slug(conn, args.slug)
+    row, notification = local_auth.invite(
+        conn,
+        tenant,
+        email=check_email(args.email),
+        tenant_role=TenantRole(args.role),
+        can_create_projects=args.can_create_projects,
+    )
+    token = notification.link.split("#token=", 1)[1]
+    print(f"Invited {row['email']} as {row['tenant_role']} of tenant '{args.slug}' (expires {row['expires_at']:%Y-%m-%d %H:%M} UTC).")
+    print("One-time link (set the password there; do not share it elsewhere):")
+    print(f"  {notification.link}")
+    print(f"Token (for POST /api/v1/auth/invitations/accept): {token}")
+    return 0
 
 
 def _membership_command(conn: Connection, args: argparse.Namespace) -> int:
@@ -160,6 +199,8 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.command in {"add-member", "map-role", "members"}:
                 return _membership_command(conn, args)
+            if args.command == "add-local-user":
+                return _add_local_user(conn, args)
             if args.command == "add-identity":
                 add_tenant_identity(conn, args.slug, args.issuer, args.external_id)
                 print(f"Mapped ({args.issuer}, {args.external_id}) to tenant '{args.slug}'.")

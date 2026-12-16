@@ -17,6 +17,7 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
+from backend import tenants as tenants_cli
 from backend.core import local_auth, passwords
 from backend.core.config import settings
 from backend.core.rate_limit import reset_limiters
@@ -438,7 +439,7 @@ def test_member_tenants_function_restores_the_tenant_setting(env: Env) -> None:
         assert conn.execute("SELECT app_current_tenant() AS t").fetchone()["t"] == env.tenants.b.tenant_id
 
 
-# --------------------------------------------------------------------------- audit, config
+# --------------------------------------------------------------------------- audit, config, CLI
 
 
 def test_audit_events_contain_no_secrets(env: Env) -> None:
@@ -477,6 +478,17 @@ def _kid() -> str:
     from backend.core.local_tokens import get_keyring
 
     return get_keyring().signing.kid
+
+
+def test_cli_add_local_user_bootstraps_an_admin(env: Env, capsys: pytest.CaptureFixture[str]) -> None:
+    assert tenants_cli.main(["add-local-user", "tenant-a", "--email", "Root@Example.com", "--role", "tenant_admin"]) == 0
+    out = capsys.readouterr().out
+    assert "root@example.com" in out and "/auth/accept-invitation#token=" in out
+    token = out.split("Token (for POST /api/v1/auth/invitations/accept): ", 1)[1].strip()
+    body = env.accept(token).json()
+    access = env.client.get("/api/v1/me/access", headers=bearer(body["access_token"])).json()
+    assert access["tenant_role"] == "tenant_admin" and "tenant.manage_users" in access["permissions"]
+    assert tenants_cli.main(["add-local-user", "missing", "--email", "x@example.com", "--role", "member"]) == 1
 
 
 def test_disabled_user_cannot_log_in_or_refresh(env: Env) -> None:
