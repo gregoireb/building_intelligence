@@ -26,7 +26,7 @@ from backend.db.database import (
     vector_literal,
 )
 from backend.db.roles import provision_roles
-from backend.db.tenancy import TenantContext, tenant_tx
+from backend.db.tenancy import TenantContext, provision_user, tenant_tx
 from tests.conftest import SeededTenants, ThrowAwayDatabase
 
 # Tables that are deliberately not tenant-owned (read before the tenant is known).
@@ -36,6 +36,8 @@ NOT_TENANT_OWNED = {*SHARED_TABLE_NAMES, "schema_migrations"}
 def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
     """One row in every tenant-owned table; returns their ids."""
     dim = embedding_dimension_for_model(settings.EMBEDDING_MODEL)
+    user = provision_user(conn, issuer="https://idp.test/seed", subject=f"seed-{tenant.slug}")
+    mapping = f"group-{tenant.slug}"
     with tenant_tx(conn, tenant):
         project = create_project(conn, name=f"Project of {tenant.slug}")
         file_id = create_file(conn, project, "report.pdf", "pdf", file_path="/legacy/report.pdf")
@@ -45,6 +47,14 @@ def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
         message = create_chat_message(conn, project, "user", "question")
         carbon = create_carbon_report(conn, project, file_id, "concrete", 1.0, 2.0, "ICE v3")
         run = create_pipeline_run(conn, project, file_id, "success")
+        conn.execute("INSERT INTO tenant_memberships (user_id) VALUES (%s)", (user,))
+        conn.execute(
+            "INSERT INTO project_memberships (project_id, user_id, project_role) VALUES (%s, %s, 'viewer')",
+            (project, user),
+        )
+        conn.execute(
+            "INSERT INTO tenant_role_mappings (idp_value, tenant_role) VALUES (%s, 'member')", (mapping,)
+        )
     return {
         "projects": project,
         "files": file_id,
@@ -54,6 +64,9 @@ def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
         "chat_messages": message,
         "carbon_reports": carbon,
         "pipeline_runs": run,
+        "tenant_memberships": user,
+        "project_memberships": user,
+        "tenant_role_mappings": mapping,
     }
 
 
@@ -89,12 +102,34 @@ def _foreign_insert(table: str, other: dict[str, int], tenant_id: Any) -> tuple[
             "INSERT INTO pipeline_runs (tenant_id, project_id, status) VALUES (%s, %s, 'success')",
             (tenant_id, project),
         ),
+        "tenant_memberships": (
+            "INSERT INTO tenant_memberships (tenant_id, user_id, tenant_role) VALUES (%s, %s, 'tenant_admin')",
+            (tenant_id, other["tenant_memberships"]),
+        ),
+        "project_memberships": (
+            "INSERT INTO project_memberships (tenant_id, project_id, user_id, project_role) "
+            "VALUES (%s, %s, %s, 'project_manager')",
+            (tenant_id, project, other["project_memberships"]),
+        ),
+        "tenant_role_mappings": (
+            "INSERT INTO tenant_role_mappings (tenant_id, idp_value, tenant_role) VALUES (%s, 'smuggled', 'tenant_admin')",
+            (tenant_id,),
+        ),
     }
     return statements[table]
 
 
 def _id_column(table: str) -> str:
-    return "chunk_id" if table == "chunk_embeddings" else "id"
+    return {
+        "chunk_embeddings": "chunk_id",
+        "tenant_memberships": "user_id",
+        "project_memberships": "user_id",
+        "tenant_role_mappings": "idp_value",
+    }.get(table, "id")
+
+
+# Tables whose parents are shared (users) or that have none: no cross-tenant parent to point at.
+NO_TENANT_PARENT = {"projects", "tenant_memberships", "tenant_role_mappings"}
 
 
 @pytest.fixture()
@@ -197,7 +232,7 @@ def test_cross_tenant_insert_is_rejected(
             connection.execute(query, params)
 
 
-@pytest.mark.parametrize("table", [t for t in TENANT_TABLE_NAMES if t != "projects"])
+@pytest.mark.parametrize("table", [t for t in TENANT_TABLE_NAMES if t not in NO_TENANT_PARENT])
 def test_own_tenant_row_cannot_point_at_another_tenants_parent(
     connection: psycopg.Connection, two_tenants: SeededTenants, seeded, table: str  # noqa: ANN001
 ) -> None:

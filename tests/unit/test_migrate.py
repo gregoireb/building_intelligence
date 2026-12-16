@@ -23,6 +23,7 @@ CORE_LABELS = [
     "core/0003_tenancy",
     "core/0004_row_level_security",
     "core/0005_file_storage_key",
+    "core/0006_rbac_memberships",
 ]
 # Migrations equivalent to the DDL the former init_db() ran (pre-tenancy databases).
 LEGACY_LABELS = CORE_LABELS[:2]
@@ -232,3 +233,42 @@ def test_cli_status_and_upgrade(empty_database: ThrowAwayDatabase, capsys: pytes
     assert f"{len(CORE_LABELS)} migration(s) applied" in capsys.readouterr().out
     assert migrate.main(["status", "--database-url", empty_database.app_url]) == 0
     assert "Database is up to date." in capsys.readouterr().out
+
+
+def test_rbac_migration_backfills_existing_authors(
+    empty_database: ThrowAwayDatabase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """core/0006: project creators become project managers, other authors tenant members."""
+    from backend.db.database import create_chat_message
+    from backend.db.tenancy import TenantContext, provision_user
+
+    directory = _copy_core(tmp_path, monkeypatch)
+    later = sorted(directory.glob("*.sql"))[5:]
+    staged = tmp_path / "later"
+    staged.mkdir()
+    for path in later:
+        path.rename(staged / path.name)
+    upgrade(empty_database.owner_url)  # up to 0005
+
+    with get_connection(empty_database.app_url) as conn:
+        creator = provision_user(conn, issuer="https://idp.test", subject="creator")
+        asker = provision_user(conn, issuer="https://idp.test", subject="asker")
+        tenant = tenant_context_for_slug(conn, DEFAULT_TENANT_SLUG)
+        with tenant_tx(conn, TenantContext(tenant.tenant_id, tenant.slug, creator)):
+            project_id = create_project(conn, name="Legacy")
+            create_project(conn, name="Anonymous", description=None)
+            conn.execute("UPDATE projects SET created_by = NULL WHERE name = 'Anonymous'")
+        with tenant_tx(conn, TenantContext(tenant.tenant_id, tenant.slug, asker)):
+            create_chat_message(conn, project_id, "user", "hello")
+
+    for path in later:
+        (staged / path.name).rename(path)
+    upgrade(empty_database.owner_url)
+
+    with get_connection(empty_database.app_url) as conn, tenant_tx(conn, tenant):
+        members = {r["user_id"]: r["tenant_role"] for r in conn.execute("SELECT * FROM tenant_memberships")}
+        projects = conn.execute("SELECT project_id, user_id, project_role FROM project_memberships").fetchall()
+    assert members == {creator: "member", asker: "member"}
+    assert [(r["project_id"], r["user_id"], r["project_role"]) for r in projects] == [
+        (project_id, creator, "project_manager")
+    ]

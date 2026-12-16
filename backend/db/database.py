@@ -16,7 +16,8 @@ from backend.core.embedding_constants import embedding_dimension_for_model
 
 Connection = psycopg.Connection
 
-# Tenant-owned tables: `tenant_id` column, row-level security forced (migrations 0003, 0004).
+# Tenant-owned tables: `tenant_id` column, row-level security forced (migrations 0003, 0004,
+# 0006 for the RBAC memberships).
 TENANT_TABLE_NAMES: tuple[str, ...] = (
     "projects",
     "files",
@@ -25,6 +26,9 @@ TENANT_TABLE_NAMES: tuple[str, ...] = (
     "chat_messages",
     "carbon_reports",
     "pipeline_runs",
+    "tenant_memberships",
+    "project_memberships",
+    "tenant_role_mappings",
 )
 # Shared tables read before the tenant is known (no RLS). The runtime role may only read
 # READ_ONLY_TABLE_NAMES; tenants are managed by the owner role (`python -m backend.tenants`).
