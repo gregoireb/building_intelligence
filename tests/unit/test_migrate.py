@@ -25,6 +25,7 @@ CORE_LABELS = [
     "core/0005_file_storage_key",
     "core/0006_rbac_memberships",
     "core/0007_audit_events",
+    "core/0008_local_accounts",
 ]
 # Migrations equivalent to the DDL the former init_db() ran (pre-tenancy databases).
 LEGACY_LABELS = CORE_LABELS[:2]
@@ -71,7 +72,10 @@ def test_upgrade_fresh_database_is_idempotent(empty_database: ThrowAwayDatabase)
         tables = {
             row["table_name"]
             for row in conn.execute(
-                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+                # pg_class, not information_schema: the app role has no privilege on the
+                # credential tables, which information_schema would hide.
+                "SELECT relname AS table_name FROM pg_class "
+                "WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p')"
             ).fetchall()
         }
         column = conn.execute(

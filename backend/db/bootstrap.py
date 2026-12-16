@@ -6,8 +6,9 @@
    BYPASSRLS (directly or through a role it belongs to), or own application tables, because
    row-level security does not apply to such roles.
 3. The runtime role must be able to read and write every application table.
-   It must only *read* the tenant registry (`tenants`, `tenant_identities`) and only insert into
-   and read the audit log (`audit_events`).
+   It must only *read* the tenant registry (`tenants`, `tenant_identities`), only insert into
+   and read the audit log (`audit_events`), have no privilege at all on the local-account
+   credential tables and be able to execute the `local_auth_*` functions that front them.
 4. Every migration on disk is applied unchanged (`backend.db.migrate.verify_migrations`).
 5. The stored embedding dimension matches `EMBEDDING_MODEL`.
 6. Development mode (AUTH_ENABLED=false): the AUTH_DEV_TENANT tenant exists (created with the
@@ -24,6 +25,7 @@ from backend.core.config import settings
 from backend.db import migrate
 from backend.db.database import (
     APPEND_ONLY_TABLE_NAMES,
+    PRIVATE_TABLE_NAMES,
     READ_ONLY_TABLE_NAMES,
     TABLE_NAMES,
     Connection,
@@ -100,7 +102,7 @@ def check_runtime_role(conn: Connection) -> None:
 def check_table_privileges(conn: Connection) -> None:
     """Fail fast when the runtime role lacks DML on an application table, or can write the
     read-only tenant registry, or rewrite the append-only audit log."""
-    restricted = {*READ_ONLY_TABLE_NAMES, *APPEND_ONLY_TABLE_NAMES}
+    restricted = {*READ_ONLY_TABLE_NAMES, *APPEND_ONLY_TABLE_NAMES, *PRIVATE_TABLE_NAMES}
     writable = [name for name in TABLE_NAMES if name not in restricted]
     rows = conn.execute(
         """
@@ -151,6 +153,38 @@ def check_table_privileges(conn: Connection) -> None:
             "python -m backend.db.roles (see docs/database.md)."
         )
         raise UnsafeDatabaseRoleError(msg)
+    check_credential_privileges(conn)
+
+
+def check_credential_privileges(conn: Connection) -> None:
+    """The runtime role must not touch the credential tables directly, only through functions."""
+    readable = conn.execute(
+        """
+        SELECT t AS name FROM unnest(%s::text[]) AS t
+        WHERE to_regclass(t) IS NOT NULL
+          AND has_table_privilege(current_user, to_regclass(t), 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
+        """,
+        (list(PRIVATE_TABLE_NAMES),),
+    ).fetchall()
+    if readable and not settings.DB_ALLOW_PRIVILEGED_RUNTIME_ROLE:
+        names = ", ".join(row["name"] for row in readable)
+        msg = (
+            f"DATABASE_URL role has privileges on the credential table(s) {names}; it must reach them "
+            "only through the local_auth_* functions. Re-run python -m backend.db.roles."
+        )
+        raise UnsafeDatabaseRoleError(msg)
+    missing = conn.execute(
+        """
+        SELECT p.oid::regprocedure::text AS name FROM pg_proc p
+        WHERE p.pronamespace = to_regnamespace(current_schema()) AND p.proname LIKE 'local\\_auth\\_%'
+          AND NOT has_function_privilege(current_user, p.oid, 'EXECUTE')
+        ORDER BY 1
+        """
+    ).fetchall()
+    if missing:
+        names = ", ".join(row["name"] for row in missing)
+        msg = f"DATABASE_URL role cannot execute {names}. Re-run python -m backend.db.roles (see docs/database.md)."
+        raise RuntimeError(msg)
 
 
 def ensure_dev_tenant() -> None:

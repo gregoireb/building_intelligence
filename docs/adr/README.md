@@ -51,6 +51,10 @@ the runtime role instead (needed to resolve the tenant before one is set).
 | 19 | Licensed corpora (#85): `corpora`, `project_corpora`, corpus upload, retrieval over enabled corpora, licence-expiry purge, canary isolation test. | 0001 | 8, 9, 15 | - |
 | 20 | Cross-tenant API isolation suite enumerating all routes, run in CI against a non-bypass role. | 0001 | 11 | Started: tenant-level suite in `tests/integration/test_tenant_isolation_api.py`; role-level matrix in `tests/integration/test_rbac_api.py` |
 
+Local password accounts (#206, outside the numbered plan): backend-issued tokens next to OIDC,
+invitations, private credential tables behind `SECURITY DEFINER` functions; see
+[authentication.md](../authentication.md#local-accounts).
+
 Later / not scheduled: multi-tenant Entra issuer allow-list (ADR 0002), project-membership RLS
 hardening (ADR 0002), `chunk_embeddings` partitioning for very large tenants (ADR 0001),
 dedicated-database "silo tier" (ADR 0001), entry-point plugins (ADR 0003).

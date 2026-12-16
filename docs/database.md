@@ -31,7 +31,9 @@ The roles and grants are defined once, in [`backend/db/roles.sql`](../backend/db
   FOR ROLE bi_owner` so tables and sequences created by future migrations are granted
   automatically;
 - keeps `schema_migrations`, `tenants` and `tenant_identities` read-only for the app role
-  (the tenant registry is managed with the owner role, see [Tenancy](#tenancy)).
+  (the tenant registry is managed with the owner role, see [Tenancy](#tenancy)), `audit_events`
+  append-only, and the local-account credential tables private (no privilege; `EXECUTE` on the
+  `local_auth_*` functions instead).
 
 A break-glass `bi_ops BYPASSRLS` role (ADR 0001) is not created yet.
 
@@ -56,7 +58,9 @@ backend/db/migrations/<module_key>/NNNN_<snake_case_name>.sql
   `init_db()` they are no-ops that only get recorded.
 - `core/0003_tenancy` (tenant registry, users, `tenant_id` everywhere with backfill to the
   `default` tenant, composite foreign keys), `core/0004_row_level_security`,
-  `core/0005_file_storage_key`: see [Tenancy](#tenancy).
+  `core/0005_file_storage_key`: see [Tenancy](#tenancy). `core/0006`/`0007`: RBAC and the audit
+  log; `core/0008_local_accounts`: local password accounts (private credential tables, functions,
+  `tenant_invitations`).
 - Module migrations (ADR 0003, plan step 14): add a `MigrationSource(key, directory)` to
   `MIGRATION_SOURCES` (the directory may live under `backend/modules/<key>/migrations`). Every
   new table must be tenant-owned: `tenant_id uuid NOT NULL DEFAULT app_current_tenant()`, RLS
@@ -96,9 +100,11 @@ Shared schema, `tenant_id` on every tenant-owned row, PostgreSQL row-level secur
 |---|---|---|
 | `tenants` | shared, read-only for `bi_app` | `id uuid`, `slug` (`^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$`, used in `X-Tenant` and `AUTH_DEV_TENANT`), `name`, `status` `active`/`suspended`. Migration `0003` creates `default`. |
 | `tenant_identities` | shared, read-only for `bi_app` | `(issuer, external_id) -> tenant_id`: maps the token tenant claim of an issuer (Entra `tid`, Keycloak organization, ...) to a tenant. |
-| `users`, `user_identities` | shared, no tenant data | JIT-provisioned on the first request: `(issuer, subject) -> user`. A local password account (later) is one more identity under the application's own issuer plus a credentials table. |
+| `users`, `user_identities` | shared, no tenant data | JIT-provisioned on the first request: `(issuer, subject) -> user`. A local password account is one identity under `LOCAL_AUTH_ISSUER` (subject = user id) plus a credential. |
+| `local_credentials`, `refresh_token_families`, `refresh_tokens`, `password_reset_tokens` | shared, **no privilege for `bi_app`** | Migration `0008` ([local accounts](authentication.md#local-accounts)): argon2id hash and lockout counters, refresh token families (SHA-256 of rotating tokens, revocation), reset tokens. Reached only through the `SECURITY DEFINER` functions `local_auth_*` (owner, not executable by `PUBLIC`); startup and `roles.sql` enforce the grants. |
 | `projects`, `files`, `chunks`, `chunk_embeddings`, `chat_messages`, `carbon_reports`, `pipeline_runs` | tenant-owned, RLS forced | `tenant_id uuid NOT NULL DEFAULT app_current_tenant()`; `projects.created_by`, `files.uploaded_by`, `chat_messages.user_id` default to `app_current_user()`. |
 | `tenant_memberships`, `project_memberships`, `tenant_role_mappings` | tenant-owned, RLS forced | RBAC (ADR 0002, migration `0006`): `(tenant, user) -> tenant_role, can_create_projects, managed_by app/idp, status`; `(tenant, project, user) -> project_role` with composite FKs to `projects` and `tenant_memberships`; `(tenant, idp_value) -> tenant_role`. `0006` makes existing project creators project managers. See [authentication.md](authentication.md#roles-and-permissions). |
+| `tenant_invitations` | tenant-owned, RLS forced | Migration `0008`: invitations of local accounts (email, tenant role, SHA-256 of the one-time token, expiry, accepted/revoked). |
 | `audit_events` | tenant-owned, RLS forced, **append-only** | Migration `0007`. `bi_app` has `INSERT`/`SELECT` only (startup check); a trigger refuses `UPDATE`/`DELETE`/`TRUNCATE` for every role, the owner included. |
 
 Children reference their project with composite foreign keys `(tenant_id, project_id) ->

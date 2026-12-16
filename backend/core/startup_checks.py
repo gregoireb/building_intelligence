@@ -62,7 +62,46 @@ def find_security_problems(config: Settings) -> list[str]:
 
     if config.AUTH_ENABLED and config.OIDC_ISSUER_URL.startswith("http://"):
         problems.append("OIDC_ISSUER_URL must use https.")
+    if config.LOCAL_AUTH_ENABLED:
+        problems.extend(_local_auth_problems(config))
     return problems
+
+
+MAX_ACCESS_TOKEN_TTL_SECONDS = 900
+
+
+def _local_auth_problems(config: Settings) -> list[str]:
+    problems: list[str] = []
+    if not config.LOCAL_AUTH_SIGNING_KEY_FILE and not config.LOCAL_AUTH_SIGNING_KEY.strip():
+        problems.append(
+            "LOCAL_AUTH_SIGNING_KEY_FILE (or LOCAL_AUTH_SIGNING_KEY) must be set: an ephemeral key "
+            "invalidates sessions at every restart and differs between workers."
+        )
+    if not config.LOCAL_AUTH_ISSUER.startswith("https://"):
+        problems.append("LOCAL_AUTH_ISSUER must be an https URL (the API's public base URL).")
+    if not config.LOCAL_AUTH_REFRESH_COOKIE_SECURE:
+        problems.append("LOCAL_AUTH_REFRESH_COOKIE_SECURE must be true (refresh cookie over https only).")
+    if config.LOCAL_AUTH_ACCESS_TOKEN_TTL_SECONDS > MAX_ACCESS_TOKEN_TTL_SECONDS:
+        problems.append(
+            f"LOCAL_AUTH_ACCESS_TOKEN_TTL_SECONDS must be at most {MAX_ACCESS_TOKEN_TTL_SECONDS} "
+            "(short-lived access tokens; sessions continue through the refresh token)."
+        )
+    if config.LOCAL_AUTH_PASSWORD_MIN_LENGTH < 12:
+        problems.append("LOCAL_AUTH_PASSWORD_MIN_LENGTH must be at least 12.")
+    if config.LOCAL_AUTH_LOCKOUT_THRESHOLD <= 0 and not config.RATE_LIMIT_ENABLED:
+        problems.append("Local accounts need a lockout (LOCAL_AUTH_LOCKOUT_THRESHOLD) or rate limits.")
+    return problems
+
+
+def security_warnings(config: Settings) -> list[str]:
+    """Settings tolerated in staging/prod but worth a warning."""
+    warnings: list[str] = []
+    if config.LOCAL_AUTH_ENABLED and config.LOCAL_AUTH_NOTIFIER == "console":
+        warnings.append(
+            "LOCAL_AUTH_NOTIFIER=console writes one-time invitation and password-reset links to the "
+            "server's stderr; restrict access to the logs until email delivery exists."
+        )
+    return warnings
 
 
 def enforce_security_baseline(config: Settings) -> None:
@@ -76,6 +115,8 @@ def enforce_security_baseline(config: Settings) -> None:
         if not config.HSTS_ENABLED:
             # Not fatal: the TLS-terminating proxy may already send Strict-Transport-Security.
             logger.warning("HSTS_ENABLED is false; make sure the TLS proxy sends HSTS.")
+        for warning in security_warnings(config):
+            logger.warning(warning)
         return
     for problem in problems:
         logger.warning("Insecure setting tolerated in ENVIRONMENT=%s: %s", config.ENVIRONMENT, problem)

@@ -126,5 +126,22 @@ BEGIN
     IF to_regclass('public.audit_events') IS NOT NULL THEN
         EXECUTE format('REVOKE UPDATE, DELETE, TRUNCATE ON public.audit_events FROM %I', app_role);
     END IF;
+
+    -- Local-account credential tables (migration 0008): no direct privilege for the runtime
+    -- role; it goes through the SECURITY DEFINER `local_auth_*` functions (not PUBLIC).
+    FOREACH read_only_tbl IN ARRAY ARRAY['local_credentials', 'refresh_token_families', 'refresh_tokens',
+                                         'password_reset_tokens'] LOOP
+        IF to_regclass('public.' || read_only_tbl) IS NOT NULL THEN
+            EXECUTE format('REVOKE ALL ON public.%I FROM %I', read_only_tbl, app_role);
+        END IF;
+    END LOOP;
+    FOR obj IN
+        SELECT p.oid::regprocedure AS signature
+        FROM pg_proc p
+        WHERE p.pronamespace = 'public'::regnamespace AND p.proname LIKE 'local\_auth\_%'
+    LOOP
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', obj.signature);
+        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %I', obj.signature, app_role);
+    END LOOP;
 END
 $roles$;

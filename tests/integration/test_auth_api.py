@@ -16,7 +16,9 @@ from tests.conftest import TEST_OIDC_ISSUER, FakeOIDCProvider
 def _api_v1_endpoints() -> list[tuple[str, str]]:
     endpoints: list[tuple[str, str]] = []
     for route in app.routes:
-        if isinstance(route, APIRoute) and route.path.startswith("/api/v1"):
+        # /api/v1/auth/* (local accounts: login, refresh, ...) is reachable before authentication;
+        # tests/integration/test_local_auth_api.py covers it.
+        if isinstance(route, APIRoute) and route.path.startswith("/api/v1") and not route.path.startswith("/api/v1/auth/"):
             path = re.sub(r"\{[^}]+\}", "1", route.path)
             endpoints.extend((method, path) for method in sorted(route.methods))
     return endpoints
@@ -77,6 +79,7 @@ def test_me_returns_token_user(client: TestClient, oidc_provider: FakeOIDCProvid
         "tenant_id": "tenant-1",
         "tenant_ids": ["tenant-1"],
         "issuer": TEST_OIDC_ISSUER,
+        "auth_method": "oidc",
     }
 
 

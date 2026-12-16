@@ -2,8 +2,10 @@
 
 Users are shared across tenants; these endpoints only ever list users through the current
 tenant's memberships (row-level security), so an admin sees their own tenant's members only.
-Members appear on their first sign-in (the token asserts the tenant); there is no "invite"
-endpoint. Use `python -m backend.tenants add-member` to grant a role before a first sign-in.
+OIDC members appear on their first sign-in (the token asserts the tenant); use
+`python -m backend.tenants add-member` to grant a role before a first sign-in. Local accounts
+(LOCAL_AUTH_ENABLED) join through invitations (`/admin/invitations`): the invitee receives a
+one-time link through the notifier, never through this API.
 """
 
 from __future__ import annotations
@@ -11,10 +13,13 @@ from __future__ import annotations
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 
 from backend.api.authorization import AuthContext, require_permission
 from backend.api.dependencies import RequestConnection
+from backend.api.schemas.auth import Invitation, InvitationCreate
 from backend.api.schemas.access import (
     AuditEvent,
     ProjectRoleEntry,
@@ -23,7 +28,11 @@ from backend.api.schemas.access import (
     TenantMember,
     TenantMemberUpdate,
 )
+from backend.core import local_auth
+from backend.core.config import settings
+from backend.core.notifier import get_notifier
 from backend.core.rbac import TenantRole
+from backend.db import local_accounts
 from backend.db.audit import MAX_PAGE_SIZE, list_events, record_event
 from backend.db.database import iso_timestamp, json_value
 from backend.db.memberships import (
@@ -229,3 +238,81 @@ def get_audit_events(
         )
         for row in rows
     ]
+
+
+# --------------------------------------------------------------------------- invitations (local accounts)
+
+
+def _local_auth_on() -> None:
+    if not settings.local_auth_enabled:
+        raise HTTPException(status_code=404, detail="Local accounts are disabled.")
+
+
+def _to_invitation(row: dict[str, Any]) -> Invitation:
+    if row.get("accepted_at"):
+        state = "accepted"
+    elif row.get("revoked_at"):
+        state = "revoked"
+    elif row["expires_at"] <= datetime.now(timezone.utc):
+        state = "expired"
+    else:
+        state = "pending"
+    return Invitation(
+        id=str(row["id"]),
+        email=row["email"],
+        tenant_role=row["tenant_role"],
+        can_create_projects=bool(row["can_create_projects"]),
+        status=state,
+        invited_by=str(row["invited_by"]) if row.get("invited_by") else None,
+        created_at=iso_timestamp(row.get("created_at")),
+        expires_at=iso_timestamp(row.get("expires_at")),
+        accepted_at=iso_timestamp(row.get("accepted_at")),
+        accepted_by=str(row["accepted_by"]) if row.get("accepted_by") else None,
+    )
+
+
+@router.get("/invitations", response_model=list[Invitation])
+def get_invitations(conn: RequestConnection, auth: ManageUsers) -> list[Invitation]:
+    """The tenant's invitations of local accounts, newest first (tokens are never returned)."""
+    _local_auth_on()
+    with tenant_tx(conn, auth.tenant, read_only=True):
+        return [_to_invitation(row) for row in local_accounts.list_invitations(conn)]
+
+
+@router.post("/invitations", response_model=Invitation, status_code=status.HTTP_201_CREATED)
+def post_invitation(
+    payload: InvitationCreate, background: BackgroundTasks, conn: RequestConnection, auth: ManageUsers
+) -> Invitation:
+    """Invite an email into the tenant with a tenant role (an open invitation for it is replaced).
+
+    The one-time link (LOCAL_AUTH_INVITATION_TTL_SECONDS) goes to the invitee through the
+    notifier. Accepting it creates the local account, or adds an existing one to the tenant.
+    """
+    _local_auth_on()
+    row, notification = local_auth.invite(
+        conn,
+        auth.tenant,
+        email=payload.email,
+        tenant_role=TenantRole(payload.tenant_role),
+        can_create_projects=payload.can_create_projects,
+        tenant_name=local_auth.tenant_display_name(conn, auth.tenant.slug),
+    )
+    background.add_task(get_notifier().send, notification)
+    return _to_invitation(row)
+
+
+@router.delete("/invitations/{invitation_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_invitation(invitation_id: str, conn: RequestConnection, auth: ManageUsers) -> None:
+    """Revoke a pending invitation (404 when unknown, accepted or already revoked)."""
+    _local_auth_on()
+    try:
+        parsed = UUID(invitation_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Invitation not found.") from exc
+    with tenant_tx(conn, auth.tenant):
+        row = local_accounts.revoke_invitation(conn, parsed)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Invitation not found.")
+        record_event(
+            conn, "tenant.manage_users", f"invitation:{parsed}", details={"change": "revoke_invitation", "email": row["email"]}
+        )

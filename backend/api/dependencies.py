@@ -6,6 +6,7 @@ import logging
 import math
 from collections.abc import Callable, Iterator
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import Depends, Header, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -15,23 +16,23 @@ from backend.core.auth import (
     AuthProviderError,
     CurrentUser,
     dev_user,
-    get_token_validator,
-    user_from_claims,
 )
 from backend.core.config import settings
 from backend.core.rate_limit import get_limiter
+from backend.core.tokens import authenticate_token
 from backend.core.tenant_resolution import (
     TenantAccessDeniedError,
     TenantSelectionRequiredError,
     resolve_tenant,
 )
 from backend.db.database import Connection, get_db_connection
+from backend.db.local_accounts import session_active
 from backend.db.tenancy import TenantContext, provision_user
 
 logger = logging.getLogger(__name__)
 
 # auto_error=False so a missing header yields our 401 (FastAPI's default is 403).
-_bearer_scheme = HTTPBearer(auto_error=False, description="OIDC access token")
+_bearer_scheme = HTTPBearer(auto_error=False, description="Access token (OIDC provider or local account)")
 
 
 def _unauthorized(detail: str, error: str = "invalid_token") -> HTTPException:
@@ -61,7 +62,7 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
     try:
-        claims = get_token_validator().validate(credentials.credentials)
+        return authenticate_token(credentials.credentials)
     except AuthError as exc:
         raise _unauthorized(str(exc)) from exc
     except AuthProviderError as exc:
@@ -70,7 +71,6 @@ def get_current_user(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Identity provider unavailable.",
         ) from exc
-    return user_from_claims(claims)
 
 
 CurrentUserDep = Annotated[CurrentUser, Depends(get_current_user)]
@@ -104,16 +104,22 @@ def get_tenant_context(
     403 when the token maps to no active tenant (or `X-Tenant` names one it does not assert),
     400 `tenant_selection_required` when it asserts several and no header selects one.
     """
+    if user.auth_method == "local":
+        require_local_session(conn, user)
     try:
         with conn.transaction():
             tenant = resolve_tenant(conn, user, x_tenant)
-            user_id = provision_user(
-                conn,
-                issuer=str(user.issuer),
-                subject=user.sub,
-                email=user.email,
-                display_name=user.name or user.preferred_username,
-            )
+            if user.auth_method == "local":
+                # The account exists (created with its credential); `sub` is the user id.
+                user_id = UUID(user.sub)
+            else:
+                user_id = provision_user(
+                    conn,
+                    issuer=str(user.issuer),
+                    subject=user.sub,
+                    email=user.email,
+                    display_name=user.name or user.preferred_username,
+                )
     except TenantAccessDeniedError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except TenantSelectionRequiredError as exc:
@@ -125,6 +131,16 @@ def get_tenant_context(
 
 
 TenantDep = Annotated[TenantContext, Depends(get_tenant_context)]
+
+
+def require_local_session(conn: Connection, user: CurrentUser) -> None:
+    """401 unless the session (`sid`) of a local access token is still open and its user active.
+
+    Logout, refresh-token reuse, a password change or reset and disabling the user revoke the
+    session: its access tokens stop working immediately instead of at expiry.
+    """
+    if not session_active(conn, user.claims.get("sid", ""), user.sub):
+        raise _unauthorized("Session has ended.")
 
 
 def _rate_limit_key(request: Request, user: CurrentUser) -> str:

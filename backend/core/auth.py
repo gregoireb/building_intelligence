@@ -46,6 +46,9 @@ class CurrentUser(BaseModel):
     tenant_id: str | None = None
     tenant_ids: list[str] = Field(default_factory=list)
     issuer: str | None = None
+    # `oidc` (external identity provider), `local` (password account, backend-issued token) or
+    # `dev` (AUTH_ENABLED=false).
+    auth_method: str = "oidc"
     # Raw validated claims, available server-side only (not serialized in API responses).
     claims: dict[str, Any] = Field(default_factory=dict, exclude=True)
 
@@ -270,6 +273,27 @@ def user_from_claims(claims: dict[str, Any]) -> CurrentUser:
     )
 
 
+def user_from_local_claims(claims: dict[str, Any]) -> CurrentUser:
+    """Map validated claims of a backend-issued (local account) token to a CurrentUser.
+
+    `sub` is the `users.id`; `tenant_ids` are the application tenant ids of the `tenants` claim
+    (memberships at issuance, re-checked per request); no IdP roles or groups.
+    """
+    tenant_ids = _tenant_values(claims.get("tenants"))
+    email = claims.get("email")
+    return CurrentUser(
+        sub=str(claims["sub"]),
+        email=str(email) if email else None,
+        name=str(claims["name"]) if claims.get("name") else None,
+        preferred_username=str(email) if email else None,
+        tenant_id=tenant_ids[0] if len(tenant_ids) == 1 else None,
+        tenant_ids=tenant_ids,
+        issuer=str(claims["iss"]),
+        auth_method="local",
+        claims=claims,
+    )
+
+
 def dev_user() -> CurrentUser:
     """Fixed identity used when authentication is disabled (tenant: AUTH_DEV_TENANT)."""
     return CurrentUser(
@@ -279,4 +303,5 @@ def dev_user() -> CurrentUser:
         preferred_username=settings.AUTH_DEV_USER_SUB,
         roles=list(settings.AUTH_DEV_ROLES),
         issuer=DEV_ISSUER,
+        auth_method="dev",
     )

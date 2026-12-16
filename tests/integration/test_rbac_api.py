@@ -31,8 +31,10 @@ from backend.rag import chain as chain_module
 from tests.conftest import ADMIN_ROLE, AUDITOR_ROLE, FakeOIDCProvider, SeededTenants
 
 PDF_BYTES = b"%PDF-1.4\n% rbac test\n"
-PUBLIC_ROUTES = {"/health"}
-IDENTITY_ONLY_ROUTES = {"/api/v1/me"}
+PUBLIC_ROUTES = {"/health", "/.well-known/jwks.json"}
+IDENTITY_ONLY_ROUTES = {"/api/v1/me", "/api/v1/auth/password/change"}
+# Pre-login local-account routes (anonymous requirement); covered by tests/integration/test_local_auth_api.py.
+AUTH_PREFIX = "/api/v1/auth/"
 
 
 # --------------------------------------------------------------------------- route registry
@@ -55,7 +57,7 @@ def _api_routes() -> list[APIRoute]:
 def _endpoints() -> list[tuple[str, str, RbacRequirement]]:
     endpoints = []
     for route in _api_routes():
-        if route.path.startswith("/api/v1"):
+        if route.path.startswith("/api/v1") and not route.path.startswith(AUTH_PREFIX):
             (requirement,) = _requirements(route.dependant)
             endpoints.extend((method, route.path, requirement) for method in sorted(route.methods))
     return endpoints
@@ -74,6 +76,8 @@ def test_no_unguarded_route() -> None:
             problems.append(f"{sorted(route.methods)} {route.path}: {len(requirements)} requirement(s)")
             continue
         requirement = requirements[0]
+        if requirement.scope == "public" and not route.path.startswith(AUTH_PREFIX):
+            problems.append(f"{route.path}: anonymous requirement outside {AUTH_PREFIX}")
         if requirement.scope == "identity" and route.path not in IDENTITY_ONLY_ROUTES:
             problems.append(f"{route.path}: identity-only requirement (no tenant, no permission)")
         if requirement.scope == "project" and "{project_id}" not in route.path:
@@ -114,6 +118,9 @@ class World:
         self.project = client.post("/api/v1/projects", json={"name": "RBAC"}, headers=self.admin).json()["id"]
         self.grant(self.pam_id, ProjectRole.PROJECT_MANAGER)
         self.pam_file = self.upload(self.pam).json()["id"]
+        invitation = client.post("/api/v1/admin/invitations", json={"email": "invitee@example.com"}, headers=self.admin)
+        assert invitation.status_code == 201, invitation.text
+        self.invitation_id = invitation.json()["id"]
         with get_connection(database_url) as conn, tenant_tx(conn, tenants.a):
             create_chunk(
                 conn, self.project, None, "api", "Cadastre",
@@ -148,7 +155,7 @@ class World:
 
 
 @pytest.fixture()
-def world(database_url: str, two_tenants: SeededTenants, oidc_provider: FakeOIDCProvider, monkeypatch):  # noqa: ANN001
+def world(database_url: str, two_tenants: SeededTenants, oidc_provider: FakeOIDCProvider, local_auth, monkeypatch):  # noqa: ANN001
     calls: list[dict[str, Any]] = []
 
     def _fake_chat(**kwargs: Any) -> dict[str, Any]:
@@ -180,7 +187,12 @@ def _phase(method: str, path: str) -> int:
 
 
 def _fill(path: str, w: World, subject_id: str) -> str:
-    values = {"project_id": str(w.project), "file_id": str(w.pam_file), "user_id": w.pam_id}
+    values = {
+        "project_id": str(w.project),
+        "file_id": str(w.pam_file),
+        "user_id": w.pam_id,
+        "invitation_id": w.invitation_id,
+    }
     return re.sub(r"\{(\w+)\}", lambda m: values[m.group(1)], path)
 
 
@@ -201,6 +213,8 @@ def _request_kwargs(method: str, path: str, w: World) -> dict[str, Any]:
         return {"json": {"can_create_projects": True}}
     if path == "/api/v1/admin/role-mappings" and method == "POST":
         return {"json": {"idp_value": "matrix-group", "tenant_role": "member"}}
+    if path == "/api/v1/admin/invitations" and method == "POST":
+        return {"json": {"email": "matrix@example.com", "tenant_role": "member"}}
     if path == "/api/v1/admin/role-mappings" and method == "DELETE":
         return {"params": {"idp_value": "matrix-group"}}  # created earlier in the run
     return {}
