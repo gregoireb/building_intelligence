@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     # System identity, stamped on AI-generated content (EU AI Act Art. 50 provenance).
     APP_NAME: str = "Building Intelligence"
     APP_VERSION: str = "0.1.0"
+
+    # Deployment environment. `dev` and `test` (automated test suite) are permissive; any other
+    # value (`staging`, `prod`) turns on the startup security guard in backend/core/startup_checks.py.
+    ENVIRONMENT: Literal["dev", "test", "staging", "prod"] = "dev"
 
     DATABASE_URL: str = (
         "postgresql://building:building@localhost:5432/building_intelligence"
@@ -50,12 +54,55 @@ class Settings(BaseSettings):
     CHUNK_SIZE: int = 800
     CHUNK_OVERLAP: int = 120
 
+    # CORS. The SPA authenticates with a bearer header, not cookies, so credentials stay off.
+    # A wildcard origin is rejected when credentials are allowed (and in staging/prod).
     CORS_ORIGINS: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["http://localhost:5173"]
     )
+    CORS_ALLOW_CREDENTIALS: bool = False
+    CORS_ALLOW_METHODS: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["GET", "POST", "DELETE", "OPTIONS"]
+    )
+    CORS_ALLOW_HEADERS: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["Authorization", "Content-Type", "X-Request-ID"]
+    )
+    CORS_EXPOSE_HEADERS: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["Content-Disposition", "X-Request-ID", "Retry-After"]
+    )
+    CORS_MAX_AGE_SECONDS: int = 600
+
+    # Security headers. Enable HSTS only when the API is served over HTTPS (directly or behind a
+    # TLS-terminating proxy): browsers then refuse plain HTTP for HSTS_MAX_AGE_SECONDS.
+    HSTS_ENABLED: bool = False
+    HSTS_MAX_AGE_SECONDS: int = 31_536_000
+    HSTS_INCLUDE_SUBDOMAINS: bool = True
+    # Interactive API docs (/docs, /redoc, /openapi.json). Defaults to on in dev/test only.
+    API_DOCS_ENABLED: bool | None = None
+
+    # Request limits. JSON bodies are capped at MAX_REQUEST_BODY_BYTES; file uploads at
+    # MAX_UPLOAD_SIZE_MB (plus a small multipart overhead).
+    MAX_REQUEST_BODY_BYTES: int = 1_048_576
+    MAX_UPLOAD_SIZE_MB: int = 100
+    UPLOAD_CHUNK_SIZE_BYTES: int = 1_048_576
+    ALLOWED_UPLOAD_EXTENSIONS: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [".pdf", ".ifc"]
+    )
+    MAX_FILENAME_LENGTH: int = 200
+    CHAT_QUESTION_MAX_CHARS: int = 4000
+    # Wall-clock limit for one chat answer (agent + LLM); the request returns 504 past it.
+    CHAT_TIMEOUT_SECONDS: int = 180
+
+    # In-process rate limiting (token bucket per user `sub`, or per client IP when auth is off).
+    # Per worker process: with several workers the effective limit is multiplied.
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_CHAT_PER_MINUTE: int = 20
+    RATE_LIMIT_UPLOAD_PER_MINUTE: int = 30
     API_HOST: str = "0.0.0.0"
     API_PORT: int = 8000
     LOG_LEVEL: str = "INFO"
+    # "text" (human-readable) or "json" (one object per line). Both carry the request id and
+    # mask bearer tokens, JWTs, API keys and database passwords.
+    LOG_FORMAT: Literal["text", "json"] = "text"
     GEOPORTAIL_GEOCODE_URL: str = "https://apiv4.geoportail.lu/geocode/search"
     GEOPORTAIL_PARCELS_URL: str = "https://features.geoportail.lu/collections/359/items"
     GEOPORTAIL_WFS_URL: str = "https://map.geoportail.lu/geowebcache/service/wfs"
@@ -102,7 +149,16 @@ class Settings(BaseSettings):
     AUTH_DEV_USER_EMAIL: str = "dev@localhost"
     AUTH_DEV_USER_NAME: str = "Local Developer"
 
-    @field_validator("CORS_ORIGINS", "OIDC_AUDIENCE", "OIDC_ALGORITHMS", mode="before")
+    @field_validator(
+        "CORS_ORIGINS",
+        "CORS_ALLOW_METHODS",
+        "CORS_ALLOW_HEADERS",
+        "CORS_EXPOSE_HEADERS",
+        "ALLOWED_UPLOAD_EXTENSIONS",
+        "OIDC_AUDIENCE",
+        "OIDC_ALGORITHMS",
+        mode="before",
+    )
     @classmethod
     def _parse_str_list(cls, value: object) -> list[str] | object:
         """Accept a JSON array or a comma-separated string for list settings."""
@@ -124,6 +180,46 @@ class Settings(BaseSettings):
     def _normalize_provider(cls, value: object) -> object:
         """Normalize provider names so `Mistral` and `mistral` are equivalent."""
         return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("ENVIRONMENT", mode="before")
+    @classmethod
+    def _normalize_environment(cls, value: object) -> object:
+        """Accept common spellings (`Production`, `development`)."""
+        if not isinstance(value, str):
+            return value
+        normalized = value.strip().lower()
+        aliases = {"development": "dev", "local": "dev", "production": "prod", "stage": "staging"}
+        return aliases.get(normalized, normalized)
+
+    @field_validator("ALLOWED_UPLOAD_EXTENSIONS")
+    @classmethod
+    def _normalize_extensions(cls, value: list[str]) -> list[str]:
+        """Store extensions lower-case with a leading dot."""
+        return [item.lower() if item.startswith(".") else f".{item.lower()}" for item in value]
+
+    @property
+    def is_strict_environment(self) -> bool:
+        """True for deployed environments (`staging`, `prod`) where the security guard applies."""
+        return self.ENVIRONMENT not in {"dev", "test"}
+
+    @property
+    def api_docs_enabled(self) -> bool:
+        """Whether /docs, /redoc and /openapi.json are served."""
+        if self.API_DOCS_ENABLED is not None:
+            return self.API_DOCS_ENABLED
+        return not self.is_strict_environment
+
+    @property
+    def max_upload_size_bytes(self) -> int:
+        return self.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+
+    @model_validator(mode="after")
+    def _check_cors_settings(self) -> Settings:
+        """A wildcard origin must never be combined with credentials."""
+        if "*" in self.CORS_ORIGINS and self.CORS_ALLOW_CREDENTIALS:
+            msg = "CORS_ORIGINS='*' cannot be combined with CORS_ALLOW_CREDENTIALS=true."
+            raise ValueError(msg)
+        return self
 
     @model_validator(mode="after")
     def _check_auth_settings(self) -> Settings:
