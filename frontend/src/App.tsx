@@ -1,13 +1,21 @@
 import { createBrowserRouter, Navigate } from 'react-router-dom'
 
+import { RequireAuth } from './components/auth/RequireAuth'
 import { Layout } from './components/layout/Layout'
+import { AuthCallback } from './pages/AuthCallback'
 import { ProjectDetail } from './pages/ProjectDetail'
 import { Projects } from './pages/Projects'
+import { AUTH_CALLBACK_PATH } from './services/auth'
 
 export const appRouter = createBrowserRouter([
+  { path: AUTH_CALLBACK_PATH, element: <AuthCallback /> },
   {
     path: '/',
-    element: <Layout />,
+    element: (
+      <RequireAuth>
+        <Layout />
+      </RequireAuth>
+    ),
     children: [
       { index: true, element: <Projects /> },
       { path: 'projects/:projectId', element: <ProjectDetail /> },

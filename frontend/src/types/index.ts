@@ -98,3 +98,14 @@ export interface CarbonSummary {
   rows: CarbonRow[]
   disclaimer: string
 }
+
+export interface CurrentUser {
+  sub: string
+  email?: string | null
+  name?: string | null
+  preferred_username?: string | null
+  roles: string[]
+  groups: string[]
+  tenant_id?: string | null
+  issuer?: string | null
+}

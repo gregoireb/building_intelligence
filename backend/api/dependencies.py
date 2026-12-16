@@ -1,0 +1,64 @@
+"""Shared FastAPI dependencies."""
+
+from __future__ import annotations
+
+import logging
+from typing import Annotated
+
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from backend.core.auth import (
+    AuthError,
+    AuthProviderError,
+    CurrentUser,
+    dev_user,
+    get_token_validator,
+    user_from_claims,
+)
+from backend.core.config import settings
+
+logger = logging.getLogger(__name__)
+
+# auto_error=False so a missing header yields our 401 (FastAPI's default is 403).
+_bearer_scheme = HTTPBearer(auto_error=False, description="OIDC access token")
+
+
+def _unauthorized(detail: str, error: str = "invalid_token") -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=detail,
+        headers={"WWW-Authenticate": f'Bearer error="{error}"'},
+    )
+
+
+def get_current_user(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer_scheme)],
+) -> CurrentUser:
+    """Authenticate the request from its bearer token.
+
+    Declared sync on purpose: JWKS fetching is blocking, so FastAPI runs it in a thread pool.
+    When AUTH_ENABLED is false, a fixed development user is returned.
+    """
+    if not settings.AUTH_ENABLED:
+        return dev_user()
+    if credentials is None or credentials.scheme.lower() != "bearer" or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    try:
+        claims = get_token_validator().validate(credentials.credentials)
+    except AuthError as exc:
+        raise _unauthorized(str(exc)) from exc
+    except AuthProviderError as exc:
+        logger.error("OIDC provider unavailable: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Identity provider unavailable.",
+        ) from exc
+    return user_from_claims(claims)
+
+
+CurrentUserDep = Annotated[CurrentUser, Depends(get_current_user)]
