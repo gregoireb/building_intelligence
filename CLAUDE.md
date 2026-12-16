@@ -154,7 +154,8 @@ docker compose up -d db
 # Backend
 cd backend
 uv sync
-uv run uvicorn main:app --reload
+# The app is imported as the `backend` package, so the repo root must be on PYTHONPATH
+PYTHONPATH=.. uv run uvicorn backend.main:app --reload --port 8000
 
 # Frontend
 cd frontend

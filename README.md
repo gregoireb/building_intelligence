@@ -120,7 +120,8 @@ This starts PostgreSQL 17 with the pgvector extension on `localhost:5432` (chang
 ```bash
 cd backend
 uv sync
-uv run uvicorn main:app --reload
+# The app is imported as the `backend` package, so the repo root must be on PYTHONPATH
+PYTHONPATH=.. uv run uvicorn backend.main:app --reload --port 8000
 # API:  http://localhost:8000
 # Docs: http://localhost:8000/docs
 ```
@@ -134,6 +135,7 @@ cd frontend
 npm install
 npm run dev
 # UI: http://localhost:5173
+# If the API is not on port 8000: VITE_API_URL=http://localhost:8010 npm run dev
 ```
 
 ### Sample data
@@ -157,6 +159,8 @@ docker compose up --build -d
 | Backend API | http://localhost:8000 |
 | Swagger docs | http://localhost:8000/docs |
 | Health check | http://localhost:8000/health |
+
+Ports clash with another local stack? Set `POSTGRES_PORT`, `API_PORT` and `FRONTEND_PORT` in `.env` (and add the frontend origin to `CORS_ORIGINS`), e.g. `API_PORT=8010`, `FRONTEND_PORT=5174`.
 
 Persistence:
 
