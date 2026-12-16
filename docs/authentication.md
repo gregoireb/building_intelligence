@@ -6,6 +6,8 @@ Zitadel, ...) work with the same settings.
 
 Authentication is **off by default** (`AUTH_ENABLED=false`): every request then runs as a fixed
 development user, so local development and the test suite need no identity provider.
+With `ENVIRONMENT=staging` or `prod` the backend refuses to start while authentication is off (see
+[security.md](security.md)).
 
 ## How it works
 

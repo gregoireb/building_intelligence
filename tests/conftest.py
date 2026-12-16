@@ -59,6 +59,8 @@ def _test_settings() -> Iterator[None]:
         "AUTH_ENABLED": settings.AUTH_ENABLED,
         "DB_MIGRATE_ON_STARTUP": settings.DB_MIGRATE_ON_STARTUP,
         "DB_ALLOW_PRIVILEGED_RUNTIME_ROLE": settings.DB_ALLOW_PRIVILEGED_RUNTIME_ROLE,
+        "ENVIRONMENT": settings.ENVIRONMENT,
+        "RATE_LIMIT_ENABLED": settings.RATE_LIMIT_ENABLED,
     }
     settings.EMBEDDING_MODEL = TEST_EMBEDDING_MODEL
     settings.LLM_PROVIDER = "mistral"
@@ -69,6 +71,9 @@ def _test_settings() -> Iterator[None]:
     # Database fixtures migrate explicitly; the app must only verify, as in production.
     settings.DB_MIGRATE_ON_STARTUP = "verify"
     settings.DB_ALLOW_PRIVILEGED_RUNTIME_ROLE = False
+    settings.ENVIRONMENT = "test"
+    # Rate-limit tests enable it explicitly.
+    settings.RATE_LIMIT_ENABLED = False
     load_model.cache_clear()
     get_chat_model.cache_clear()
     try:

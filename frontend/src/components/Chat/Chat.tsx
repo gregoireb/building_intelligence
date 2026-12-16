@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
-import { clearChat, getChatExportUrl, getChatHistory, getErrorMessage, sendMessage } from '../../services/api'
+import { clearChat, getChatExport, getChatHistory, getErrorMessage, sendMessage } from '../../services/api'
 import type { ChatMessage } from '../../types'
 import { AIDisclosureBanner } from './AIDisclosureBanner'
 import { MessageBubble } from './MessageBubble'
@@ -38,6 +38,18 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
     },
   })
 
+  const exportMutation = useMutation({
+    mutationFn: () => getChatExport(projectId),
+    onSuccess: (blob) => {
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `project-${projectId}-chat.json`
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 0)
+    },
+  })
+
   const messages = useMemo<ChatMessage[]>(() => historyQuery.data ?? [], [historyQuery.data])
   const latestAssistantMessageId = useMemo(() => {
     const assistant = [...messages].reverse().find((message) => message.role === 'assistant')
@@ -63,13 +75,16 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
       <div className="flex items-center justify-between">
         <h3 className="text-lg font-semibold text-ink">Project chat</h3>
         <div className="flex items-center gap-2">
-          <a
-            href={getChatExportUrl(projectId)}
-            download
+          <button
+            type="button"
             className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 hover:border-slate-300 hover:text-ink"
+            onClick={() => {
+              exportMutation.mutate()
+            }}
+            disabled={exportMutation.isPending}
           >
-            Export (JSON)
-          </a>
+            {exportMutation.isPending ? 'Exporting...' : 'Export (JSON)'}
+          </button>
           <button
             type="button"
             className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 hover:border-red-200 hover:text-red-700"
@@ -121,6 +136,11 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
           The question could not be answered. {getErrorMessage(sendMutation.error)} Your question is kept below.
         </p>
       )}
+      {exportMutation.isError && (
+        <p role="alert" className="text-sm font-medium text-red-600">
+          Unable to export the conversation. Please retry.
+        </p>
+      )}
       {clearMutation.isError && (
         <p role="alert" className="text-sm font-medium text-red-600">
           Unable to clear the history. {getErrorMessage(clearMutation.error)}
@@ -139,6 +159,7 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
             type="text"
             value={input}
             onChange={(event) => setInput(event.target.value)}
+            maxLength={4000}
             placeholder="Ask about defects, structure, or carbon footprint..."
             aria-label="Question for the AI assistant"
             aria-describedby="ai-disclosure-title"

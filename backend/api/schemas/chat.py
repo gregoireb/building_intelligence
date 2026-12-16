@@ -7,11 +7,13 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from backend.core.config import settings
+
 
 class ChatRequest(BaseModel):
     """Incoming user question payload for project chat endpoints."""
 
-    question: str
+    question: str = Field(min_length=1, max_length=settings.CHAT_QUESTION_MAX_CHARS)
 
 
 class SourceChunk(BaseModel):

@@ -131,9 +131,12 @@ export async function clearChat(projectId: number): Promise<void> {
 }
 
 // JSON export of the conversation; carries machine-readable AI-generated content markers.
-export function getChatExportUrl(projectId: number): string {
-  const baseUrl = String(api.defaults.baseURL ?? 'http://localhost:8000').replace(/\/$/, '')
-  return `${baseUrl}/api/v1/projects/${projectId}/chat/export`
+// Fetched through the client (not a plain link) so the bearer token is sent.
+export async function getChatExport(projectId: number): Promise<Blob> {
+  const { data } = await api.get<Blob>(`/api/v1/projects/${projectId}/chat/export`, {
+    responseType: 'blob',
+  })
+  return data
 }
 
 export async function getCadastreSummary(projectId: number): Promise<CadastreSummary> {

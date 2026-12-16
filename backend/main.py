@@ -10,6 +10,7 @@ from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.api.dependencies import get_current_user
+from backend.api.middleware import SecurityMiddleware
 from backend.api.routes import (
     cadastre_router,
     carbon_router,
@@ -20,23 +21,41 @@ from backend.api.routes import (
 )
 from backend.core.config import settings
 from backend.db.bootstrap import prepare_database
+from backend.core.log_config import configure_logging
+from backend.core.startup_checks import enforce_security_baseline
+
+configure_logging(settings.LOG_LEVEL, settings.LOG_FORMAT)
 logger = logging.getLogger(__name__)
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Apply or verify DB migrations and check the runtime role at startup."""
+    """Check the security baseline, then apply or verify DB migrations and the runtime role."""
+    enforce_security_baseline(settings)
     prepare_database()
     yield
 
 
-app = FastAPI(title="Building Intelligence API", lifespan=lifespan)
+_docs_enabled = settings.api_docs_enabled
+app = FastAPI(
+    title="Building Intelligence API",
+    lifespan=lifespan,
+    docs_url="/docs" if _docs_enabled else None,
+    redoc_url="/redoc" if _docs_enabled else None,
+    openapi_url="/openapi.json" if _docs_enabled else None,
+)
 
+# Order matters: the last middleware added is the outermost. CORS wraps the security middleware so
+# its 413/500 responses still carry CORS headers and the browser can read them.
+app.add_middleware(SecurityMiddleware, settings=settings)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_credentials=settings.CORS_ALLOW_CREDENTIALS,
+    allow_methods=settings.CORS_ALLOW_METHODS,
+    allow_headers=settings.CORS_ALLOW_HEADERS,
+    expose_headers=settings.CORS_EXPOSE_HEADERS,
+    max_age=settings.CORS_MAX_AGE_SECONDS,
 )
 
 # Every /api/v1 router requires an authenticated user; /health stays open.

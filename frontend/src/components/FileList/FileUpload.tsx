@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { ChangeEvent, DragEvent } from 'react'
 
-import { getFileStatus, uploadFile } from '../../services/api'
+import { getErrorMessage, getFileStatus, uploadFile } from '../../services/api'
 import type { PipelineStatus } from '../../types'
 
 interface FileUploadProps {
@@ -9,7 +9,8 @@ interface FileUploadProps {
   onUploaded: () => void
 }
 
-const ACCEPTED_EXTENSIONS = ['.pdf', '.ifc', '.csv']
+// Mirrors the backend ALLOWED_UPLOAD_EXTENSIONS default; the backend also checks content and size.
+const ACCEPTED_EXTENSIONS = ['.pdf', '.ifc']
 
 export function FileUpload({ projectId, onUploaded }: FileUploadProps): JSX.Element {
   const [isUploading, setIsUploading] = useState(false)
@@ -39,7 +40,7 @@ export function FileUpload({ projectId, onUploaded }: FileUploadProps): JSX.Elem
 
   async function handleFile(file: File): Promise<void> {
     if (!isAcceptedFile(file)) {
-      setError('Only .pdf, .ifc and .csv files are accepted.')
+      setError('Only .pdf and .ifc files are accepted.')
       return
     }
 
@@ -56,9 +57,7 @@ export function FileUpload({ projectId, onUploaded }: FileUploadProps): JSX.Elem
       setProgress(100)
       onUploaded()
     } catch (uploadError) {
-      const message =
-        uploadError instanceof Error ? uploadError.message : 'Upload failed unexpectedly.'
-      setError(message)
+      setError(getErrorMessage(uploadError, 'Upload failed unexpectedly.'))
     } finally {
       setIsUploading(false)
     }
@@ -99,7 +98,7 @@ export function FileUpload({ projectId, onUploaded }: FileUploadProps): JSX.Elem
           <input
             type="file"
             className="sr-only"
-            accept=".pdf,.ifc,.csv"
+            accept=".pdf,.ifc"
             onChange={(event) => {
               void handleInputChange(event)
             }}

@@ -201,6 +201,8 @@ Full interactive documentation is available at `/docs` when the backend is runni
 
 All `/api/v1` routes require an OIDC bearer token when `AUTH_ENABLED=true` (`/health` stays open).
 See [docs/authentication.md](docs/authentication.md) for Keycloak and Microsoft Entra ID setup.
+Security headers, upload validation, rate limits and the production startup guard are described in
+[docs/security.md](docs/security.md); report vulnerabilities as explained in [SECURITY.md](SECURITY.md).
 
 ## Tests
 
@@ -231,6 +233,9 @@ The citation-grounded QA evaluation harness (retrieval recall@k/MRR, opt-in answ
 | `AUTH_ENABLED` | `false` | Require OIDC tokens on `/api/v1` (see [docs/authentication.md](docs/authentication.md)) |
 | `OIDC_ISSUER_URL` / `OIDC_AUDIENCE` | — | Token issuer and accepted audiences |
 | `VITE_AUTH_ENABLED` | `false` | Enable the SPA login (Authorization Code + PKCE) |
+| `ENVIRONMENT` | `dev` | `dev`, `test`, `staging` or `prod`; staging/prod refuse insecure settings at startup (see [docs/security.md](docs/security.md)) |
+| `MAX_UPLOAD_SIZE_MB` / `ALLOWED_UPLOAD_EXTENSIONS` | `100` / `.pdf,.ifc` | Upload limits |
+| `RATE_LIMIT_ENABLED` | `true` | Per-user limits on chat and uploads |
 
 Changing `EMBEDDING_MODEL` changes the vector dimension: the backend refuses to start until the `chunk_embeddings` table is dropped and project chunks are re-embedded. See [.env.example](.env.example) for every setting.
 

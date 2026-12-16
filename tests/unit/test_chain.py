@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 
-import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 
 from backend.db.database import create_carbon_report, create_chunk, create_project
