@@ -15,7 +15,7 @@ embeddings derived from them, chat histories, LLM provider API keys, database cr
 
 | Actor | Can reach | Main concerns |
 |-------|-----------|---------------|
-| Anonymous internet client | `/health`, the SPA, any `/api/v1` route (401 without a token) | Credential stuffing is out of scope (the IdP handles login); DoS through large bodies or expensive chat calls; probing for stack traces. |
+| Anonymous internet client | `/health`, `/.well-known/jwks.json`, the SPA, the pre-login `/api/v1/auth/*` routes, any other `/api/v1` route (401 without a token) | With OIDC only, credential stuffing is the IdP's concern. With local accounts: credential stuffing, password spraying and account enumeration on `/api/v1/auth/login` and the reset flow (see [Local accounts](#local-accounts)); DoS through large bodies or expensive chat calls; probing for stack traces. |
 | Authenticated user | Every `/api/v1` route | Uploading malicious files (path traversal, polyglots, oversized files); burning LLM budget; reading other tenants' data (prevented by tenancy + RLS); acting beyond their role inside their tenant (prevented by RBAC, ADR 0002). |
 | Malicious document content | The LLM agent through retrieved chunks | Prompt injection steering agent tools (owned by the tenancy work, ADR 0001). |
 | Browser-side attacker (XSS, clickjacking, malicious site) | The SPA and the API from another origin | Token theft from `sessionStorage`, framing, cross-origin calls. |
@@ -29,7 +29,7 @@ OWASP API Security Top 10 (2023) status:
 | Risk | Status |
 |------|--------|
 | API1 Broken object level authorization | **Across tenants: mitigated** (tenant resolved from the token, PostgreSQL RLS forced on every tenant table, tenant-scoped storage, cross-tenant API test suite; see [Tenant isolation](#tenant-isolation)). **Within a tenant: mitigated** (project roles: users only see projects they are members of, `404` otherwise; `:own` checks on file deletion; per-user chat threads; see [Role-based access control](#role-based-access-control)). Project membership is enforced in the API layer, not yet by RLS (ADR 0002 "Optional hardening"). |
-| API2 Broken authentication | OIDC JWT validation (signature, `iss`, `aud`, `exp`); startup guard refuses `AUTH_ENABLED=false` in staging/prod. |
+| API2 Broken authentication | OIDC JWT validation (signature, `iss`, `aud`, `exp`); exact issuer allow-list when local accounts issue their own tokens (per-issuer keys and algorithms); local accounts: argon2id, lockout, rate limits, generic errors, rotating refresh tokens with reuse detection, server-side session revocation; startup guard refuses `AUTH_ENABLED=false` in staging/prod. MFA is not implemented yet. |
 | API3 Broken object property level authorization | Response models are explicit Pydantic schemas; raw token claims are never serialised. |
 | API4 Unrestricted resource consumption | Body size caps, upload size cap, chat timeout, input length limits, per-user rate limits on chat and uploads. List endpoints are not paginated yet. |
 | API5 Broken function level authorization | **Mitigated**: every `/api/v1` route declares one permission from the matrix in `backend/core/rbac.py`; a test fails on any unguarded route and a role x endpoint test checks every route for the seven roles; `AUTH_ENFORCEMENT=enforce` is required in staging/prod. Denials and writes are recorded in an append-only audit log. |
@@ -50,7 +50,12 @@ refuses to start when:
 - the `DATABASE_URL` password is a known default (`building`, `postgres`, `password`, ...) or shorter
   than 12 characters;
 - `CORS_ORIGINS` contains `*` or a localhost origin;
-- `OIDC_ISSUER_URL` is not `https`.
+- `OIDC_ISSUER_URL` is not `https`;
+- with `LOCAL_AUTH_ENABLED`: no signing key file/secret (ephemeral key), `LOCAL_AUTH_ISSUER` not
+  `https`, `LOCAL_AUTH_REFRESH_COOKIE_SECURE=false`, access tokens longer than 15 minutes, a
+  minimum password length under 12, or neither lockout nor rate limits. An unreadable or
+  unsupported signing key stops startup in every environment. `LOCAL_AUTH_NOTIFIER=console` is
+  only a warning (it writes one-time links to the server output).
 
 In `dev`/`test` the same problems are logged as warnings. A missing `HSTS_ENABLED` is only a warning
 in prod (the TLS proxy may already send the header). The error message names the setting, never
@@ -86,8 +91,10 @@ The same middleware:
 Settings-driven (`CORS_ORIGINS`, `CORS_ALLOW_METHODS`, `CORS_ALLOW_HEADERS`,
 `CORS_EXPOSE_HEADERS`, `CORS_MAX_AGE_SECONDS`). The SPA authenticates with an `Authorization`
 header, not cookies, so `CORS_ALLOW_CREDENTIALS` defaults to `false`; `*` combined with credentials
-is rejected at settings load in every environment. Only `GET, POST, DELETE, OPTIONS` and the
-`Authorization, Content-Type, X-Request-ID` headers are allowed.
+is rejected at settings load in every environment. Only `GET, POST, PATCH, DELETE, OPTIONS` and the
+`Authorization, Content-Type, X-Request-ID, X-Tenant, X-Requested-With` headers are allowed.
+Exception, with `LOCAL_AUTH_ENABLED` only: `/api/v1/auth/*` allows credentials (the HttpOnly
+refresh cookie) for the same explicit origins (`ScopedCORSMiddleware`); `*` is then refused.
 
 ### Uploads (`backend/core/storage.py`, `backend/api/routes/files.py`)
 
@@ -166,6 +173,37 @@ first admin in [authentication.md](authentication.md#roles-and-permissions).
   filtering, per-user chat, admin API, audit), `tests/integration/test_rbac_auth_context.py`
   (IdP mappings, dev roles, disabled members, enforcement modes, CLI bootstrap).
 
+### Local accounts
+
+Details and API contract: [authentication.md](authentication.md#local-accounts).
+
+- **Passwords**: argon2id (RFC 9106 parameters, rehash on change), 12-128 characters, common
+  passwords and the email refused, optional breached-password check (k-anonymity). The runtime
+  database role cannot read the credential tables: one user's hash at a time through
+  `SECURITY DEFINER` functions (startup-checked grants).
+- **Login**: one generic `401` for every failure, one argon2 verification even for unknown emails
+  and locked accounts, lockout after 5 consecutive failures (15 min), rate limits per IP and per
+  IP + email. Password-reset requests always answer `202` and deliver the link in a background task.
+- **Tokens**: access JWTs signed by the backend (Ed25519 or RSA, `kid` + JWKS, rotation with a
+  verification-key list), `typ: at+jwt`, 10 minutes; exact issuer and algorithm allow-lists per
+  issuer, so OIDC and local tokens cannot be confused. Refresh tokens are opaque, hashed at rest,
+  rotate on every use; reuse revokes the session. Each request with a local token checks that its
+  session is open, so logout, reuse, password change/reset and disabled users take effect at once.
+- **Cookie and CSRF**: refresh cookie `HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth`;
+  `POST /api/v1/auth/*` require `X-Requested-With` and refuse foreign `Origin`s and
+  `Sec-Fetch-Site: cross-site`. SPA and API must be same-site in production.
+- **One-time tokens** (invitations, resets): 256-bit, SHA-256 at rest, single use, expiring,
+  delivered in URL fragments; invitations are tenant-owned under RLS and can only be created by
+  tenant admins (`tenant.manage_users`). Tenant membership of local users comes only from accepted
+  invitations, is re-checked on every request and never provisioned just in time.
+- **Audit**: `auth.*` events and invitation changes in `audit_events`, without secrets (tested).
+- **Tests**: `tests/unit/test_passwords.py`, `tests/unit/test_local_tokens.py` (claims, header and
+  algorithm confusion, wrong issuer/audience/expiry, key rotation and JWKS, both issuers side by
+  side, settings and startup checks), `tests/integration/test_local_auth_api.py` (invitation,
+  login, lockout, generic errors, refresh rotation and reuse, logout, password change and reset,
+  CSRF, CORS scope, rate limits, cross-tenant isolation, audit without secrets, CLI bootstrap),
+  `tests/integration/test_row_level_security.py` (credential tables unreadable by the runtime role).
+
 ### Rate limiting (`backend/core/rate_limit.py`, `backend/api/dependencies.py`)
 
 In-process token bucket, applied **after** authentication:
@@ -174,6 +212,8 @@ In-process token bucket, applied **after** authentication:
 |----------|---------|---------|
 | `POST /api/v1/projects/{id}/chat` | `RATE_LIMIT_CHAT_PER_MINUTE` | 20 / min |
 | `POST /api/v1/projects/{id}/files` | `RATE_LIMIT_UPLOAD_PER_MINUTE` | 30 / min |
+| every `POST /api/v1/auth/*` (per client IP, before authentication) | `RATE_LIMIT_AUTH_PER_IP_PER_MINUTE` | 30 / min |
+| `POST /api/v1/auth/login`, `/password/reset-request` (per IP + email); `/password/change` (per user) | `RATE_LIMIT_LOGIN_PER_MINUTE` | 5 / min |
 
 The key is the token `sub` when auth is enabled, the client IP otherwise. Excess requests get `429`
 with `Retry-After`. `RATE_LIMIT_ENABLED=false` turns it off (the test suite does). Limits are per
@@ -218,9 +258,11 @@ as blobs, never through plain links.
 
 ### Production checklist
 
-1. `ENVIRONMENT=prod`, `AUTH_ENABLED=true` with `OIDC_*` set, `VITE_AUTH_ENABLED=true`,
+1. `ENVIRONMENT=prod`, `AUTH_ENABLED=true` with `OIDC_*` set (and/or `LOCAL_AUTH_ENABLED=true` with
+   a mounted `LOCAL_AUTH_SIGNING_KEY_FILE` and an https `LOCAL_AUTH_ISSUER`), `VITE_AUTH_ENABLED=true`,
    `AUTH_ENFORCEMENT=enforce` (the default); bootstrap the first tenant admin with
-   `python -m backend.tenants add-member` or an IdP role mapping.
+   `python -m backend.tenants add-member`, an IdP role mapping, or `add-local-user`. With local
+   accounts, serve the SPA and the API on the same site (SameSite=Strict refresh cookie).
 2. Random `POSTGRES_PASSWORD` (12+ characters) in both `POSTGRES_PASSWORD` and `DATABASE_URL`; do
    not publish the database port.
 3. `CORS_ORIGINS` = the exact SPA origin(s); `CSP_API_ORIGIN` / `CSP_OIDC_ORIGIN` set.
@@ -233,7 +275,8 @@ as blobs, never through plain links.
 | Item | Reference |
 |------|-----------|
 | Hardening of tenant isolation: RLS (or `SECURITY DEFINER` lookups) on the tenant registry, break-glass `bi_ops` role | [ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md) |
-| Project-membership RLS policies (defence in depth behind the API checks); verification module using the sign-off hook; local password accounts | [ADR 0002](adr/0002-role-based-access-control.md) |
+| Project-membership RLS policies (defence in depth behind the API checks); verification module using the sign-off hook | [ADR 0002](adr/0002-role-based-access-control.md) |
+| Local accounts: MFA (TOTP / WebAuthn), email delivery of invitation/reset links, purge of expired refresh/reset tokens, admin session listing/revocation | [authentication.md](authentication.md#limitations-and-follow-ups) |
 | Audit log retention policy and export | ADR 0002 |
 | Per-module enablement so disabled features are unreachable | [ADR 0003](adr/0003-module-registry.md) |
 | Shared rate-limit store (Redis) for multi-instance deployments; pagination on list endpoints | - |
