@@ -149,6 +149,7 @@ export function Projects(): JSX.Element {
                   type="text"
                   required
                   autoFocus
+                  maxLength={200}
                   value={form.name}
                   onChange={(event) => setForm((prev) => ({ ...prev, name: event.target.value }))}
                   className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-normal"
@@ -157,6 +158,7 @@ export function Projects(): JSX.Element {
               <label className="block text-sm font-medium text-slate-700">
                 Description
                 <textarea
+                  maxLength={5000}
                   value={form.description ?? ''}
                   onChange={(event) => setForm((prev) => ({ ...prev, description: event.target.value }))}
                   className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-normal"
@@ -167,6 +169,7 @@ export function Projects(): JSX.Element {
                 Address
                 <input
                   type="text"
+                  maxLength={500}
                   value={form.address ?? ''}
                   onChange={(event) => setForm((prev) => ({ ...prev, address: event.target.value }))}
                   aria-describedby="create-project-address-hint"
