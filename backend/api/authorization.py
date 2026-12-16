@@ -216,14 +216,18 @@ def get_auth_context(user: CurrentUserDep, tenant: TenantDep, conn: RequestConne
 
     Real tokens: `tenant_role_mappings` matched against the token's `roles` and `groups`.
     Development mode (AUTH_ENABLED=false): the dev user's roles (AUTH_DEV_ROLES).
+    Local accounts: the membership created by the accepted invitation (never provisioned here).
     """
     if tenant.user_id is None:  # pragma: no cover - get_tenant_context always provisions the user
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Unknown user.")
     asserted = None if settings.AUTH_ENABLED else _dev_tenant_role(user.roles)
+    local = user.auth_method == "local"
     with tenant_tx(conn, tenant):
         row = sync_tenant_membership(
-            conn, tenant.user_id, idp_values=[*user.roles, *user.groups], asserted=asserted
+            conn, tenant.user_id, idp_values=[*user.roles, *user.groups], asserted=asserted, provision=not local
         )
+    if row is None:  # local account without (or removed from) membership: invitations only
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No access to a tenant with this identity.")
     role = rbac.parse_tenant_role(row["tenant_role"]) or TenantRole.MEMBER
     can_create = bool(row["can_create_projects"])
     auth = AuthContext(

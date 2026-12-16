@@ -117,6 +117,21 @@ def find_tenants_for_identity(conn: Connection, issuer: str, external_ids: Seque
     ).fetchall()
 
 
+def find_tenants_by_ids(conn: Connection, tenant_ids: Sequence[str]) -> list[dict[str, Any]]:
+    """Tenants whose id is among `tenant_ids` (local-account tokens), by slug. Invalid ids are ignored."""
+    ids: list[UUID] = []
+    for value in tenant_ids:
+        try:
+            ids.append(UUID(str(value)))
+        except ValueError:
+            continue
+    if not ids:
+        return []
+    return conn.execute(
+        "SELECT id, slug, name, status FROM tenants WHERE id = ANY(%s) ORDER BY slug", (ids,)
+    ).fetchall()
+
+
 # --------------------------------------------------------------------------- users
 
 

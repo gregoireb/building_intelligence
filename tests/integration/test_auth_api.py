@@ -77,6 +77,7 @@ def test_me_returns_token_user(client: TestClient, oidc_provider: FakeOIDCProvid
         "tenant_id": "tenant-1",
         "tenant_ids": ["tenant-1"],
         "issuer": TEST_OIDC_ISSUER,
+        "auth_method": "oidc",
     }
 
 

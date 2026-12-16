@@ -6,7 +6,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.api.dependencies import get_current_user
@@ -22,6 +22,7 @@ from backend.api.routes import (
     projects_router,
 )
 from backend.core.config import settings
+from backend.core.local_tokens import get_keyring
 from backend.db.bootstrap import prepare_database
 from backend.core.log_config import configure_logging
 from backend.core.startup_checks import enforce_security_baseline
@@ -34,6 +35,8 @@ logger = logging.getLogger(__name__)
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Check the security baseline, then apply or verify DB migrations and the runtime role."""
     enforce_security_baseline(settings)
+    if settings.local_auth_enabled:
+        get_keyring()  # fail fast on an unreadable or unsupported signing key
     prepare_database()
     yield
 
@@ -81,3 +84,11 @@ for api_router in API_V1_ROUTERS:
 def get_health() -> dict[str, str]:
     """Return basic service health status."""
     return {"status": "ok"}
+
+
+@app.get("/.well-known/jwks.json", tags=["auth"])
+def get_jwks() -> dict[str, list[dict[str, str]]]:
+    """Public keys of the local token issuer (current and previous signing keys); 404 when off."""
+    if not settings.local_auth_enabled:
+        raise HTTPException(status_code=404, detail="Not Found")
+    return get_keyring().jwks()

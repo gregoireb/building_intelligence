@@ -31,7 +31,7 @@ from backend.rag import chain as chain_module
 from tests.conftest import ADMIN_ROLE, AUDITOR_ROLE, FakeOIDCProvider, SeededTenants
 
 PDF_BYTES = b"%PDF-1.4\n% rbac test\n"
-PUBLIC_ROUTES = {"/health"}
+PUBLIC_ROUTES = {"/health", "/.well-known/jwks.json"}
 IDENTITY_ONLY_ROUTES = {"/api/v1/me"}
 
 

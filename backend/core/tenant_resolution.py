@@ -15,6 +15,11 @@ grants access by itself. Paths and bodies never carry the tenant.
 
 Development mode (AUTH_ENABLED=false, refused outside ENVIRONMENT=dev/test): the tenant is
 `AUTH_DEV_TENANT`; a header naming another tenant is refused.
+
+Local accounts (tokens of LOCAL_AUTH_ISSUER): the candidates are the application tenant ids of
+the token's `tenants` claim (the user's active memberships when the token was issued), still
+active. The membership itself is re-checked on every request (`get_auth_context`): removing or
+disabling a member takes effect immediately, not at token expiry.
 """
 
 from __future__ import annotations
@@ -24,7 +29,7 @@ from typing import Any
 from backend.core.auth import CurrentUser
 from backend.core.config import settings
 from backend.db.database import Connection
-from backend.db.tenancy import TENANT_SLUG_RE, find_tenants_for_identity, get_tenant_by_slug
+from backend.db.tenancy import TENANT_SLUG_RE, find_tenants_by_ids, find_tenants_for_identity, get_tenant_by_slug
 
 
 class TenantAccessDeniedError(Exception):
@@ -63,9 +68,11 @@ def resolve_tenant(conn: Connection, user: CurrentUser, requested_slug: str | No
 
     if not user.issuer or not user.tenant_ids:
         raise TenantAccessDeniedError("The access token carries no tenant.")
-    candidates = [
-        row for row in find_tenants_for_identity(conn, user.issuer, user.tenant_ids) if row["status"] == "active"
-    ]
+    if user.auth_method == "local":
+        rows = find_tenants_by_ids(conn, user.tenant_ids)
+    else:
+        rows = find_tenants_for_identity(conn, user.issuer, user.tenant_ids)
+    candidates = [row for row in rows if row["status"] == "active"]
     if requested is not None:
         for row in candidates:
             if row["slug"] == requested:

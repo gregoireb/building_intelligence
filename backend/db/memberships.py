@@ -84,7 +84,8 @@ def sync_tenant_membership(
     *,
     idp_values: Sequence[str] = (),
     asserted: tuple[TenantRole, bool] | None = None,
-) -> dict[str, Any]:
+    provision: bool = True,
+) -> dict[str, Any] | None:
     """Create or refresh the caller's membership in the current tenant and return it.
 
     Called on every authenticated request (the token already proved tenant membership):
@@ -95,11 +96,14 @@ def sync_tenant_membership(
     - No match, `managed_by = 'idp'`: the IdP no longer asserts the role; back to `member`.
     - No match, `managed_by = 'app'`: the role set by a tenant admin (API or CLI) is kept.
 
-    First sight inserts a `member` row (JIT). `status` is never changed here: a disabled member
-    stays disabled. Writes happen only on change, or to refresh `last_seen_at` every 5 minutes.
+    First sight inserts a `member` row (JIT), unless `provision` is False (local accounts: they
+    join a tenant only by accepting an invitation), which returns None instead. `status` is never
+    changed here: a disabled member stays disabled. Writes happen only on change, or to refresh `last_seen_at` every 5 minutes.
     """
     desired = asserted if asserted is not None else derive_tenant_role(matching_role_mappings(conn, idp_values))
     row = get_tenant_membership(conn, user_id)
+    if row is None and not provision:
+        return None
     if row is None:
         role, can_create = desired or (TenantRole.MEMBER, False)
         conn.execute(
