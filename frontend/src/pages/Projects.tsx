@@ -2,6 +2,8 @@ import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
 
+import { Can } from '../components/auth/Can'
+import { ACCESS_QUERY_KEY } from '../hooks/useAccess'
 import { createProject, deleteProject, getErrorMessage, getProjects } from '../services/api'
 import type { ProjectCreate } from '../types'
 
@@ -29,6 +31,8 @@ export function Projects(): JSX.Element {
     mutationFn: createProject,
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['projects'] })
+      // The creator becomes project manager of the new project.
+      void queryClient.invalidateQueries({ queryKey: ACCESS_QUERY_KEY })
       setForm(EMPTY_FORM)
       setIsModalOpen(false)
     },
@@ -38,6 +42,7 @@ export function Projects(): JSX.Element {
     mutationFn: deleteProject,
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['projects'] })
+      void queryClient.invalidateQueries({ queryKey: ACCESS_QUERY_KEY })
     },
   })
 
@@ -50,13 +55,15 @@ export function Projects(): JSX.Element {
           <p className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">Projects</p>
           <h2 className="mt-1 text-2xl font-semibold text-ink">Building dossiers</h2>
         </div>
-        <button
-          type="button"
-          className="rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-white"
-          onClick={() => setIsModalOpen(true)}
-        >
-          New project
-        </button>
+        <Can permission="projects.create">
+          <button
+            type="button"
+            className="rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-white"
+            onClick={() => setIsModalOpen(true)}
+          >
+            New project
+          </button>
+        </Can>
       </div>
 
       {projectsQuery.isLoading && <p className="text-sm text-slate-600">Loading projects...</p>}
@@ -95,23 +102,30 @@ export function Projects(): JSX.Element {
                 Files: {project.file_count}
               </p>
             </button>
-            <button
-              type="button"
-              className="mt-3 rounded-md border border-slate-200 px-3 py-1 text-xs font-semibold text-slate-600 hover:border-red-200 hover:text-red-700"
-              onClick={() => {
-                deleteMutation.mutate(project.id)
-              }}
-              aria-label={`Delete project ${project.name}`}
-            >
-              Delete project
-            </button>
+            <Can permission="projects.delete" projectId={project.id}>
+              <button
+                type="button"
+                className="mt-3 rounded-md border border-slate-200 px-3 py-1 text-xs font-semibold text-slate-600 hover:border-red-200 hover:text-red-700"
+                onClick={() => {
+                  if (window.confirm(`Delete the project "${project.name}" and all its files?`)) {
+                    deleteMutation.mutate(project.id)
+                  }
+                }}
+                aria-label={`Delete project ${project.name}`}
+              >
+                Delete project
+              </button>
+            </Can>
           </article>
         ))}
       </div>
 
       {projectsQuery.isSuccess && projects.length === 0 && (
         <div className="panel p-6 text-center text-sm text-slate-600">
-          No projects yet. Create your first dossier.
+          No projects yet.{' '}
+          <Can permission="projects.create" fallback="Ask a project manager or a tenant admin to add you to a project.">
+            Create your first dossier.
+          </Can>
         </div>
       )}
 

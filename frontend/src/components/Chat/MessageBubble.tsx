@@ -4,6 +4,8 @@ import { SourceList } from './SourceList'
 interface MessageBubbleProps {
   message: ChatMessage
   routeUsed?: string
+  /** Author of a question, shown when reading every thread of the project. */
+  author?: string
 }
 
 function generatorLabel(message: ChatMessage): string | undefined {
@@ -11,7 +13,7 @@ function generatorLabel(message: ChatMessage): string | undefined {
   return generatedBy ? `${generatedBy.provider} / ${generatedBy.model}` : undefined
 }
 
-export function MessageBubble({ message, routeUsed }: MessageBubbleProps): JSX.Element {
+export function MessageBubble({ message, routeUsed, author }: MessageBubbleProps): JSX.Element {
   const isUser = message.role === 'user'
   const generator = isUser ? undefined : generatorLabel(message)
 
@@ -21,8 +23,9 @@ export function MessageBubble({ message, routeUsed }: MessageBubbleProps): JSX.E
         className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm shadow-sm ${
           isUser ? 'bg-accent text-white' : 'bg-white text-slate-800 border border-slate-200'
         }`}
-        aria-label={isUser ? 'Your message' : 'AI-generated answer'}
+        aria-label={isUser ? (author ? `Message from ${author}` : 'Your message') : 'AI-generated answer'}
       >
+        {isUser && author && <p className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-white/80">{author}</p>}
         {!isUser && (
           // AI-generated content label (EU AI Act Art. 50); shown on every assistant message.
           <p
