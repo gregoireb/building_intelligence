@@ -12,11 +12,20 @@ from psycopg.rows import dict_row
 
 from backend.db import migrate
 from backend.db.database import TABLE_NAMES, create_project, get_connection, list_projects
+from backend.db.tenancy import DEFAULT_TENANT_SLUG, tenant_context_for_slug, tenant_tx
 from backend.db.migrate import MigrationError, MigrationSource, discover_migrations, migration_status, upgrade
 from backend.db.roles import RoleCredentials, provision_roles
 from tests.conftest import ThrowAwayDatabase
 
-CORE_LABELS = ["core/0001_baseline", "core/0002_chat_messages_provenance"]
+CORE_LABELS = [
+    "core/0001_baseline",
+    "core/0002_chat_messages_provenance",
+    "core/0003_tenancy",
+    "core/0004_row_level_security",
+    "core/0005_file_storage_key",
+]
+# Migrations equivalent to the DDL the former init_db() ran (pre-tenancy databases).
+LEGACY_LABELS = CORE_LABELS[:2]
 
 
 def _states(url: str) -> dict[str, str]:
@@ -32,9 +41,14 @@ def _copy_core(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return directory
 
 
+def _next_name(directory: Path, name: str) -> str:
+    """File name for a migration after the existing ones."""
+    return f"{len(list(directory.glob('*.sql'))) + 1:04d}_{name}.sql"
+
+
 def test_discover_orders_core_migrations() -> None:
     labels = [migration.label for migration in discover_migrations()]
-    assert labels[:2] == CORE_LABELS
+    assert labels[: len(CORE_LABELS)] == CORE_LABELS
 
 
 def test_discover_rejects_bad_names(tmp_path: Path) -> None:
@@ -71,8 +85,17 @@ def test_baseline_adopts_legacy_database(empty_database: ThrowAwayDatabase, db_t
     owner, app = db_test_roles
     with psycopg.connect(empty_database.admin_url, autocommit=True, row_factory=dict_row) as admin:
         for migration in discover_migrations():  # same DDL init_db() used to run, no history
-            admin.execute(migration.render())
-        admin.execute("INSERT INTO projects (name) VALUES ('legacy')")
+            if migration.label in LEGACY_LABELS:
+                admin.execute(migration.render())
+        legacy_id = admin.execute("INSERT INTO projects (name) VALUES ('legacy') RETURNING id").fetchone()["id"]
+        chunk_id = admin.execute(
+            "INSERT INTO chunks (project_id, source_type, text) VALUES (%s, 'pdf', 'old') RETURNING id", (legacy_id,)
+        ).fetchone()["id"]
+        admin.execute(
+            "INSERT INTO chunk_embeddings (chunk_id, embedding) SELECT %s, array_fill(0.1, ARRAY[a.atttypmod])::vector "
+            "FROM pg_attribute a WHERE a.attrelid = 'chunk_embeddings'::regclass AND a.attname = 'embedding'",
+            (chunk_id,),
+        )
         assert admin.execute("SELECT to_regclass('schema_migrations') AS reg").fetchone()["reg"] is None
         provision_roles(admin, owner, app)  # documented adoption step: transfer ownership
         owners = admin.execute(
@@ -83,8 +106,16 @@ def test_baseline_adopts_legacy_database(empty_database: ThrowAwayDatabase, db_t
 
     assert [migration.label for migration in upgrade(empty_database.owner_url)] == CORE_LABELS
     with get_connection(empty_database.app_url) as conn:
-        create_project(conn, name="after adoption")
-        assert {row["name"] for row in list_projects(conn)} == {"legacy", "after adoption"}
+        tenant = tenant_context_for_slug(conn, DEFAULT_TENANT_SLUG)
+        with tenant_tx(conn, tenant):
+            create_project(conn, name="after adoption")
+            assert {row["name"] for row in list_projects(conn)} == {"legacy", "after adoption"}
+            # Backfill: existing rows (embeddings included) belong to the default tenant.
+            embedding = conn.execute(
+                "SELECT tenant_id, project_id FROM chunk_embeddings WHERE chunk_id = %s", (chunk_id,)
+            ).fetchone()
+            assert (embedding["tenant_id"], embedding["project_id"]) == (tenant.tenant_id, legacy_id)
+        assert list_projects(conn) == []  # outside a tenant transaction: nothing visible
 
 
 def test_edited_migration_is_rejected(
@@ -107,11 +138,12 @@ def test_pending_migration_fails_verify_then_applies(
 ) -> None:
     directory = _copy_core(tmp_path, monkeypatch)
     upgrade(empty_database.owner_url)
-    (directory / "0003_add_notes.sql").write_text("CREATE TABLE notes (id BIGSERIAL PRIMARY KEY, body TEXT);")
+    name = _next_name(directory, "add_notes")
+    (directory / name).write_text("CREATE TABLE notes (id BIGSERIAL PRIMARY KEY, body TEXT);")
 
     with get_connection(empty_database.app_url) as conn, pytest.raises(MigrationError, match="pending"):
         migrate.verify_migrations(conn)
-    assert [migration.label for migration in upgrade(empty_database.owner_url)] == ["core/0003_add_notes"]
+    assert [migration.label for migration in upgrade(empty_database.owner_url)] == [f"core/{name[:-4]}"]
 
     # Default privileges: a table created by the owner is usable by the app role, BIGSERIAL included.
     with get_connection(empty_database.app_url) as conn:
@@ -125,13 +157,14 @@ def test_failing_migration_is_rolled_back(
 ) -> None:
     directory = _copy_core(tmp_path, monkeypatch)
     upgrade(empty_database.owner_url)
-    (directory / "0003_broken.sql").write_text("CREATE TABLE half_done (id INT);\nSELECT 1/0;")
+    name = _next_name(directory, "broken")
+    (directory / name).write_text("CREATE TABLE half_done (id INT);\nSELECT 1/0;")
 
     with pytest.raises(psycopg.errors.DivisionByZero):
         upgrade(empty_database.owner_url)
     with get_connection(empty_database.owner_url) as conn:
         assert conn.execute("SELECT to_regclass('half_done') AS reg").fetchone()["reg"] is None
-    assert _states(empty_database.owner_url)["core/0003_broken"] == "pending"
+    assert _states(empty_database.owner_url)[f"core/{name[:-4]}"] == "pending"
 
 
 def test_concurrent_runners_apply_each_migration_once(empty_database: ThrowAwayDatabase) -> None:
@@ -172,6 +205,16 @@ def test_app_role_privileges_are_dml_only(database_url: str) -> None:
             conn.execute("DROP TABLE projects")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute("TRUNCATE projects CASCADE")
+        # The tenant registry is managed by the owner (python -m backend.tenants): read-only here.
+        assert conn.execute("SELECT count(*) AS n FROM tenants").fetchone()["n"] == 1
+        for statement in (
+            "INSERT INTO tenants (slug, name) VALUES ('evil', 'Evil')",
+            "UPDATE tenants SET status = 'suspended'",
+            "DELETE FROM tenant_identities",
+            "INSERT INTO tenant_identities (tenant_id, issuer, external_id) SELECT id, 'x', 'y' FROM tenants",
+        ):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                conn.execute(statement)
 
 
 def test_provision_roles_refuses_superuser_role(empty_database: ThrowAwayDatabase, db_test_roles) -> None:  # noqa: ANN001
@@ -186,6 +229,6 @@ def test_cli_status_and_upgrade(empty_database: ThrowAwayDatabase, capsys: pytes
     assert migrate.main(["status", "--database-url", empty_database.owner_url]) == 1
     assert "pending  core/0001_baseline" in capsys.readouterr().out
     assert migrate.main(["upgrade"]) == 0  # settings.DATABASE_MIGRATION_URL points to the owner
-    assert "2 migration(s) applied" in capsys.readouterr().out
+    assert f"{len(CORE_LABELS)} migration(s) applied" in capsys.readouterr().out
     assert migrate.main(["status", "--database-url", empty_database.app_url]) == 0
     assert "Database is up to date." in capsys.readouterr().out

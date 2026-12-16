@@ -1,0 +1,286 @@
+"""Row-level security on tenant-owned tables (ADR 0001, plan step 7).
+
+Runs as the NOSUPERUSER NOBYPASSRLS app role of the test session, like production.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import psycopg
+import pytest
+
+from backend.core.config import settings
+from backend.core.embedding_constants import embedding_dimension_for_model
+from backend.db.database import (
+    SHARED_TABLE_NAMES,
+    TENANT_TABLE_NAMES,
+    create_carbon_report,
+    create_chat_message,
+    create_chunk,
+    create_file,
+    create_pipeline_run,
+    create_project,
+    get_connection,
+    upsert_chunk_embedding,
+    vector_literal,
+)
+from backend.db.roles import provision_roles
+from backend.db.tenancy import TenantContext, tenant_tx
+from tests.conftest import SeededTenants, ThrowAwayDatabase
+
+# Tables that are deliberately not tenant-owned (read before the tenant is known).
+NOT_TENANT_OWNED = {*SHARED_TABLE_NAMES, "schema_migrations"}
+
+
+def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
+    """One row in every tenant-owned table; returns their ids."""
+    dim = embedding_dimension_for_model(settings.EMBEDDING_MODEL)
+    with tenant_tx(conn, tenant):
+        project = create_project(conn, name=f"Project of {tenant.slug}")
+        file_id = create_file(conn, project, "report.pdf", "pdf", file_path="/legacy/report.pdf")
+        chunk = create_chunk(conn, project, file_id, "pdf", f"secret of {tenant.slug}")
+        bare_chunk = create_chunk(conn, project, file_id, "pdf", "no vector yet")
+        upsert_chunk_embedding(conn, chunk, [0.1] * dim)
+        message = create_chat_message(conn, project, "user", "question")
+        carbon = create_carbon_report(conn, project, file_id, "concrete", 1.0, 2.0, "ICE v3")
+        run = create_pipeline_run(conn, project, file_id, "success")
+    return {
+        "projects": project,
+        "files": file_id,
+        "chunks": chunk,
+        "bare_chunk": bare_chunk,
+        "chunk_embeddings": chunk,
+        "chat_messages": message,
+        "carbon_reports": carbon,
+        "pipeline_runs": run,
+    }
+
+
+def _foreign_insert(table: str, other: dict[str, int], tenant_id: Any) -> tuple[str, tuple]:
+    """INSERT of a row for `tenant_id` referencing the other tenant's parents."""
+    dim = embedding_dimension_for_model(settings.EMBEDDING_MODEL)
+    project = other["projects"]
+    statements: dict[str, tuple[str, tuple]] = {
+        "projects": ("INSERT INTO projects (tenant_id, name) VALUES (%s, 'smuggled')", (tenant_id,)),
+        "files": (
+            "INSERT INTO files (tenant_id, project_id, filename, file_type, file_path) "
+            "VALUES (%s, %s, 'x.pdf', 'pdf', '/x')",
+            (tenant_id, project),
+        ),
+        "chunks": (
+            "INSERT INTO chunks (tenant_id, project_id, source_type, text) VALUES (%s, %s, 'pdf', 'x')",
+            (tenant_id, project),
+        ),
+        "chunk_embeddings": (
+            "INSERT INTO chunk_embeddings (chunk_id, tenant_id, project_id, embedding) VALUES (%s, %s, %s, %s::vector)",
+            (other["bare_chunk"], tenant_id, project, vector_literal([0.2] * dim)),
+        ),
+        "chat_messages": (
+            "INSERT INTO chat_messages (tenant_id, project_id, role, content) VALUES (%s, %s, 'user', 'x')",
+            (tenant_id, project),
+        ),
+        "carbon_reports": (
+            "INSERT INTO carbon_reports (tenant_id, project_id, material, volume_m3, carbon_kgco2e, factor_source) "
+            "VALUES (%s, %s, 'x', 1, 1, 'x')",
+            (tenant_id, project),
+        ),
+        "pipeline_runs": (
+            "INSERT INTO pipeline_runs (tenant_id, project_id, status) VALUES (%s, %s, 'success')",
+            (tenant_id, project),
+        ),
+    }
+    return statements[table]
+
+
+def _id_column(table: str) -> str:
+    return "chunk_id" if table == "chunk_embeddings" else "id"
+
+
+@pytest.fixture()
+def seeded(connection: psycopg.Connection, two_tenants: SeededTenants) -> tuple[dict, dict]:
+    return _seed(connection, two_tenants.a), _seed(connection, two_tenants.b)
+
+
+# --- catalog --------------------------------------------------------------------------------
+
+
+def test_every_tenant_table_has_forced_rls_with_both_clauses(connection: psycopg.Connection) -> None:
+    """A new table without tenant_id + forced RLS + USING/WITH CHECK policy fails here."""
+    tables = connection.execute(
+        """
+        SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity,
+               EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attname = 'tenant_id'
+                       AND a.attnotnull AND NOT a.attisdropped) AS has_tenant_id
+        FROM pg_class c
+        WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p')
+        ORDER BY c.relname
+        """
+    ).fetchall()
+    tenant_owned = [row for row in tables if row["relname"] not in NOT_TENANT_OWNED]
+
+    assert {row["relname"] for row in tenant_owned} == set(TENANT_TABLE_NAMES)
+    for row in tenant_owned:
+        assert row["has_tenant_id"], row["relname"]
+        assert row["relrowsecurity"] and row["relforcerowsecurity"], row["relname"]
+        policies = connection.execute(
+            "SELECT policyname, permissive, cmd, qual, with_check FROM pg_policies "
+            "WHERE schemaname = 'public' AND tablename = %s",
+            (row["relname"],),
+        ).fetchall()
+        assert policies, row["relname"]
+        for policy in policies:
+            # Only the generic tenant policy: an extra permissive policy would widen access.
+            assert policy["cmd"] == "ALL", (row["relname"], policy)
+            assert policy["qual"] == "(tenant_id = app_current_tenant())", (row["relname"], policy)
+            assert policy["with_check"] == "(tenant_id = app_current_tenant())", (row["relname"], policy)
+
+
+def test_shared_tables_carry_no_tenant_data(connection: psycopg.Connection) -> None:
+    rows = connection.execute(
+        "SELECT table_name, column_name FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND table_name = ANY(%s) AND column_name IN ('project_id', 'text', 'content')",
+        (list(SHARED_TABLE_NAMES),),
+    ).fetchall()
+    assert rows == []
+
+
+# --- fail closed ------------------------------------------------------------------------------
+
+
+def test_no_tenant_set_sees_zero_rows(connection: psycopg.Connection, seeded) -> None:  # noqa: ANN001
+    for table in TENANT_TABLE_NAMES:
+        assert connection.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"] == 0, table
+
+
+def test_no_tenant_set_cannot_write(connection: psycopg.Connection, seeded) -> None:  # noqa: ANN001
+    with pytest.raises((psycopg.errors.InsufficientPrivilege, psycopg.errors.NotNullViolation)):
+        create_project(connection, name="orphan")
+    for table in TENANT_TABLE_NAMES:
+        assert connection.execute(f"UPDATE {table} SET tenant_id = tenant_id").rowcount == 0, table
+        assert connection.execute(f"DELETE FROM {table}").rowcount == 0, table
+
+
+def test_owner_role_is_subject_to_rls_too(
+    empty_database: ThrowAwayDatabase, connection: psycopg.Connection, seeded  # noqa: ANN001
+) -> None:
+    """FORCE ROW LEVEL SECURITY: the table owner sees nothing without a tenant."""
+    with get_connection(empty_database.owner_url) as owner:
+        for table in TENANT_TABLE_NAMES:
+            assert owner.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"] == 0, table
+
+
+def test_each_tenant_sees_only_its_rows(connection: psycopg.Connection, two_tenants: SeededTenants, seeded) -> None:  # noqa: ANN001
+    ids_a, ids_b = seeded
+    for tenant, own, other in ((two_tenants.a, ids_a, ids_b), (two_tenants.b, ids_b, ids_a)):
+        with tenant_tx(connection, tenant):
+            for table in TENANT_TABLE_NAMES:
+                column = _id_column(table)
+                visible = {row["v"] for row in connection.execute(f"SELECT {column} AS v FROM {table}").fetchall()}
+                assert own[table] in visible, table
+                assert other[table] not in visible, table
+                tenants = connection.execute(f"SELECT DISTINCT tenant_id FROM {table}").fetchall()
+                assert [row["tenant_id"] for row in tenants] == [tenant.tenant_id], table
+
+
+# --- WITH CHECK / USING on writes ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("table", TENANT_TABLE_NAMES)
+def test_cross_tenant_insert_is_rejected(
+    connection: psycopg.Connection, two_tenants: SeededTenants, seeded, table: str  # noqa: ANN001
+) -> None:
+    _ids_a, ids_b = seeded
+    query, params = _foreign_insert(table, ids_b, two_tenants.b.tenant_id)
+    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="row-level security"):
+        with tenant_tx(connection, two_tenants.a):
+            connection.execute(query, params)
+
+
+@pytest.mark.parametrize("table", [t for t in TENANT_TABLE_NAMES if t != "projects"])
+def test_own_tenant_row_cannot_point_at_another_tenants_parent(
+    connection: psycopg.Connection, two_tenants: SeededTenants, seeded, table: str  # noqa: ANN001
+) -> None:
+    """Composite foreign keys: even with a valid tenant_id, a child cannot reference B's project."""
+    _ids_a, ids_b = seeded
+    query, params = _foreign_insert(table, ids_b, two_tenants.a.tenant_id)
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        with tenant_tx(connection, two_tenants.a):
+            connection.execute(query, params)
+
+
+@pytest.mark.parametrize("table", TENANT_TABLE_NAMES)
+def test_cross_tenant_update_is_rejected(
+    connection: psycopg.Connection, two_tenants: SeededTenants, seeded, table: str  # noqa: ANN001
+) -> None:
+    ids_a, ids_b = seeded
+    column = _id_column(table)
+    # Moving an own row to another tenant violates WITH CHECK.
+    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="row-level security"):
+        with tenant_tx(connection, two_tenants.a):
+            connection.execute(
+                f"UPDATE {table} SET tenant_id = %s WHERE {column} = %s", (two_tenants.b.tenant_id, ids_a[table])
+            )
+    # Another tenant's rows are not visible to UPDATE / DELETE (USING).
+    with tenant_tx(connection, two_tenants.a):
+        assert connection.execute(
+            f"UPDATE {table} SET tenant_id = tenant_id WHERE {column} = %s", (ids_b[table],)
+        ).rowcount == 0
+        assert connection.execute(f"DELETE FROM {table} WHERE {column} = %s", (ids_b[table],)).rowcount == 0
+    with tenant_tx(connection, two_tenants.b):
+        assert connection.execute(f"SELECT count(*) AS n FROM {table} WHERE {column} = %s", (ids_b[table],)).fetchone()["n"] == 1
+
+
+# --- tenant_tx ---------------------------------------------------------------------------------
+
+
+def test_tenant_setting_is_transaction_scoped(connection: psycopg.Connection, two_tenants: SeededTenants, seeded) -> None:  # noqa: ANN001
+    with tenant_tx(connection, two_tenants.a):
+        assert connection.execute("SELECT count(*) AS n FROM projects").fetchone()["n"] == 1
+        assert connection.execute("SELECT app_current_tenant() AS t").fetchone()["t"] == two_tenants.a.tenant_id
+    assert connection.execute("SELECT app_current_tenant() AS t").fetchone()["t"] is None
+    assert connection.execute("SELECT count(*) AS n FROM projects").fetchone()["n"] == 0
+
+
+def test_tenant_tx_cannot_be_nested_or_switched(connection: psycopg.Connection, two_tenants: SeededTenants) -> None:
+    with tenant_tx(connection, two_tenants.a):
+        with pytest.raises(RuntimeError, match="nested"):
+            with tenant_tx(connection, two_tenants.b):
+                pass
+    with pytest.raises(TypeError):
+        with tenant_tx(connection, two_tenants.a.tenant_id):  # type: ignore[arg-type]
+            pass
+
+
+def test_read_only_tenant_tx(connection: psycopg.Connection, two_tenants: SeededTenants) -> None:
+    with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+        with tenant_tx(connection, two_tenants.a, read_only=True):
+            create_project(connection, name="nope")
+
+
+# --- runtime role ------------------------------------------------------------------------------
+
+
+def test_app_role_cannot_bypass_rls(connection: psycopg.Connection) -> None:
+    role = connection.execute(
+        "SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user"
+    ).fetchone()
+    assert not role["rolsuper"] and not role["rolbypassrls"]
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        connection.execute("ALTER TABLE projects DISABLE ROW LEVEL SECURITY")
+    # row_security = off does not bypass policies: a filtered query errors out instead.
+    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="row-level security"):
+        with connection.transaction():
+            connection.execute("SET LOCAL row_security = off")
+            connection.execute("SELECT count(*) FROM projects")
+
+
+def test_reprovisioning_roles_keeps_registry_read_only_and_rls(
+    empty_database: ThrowAwayDatabase, db_test_roles, connection: psycopg.Connection, seeded  # noqa: ANN001
+) -> None:
+    owner, app = db_test_roles
+    with psycopg.connect(empty_database.admin_url, autocommit=True) as admin:
+        provision_roles(admin, owner, app)
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        connection.execute("UPDATE tenants SET status = 'suspended'")
+    assert connection.execute("SELECT count(*) AS n FROM chunks").fetchone()["n"] == 0
