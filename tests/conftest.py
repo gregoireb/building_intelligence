@@ -48,6 +48,8 @@ def _test_settings() -> Iterator[None]:
         "LLM_MODEL": settings.LLM_MODEL,
         "MISTRAL_API_KEY": settings.MISTRAL_API_KEY,
         "AUTH_ENABLED": settings.AUTH_ENABLED,
+        "ENVIRONMENT": settings.ENVIRONMENT,
+        "RATE_LIMIT_ENABLED": settings.RATE_LIMIT_ENABLED,
     }
     settings.EMBEDDING_MODEL = TEST_EMBEDDING_MODEL
     settings.LLM_PROVIDER = "mistral"
@@ -55,6 +57,9 @@ def _test_settings() -> Iterator[None]:
     settings.MISTRAL_API_KEY = settings.MISTRAL_API_KEY or "test-key"
     # Auth tests enable it explicitly; everything else runs as the fixed dev user.
     settings.AUTH_ENABLED = False
+    settings.ENVIRONMENT = "test"
+    # Rate-limit tests enable it explicitly.
+    settings.RATE_LIMIT_ENABLED = False
     load_model.cache_clear()
     get_chat_model.cache_clear()
     try:
