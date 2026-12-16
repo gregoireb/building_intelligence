@@ -7,9 +7,9 @@ dependencies = [
     # API
     "fastapi>=0.111.0",
     "uvicorn[standard]>=0.30.0",
-    "python-multipart>=0.0.9",
+    "python-multipart>=0.0.31",
     "pydantic>=2.7.0",
-    "pydantic-settings>=2.3.0",
+    "pydantic-settings>=2.14.2",
     # Pipeline — documents
     "pymupdf>=1.24.0",
     "pytesseract>=0.3.13",
