@@ -25,3 +25,6 @@ frontend/dist/
 # OS
 .DS_Store
 backend/.venv/
+
+# Evaluation run outputs
+data/eval/results/

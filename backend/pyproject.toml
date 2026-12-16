@@ -27,6 +27,7 @@ dependencies = [
     "langchain-anthropic>=0.3",
     # Database
     "psycopg[binary]>=3.2",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
