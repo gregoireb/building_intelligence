@@ -1,31 +1,35 @@
 [project]
 name = "building-intelligence-backend"
 version = "0.1.0"
-description = "Building Intelligence API — SECO technical assessment"
+description = "Building Intelligence API — AI assistant for building inspection data"
 requires-python = ">=3.12"
 dependencies = [
     # API
     "fastapi>=0.111.0",
     "uvicorn[standard]>=0.30.0",
-    "python-multipart>=0.0.9",
+    "python-multipart>=0.0.31",
     "pydantic>=2.7.0",
-    "pydantic-settings>=2.3.0",
+    "pydantic-settings>=2.14.2",
     # Pipeline — documents
     "pymupdf>=1.24.0",
     "pytesseract>=0.3.13",
     "pillow>=10.3.0",
+    "chonkie>=1.6.7",
     # Pipeline — BIM
     "ifcopenshell>=0.8.0",
     # Embeddings
     "torch>=2.2.0",
     "sentence-transformers>=3.0.0",
-    # LLM
-    # DB
-    "sqlite-vec>=0.1.0",
-    "groq>=1.4.0",
-    "chonkie>=1.6.7",
+    # LLM / agent
     "langgraph>=1.2.2",
     "langchain-core>=0.3.0",
+    "langchain-mistralai>=0.2",
+    "langchain-anthropic>=0.3",
+    # Database
+    "psycopg[binary]>=3.2",
+    "pyyaml>=6.0",
+    "pyjwt[crypto]>=2.9",
+    "argon2-cffi>=23.1",
 ]
 
 [project.optional-dependencies]

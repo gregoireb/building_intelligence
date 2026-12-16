@@ -14,10 +14,10 @@ from backend.db.database import (
     create_file,
     create_project,
     get_connection,
-    init_db,
     list_chunks,
     list_pipeline_runs,
 )
+from backend.db.bootstrap import prepare_database
 from backend.pipeline.orchestrator import ingest_file
 
 SAMPLE_ROOT = REPO_ROOT / "data" / "samples"
@@ -28,8 +28,8 @@ IFC_SAMPLE = SAMPLE_ROOT / "ifc" / "building_sample.ifc"
 
 def main() -> None:
     """Create one demo project and ingest bundled PDF/IFC samples."""
+    prepare_database()
     conn = get_connection()
-    init_db(conn)
 
     try:
         project_id = create_project(

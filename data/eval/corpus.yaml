@@ -1,0 +1,277 @@
+# Synthetic evaluation corpus for the citation-grounded QA harness (ticket #92).
+#
+# Every building, address, figure and finding below is FICTIONAL. Never add real client data.
+#
+# Each document is rendered to a PDF (one entry of `pages` = one PDF page) by
+# `backend.eval.corpus.render_corpus`, then ingested through the production pipeline
+# (PDFConnector -> chunking -> embeddings -> pgvector). Questions in `qa_seed.yaml`
+# reference passages by `doc` id + 1-based `page` + verbatim `quote`.
+#
+# Keep pages under ~1,600 characters so they fit one PDF page at the default font size.
+# Only use characters covered by the PDF base-14 fonts (Latin-1 accents are fine).
+
+version: 1
+documents:
+  - id: rapport_inspection_fr
+    language: fr
+    title: "Rapport d'inspection technique - Résidence Les Tilleuls"
+    pages:
+      - |
+        RAPPORT D'INSPECTION TECHNIQUE
+        Résidence Les Tilleuls - 14 rue des Peupliers, Esch-sur-Alzette
+        Date de visite : 3 mars 2026. Rapport synthétique établi pour l'évaluation.
+        Description : immeuble résidentiel R+5 construit en 1978, structure en béton armé,
+        façades en maçonnerie enduite.
+
+        1. Façade sud
+        Des fissures verticales ont été relevées sur l'enduit de la façade sud, entre le 2e
+        et le 4e étage, le long de l'axe B. L'ouverture maximale mesurée est de 0,4 mm.
+        Les fissures sont classées comme non structurelles mais favorisent les infiltrations
+        d'eau dans les logements.
+
+        2. Balcons
+        Les garde-corps métalliques des balcons du 3e étage présentent une corrosion avancée
+        au niveau des fixations. Sur deux balcons, des éclats de béton (épaufrures) laissent
+        apparaître les armatures en sous-face de dalle.
+      - |
+        3. Sous-sol et parking
+        Des traces d'humidité et des efflorescences sont visibles sur le mur enterré côté
+        nord. Le taux d'humidité relevé dans la maçonnerie atteint 18 %. Aucune venue d'eau
+        active n'a été constatée le jour de la visite.
+
+        4. Toiture-terrasse
+        L'étanchéité de la toiture-terrasse a été refaite en 2015 et ne présente pas de
+        désordre visible. Les évacuations d'eaux pluviales sont partiellement obstruées par
+        des feuilles.
+
+        5. Recommandations
+        - Traiter les fissures de la façade sud par injection et reprise d'enduit avant le
+          30 septembre 2026.
+        - Remplacer les fixations corrodées des garde-corps des balcons du 3e étage en
+          priorité (risque pour la sécurité des personnes).
+        - Installer un drainage périphérique le long du mur nord du sous-sol.
+        - Nettoyer les évacuations d'eaux pluviales deux fois par an.
+        Coût estimé des travaux : 85 000 EUR HT.
+
+  - id: pruefbericht_de
+    language: de
+    title: "Bauwerksprüfbericht - Bürogebäude Am Stadtpark"
+    pages:
+      - |
+        BAUWERKSPRÜFBERICHT
+        Bürogebäude Am Stadtpark - Parkstraße 7, Ettelbruck
+        Prüfdatum: 12. Februar 2026. Synthetischer Bericht für die Evaluierung.
+        Gebäude: Bürogebäude mit vier Obergeschossen und Tiefgarage, Baujahr 1992,
+        Stahlbetonskelettbau.
+
+        1. Tiefgarage
+        An mehreren Stützen der Tiefgarage wurden Betonabplatzungen mit freiliegender
+        Bewehrung festgestellt, insbesondere an den Stützen der Achse 5. Die Bewehrung zeigt
+        deutliche Korrosion. Der gemessene Chloridgehalt im Beton beträgt bis zu 0,6 %
+        bezogen auf die Zementmasse und überschreitet damit den kritischen Grenzwert.
+        Ursache ist vermutlich der Eintrag von Tausalz durch Fahrzeuge.
+
+        2. Bodenplatte
+        Die Bodenplatte der Tiefgarage weist netzförmige Risse auf. Eine Beschichtung ist
+        nicht vorhanden.
+      - |
+        3. Flachdach
+        Die Dachabdichtung des Flachdachs ist im Bereich der Attika an mehreren Stellen
+        abgelöst. Im darunterliegenden Büro im 4. Obergeschoss wurden Feuchtigkeitsflecken
+        an der Decke festgestellt.
+
+        4. Fassade
+        Die Vorhangfassade aus Aluminium und Glas ist in gutem Zustand. Vereinzelt sind
+        Dichtungen verhärtet.
+
+        5. Maßnahmen
+        - Instandsetzung der Stützen in der Tiefgarage: Abtragen des chloridbelasteten
+          Betons, Korrosionsschutz der Bewehrung und Reprofilierung innerhalb von 6 Monaten.
+        - Aufbringen eines rissüberbrückenden Oberflächenschutzsystems auf der Bodenplatte.
+        - Erneuerung der Dachabdichtung im Attikabereich vor dem nächsten Winter.
+        Geschätzte Kosten der Instandsetzung: 240 000 EUR netto.
+
+  - id: inspectierapport_nl
+    language: nl
+    title: "Inspectierapport - Basisschool De Linde"
+    pages:
+      - |
+        INSPECTIERAPPORT
+        Basisschool De Linde - Lindelaan 3, Diekirch
+        Datum inspectie: 20 januari 2026. Synthetisch rapport voor evaluatie.
+        Gebouw: schoolgebouw met twee bouwlagen, bouwjaar 1965, dragende muren van
+        metselwerk en houten kapconstructie.
+
+        1. Gevels
+        In het metselwerk van de westgevel zijn trapvormige scheuren aangetroffen boven de
+        raamopeningen van de eerste verdieping. De scheurwijdte bedraagt maximaal 3 mm.
+        Vermoedelijke oorzaak is ongelijkmatige zetting van de fundering aan de westzijde.
+
+        2. Lateien
+        Twee stalen lateien boven de ramen van lokaal 1.04 vertonen roestvorming en lichte
+        doorbuiging.
+      - |
+        3. Kapconstructie
+        Op de zolder zijn de houten dakspanten aan de noordzijde vochtig. Het gemeten
+        vochtgehalte van het hout bedraagt 24 %. Op twee plaatsen is beginnende houtrot
+        vastgesteld. Oorzaak is een lekkage bij de dakgoot.
+
+        4. Binnenruimtes
+        In de gymzaal is lichte schimmelvorming zichtbaar op de buitenmuur. De ventilatie
+        is onvoldoende.
+
+        5. Aanbevelingen
+        - Monitoren van de scheuren in de westgevel met scheurmeters gedurende 12 maanden.
+        - Repareren van de dakgoot en vervangen van de aangetaste dakspanten.
+        - Verbeteren van de mechanische ventilatie in de gymzaal.
+        Geraamde kosten: 62 000 EUR exclusief btw.
+
+  - id: inspection_report_en
+    language: en
+    title: "Condition survey - Riverside Logistics Hall"
+    pages:
+      - |
+        CONDITION SURVEY REPORT
+        Riverside Logistics Hall - 22 Quay Road, Mertert
+        Survey date: 9 April 2026. Synthetic report prepared for evaluation.
+        Building: single-storey steel portal frame warehouse built in 2004, gross floor
+        area 4800 m2.
+
+        1. Steel frame
+        Corrosion was observed at the base plates of the steel columns along grid line 4.
+        Section loss is estimated at 10 % on the two most affected columns. The protective
+        coating has failed locally due to standing water at floor level.
+
+        2. Cladding
+        The insulated metal roof and wall cladding panels are in fair condition. Several
+        fixings on the east elevation are loose.
+      - |
+        3. Ground floor slab
+        The ground-bearing slab shows differential settlement in the loading dock area, with
+        a maximum measured deformation of 12 mm over a 3 m straight edge. Cracks up to 2 mm
+        wide run along the construction joints.
+
+        4. Fire safety
+        Two fire doors between the warehouse and the office block do not close fully and
+        must be adjusted.
+
+        5. Recommendations
+        - Clean, repair and recoat the column base plates on grid line 4 within 3 months;
+          check the remaining section by ultrasonic thickness measurement.
+        - Monitor slab settlement with quarterly level surveys.
+        - Repair the fire doors immediately.
+        Estimated repair cost: 130 000 EUR excluding VAT.
+
+  # ------------------------------------------------------------------------------------
+  # Distractor documents: other (fictional) buildings with similar vocabulary and figures.
+  # They make retrieval non-trivial and contain facts that look like answers to the
+  # unanswerable questions but concern a DIFFERENT building (hard negatives for abstention).
+  # ------------------------------------------------------------------------------------
+  - id: rapport_suivi_fr
+    language: fr
+    title: "Rapport de suivi - Immeuble Le Belvédère"
+    pages:
+      - |
+        RAPPORT DE SUIVI
+        Immeuble Le Belvédère - 2 place du Marché, Differdange
+        Date de visite : 18 février 2026. Rapport synthétique établi pour l'évaluation.
+        Description : immeuble de bureaux et logements R+7 construit en 1985, classe de
+        performance énergétique D selon le certificat de 2023.
+
+        1. Façade est
+        Les fissures horizontales de la façade est se sont élargies depuis la visite
+        précédente : l'ouverture maximale atteint désormais 1,2 mm au droit des linteaux.
+
+        2. Parking souterrain
+        Les poutres du parking présentent une corrosion des armatures avec épaufrures
+        localisées. Le taux d'humidité de la maçonnerie du local technique atteint 25 %.
+      - |
+        3. Toiture
+        L'étanchéité de la toiture, refaite en 2010, présente des infiltrations ponctuelles
+        au droit des relevés.
+
+        4. Recommandations
+        - Poser des témoins sur les fissures de la façade est et réaliser un diagnostic
+          structurel avant le 31 mai 2026.
+        - Traiter la corrosion des poutres du parking par passivation et ragréage.
+        Coût estimé des travaux : 140 000 EUR HT.
+
+  - id: gutachten_de
+    language: de
+    title: "Zustandsgutachten - Wohnanlage Sonnenhang"
+    pages:
+      - |
+        ZUSTANDSGUTACHTEN
+        Wohnanlage Sonnenhang - Bergweg 12, Wiltz
+        Begehung: 5. März 2026. Synthetischer Bericht für die Evaluierung.
+        Gebäude: Wohnanlage mit drei Geschossen, Baujahr 2001, Mauerwerksbau.
+
+        1. Fassade
+        An der Putzfassade wurden feine Haarrisse mit einer Breite von maximal 0,3 mm
+        festgestellt. Die Risse sind nicht tragwerksrelevant.
+
+        2. Keller
+        Im Keller sind Feuchtigkeitsschäden an der Außenwand sichtbar. Der Chloridgehalt
+        der Kellerdecke liegt mit 0,2 % unter dem kritischen Grenzwert.
+      - |
+        3. Technische Anlagen
+        Die Aufzugsanlage wurde zuletzt im Januar 2025 durch eine zugelassene
+        Überwachungsstelle geprüft. Die nächste Hauptprüfung ist für Januar 2027 geplant.
+
+        4. Maßnahmen
+        - Abdichtung der Kelleraußenwand und Verbesserung der Drainage.
+        - Beobachtung der Haarrisse bei der nächsten Begehung.
+        Geschätzte Kosten: 95 000 EUR netto.
+
+  - id: rapport_sporthal_nl
+    language: nl
+    title: "Inspectierapport - Sporthal De Brug"
+    pages:
+      - |
+        INSPECTIERAPPORT
+        Sporthal De Brug - Brugstraat 8, Vianden
+        Datum inspectie: 2 februari 2026. Synthetisch rapport voor evaluatie.
+        Gebouw: sporthal met stalen spanten en betonvloer, bouwjaar 1979.
+
+        1. Betonvloer
+        In de betonvloer van de sportzaal zijn krimpscheuren aangetroffen met een
+        scheurwijdte van maximaal 1 mm.
+
+        2. Dak
+        De houten gordingen boven de kleedkamers hebben een vochtgehalte van 15 %, wat
+        binnen de norm valt.
+      - |
+        3. Asbest
+        In de plaatmaterialen van de technische ruimte is chrysotiel-asbest aangetroffen.
+        Sanering door een gecertificeerd bedrijf is vereist.
+
+        4. Aanbevelingen
+        - Asbestsanering van de technische ruimte binnen 6 maanden.
+        - Afdichten van de krimpscheuren in de betonvloer.
+        Geraamde kosten: 48 000 EUR exclusief btw.
+
+  - id: survey_offices_en
+    language: en
+    title: "Building survey - Harbour View Offices"
+    pages:
+      - |
+        BUILDING SURVEY REPORT
+        Harbour View Offices - 5 Dock Street, Remich
+        Survey date: 28 March 2026. Synthetic report prepared for evaluation.
+        Building: five-storey reinforced concrete office building built in 1999.
+
+        1. Facade
+        Hairline cracks up to 0.5 mm wide were recorded on the rendered north facade.
+
+        2. Balconies
+        The steel balcony railings show surface corrosion at the welded joints. The
+        concrete balcony slabs are in good condition.
+      - |
+        3. Fire safety and services
+        All fire doors close correctly. The sprinkler system was last inspected in
+        November 2025 and the next inspection is due in November 2026.
+
+        4. Recommendations
+        - Repaint the balcony railings after removing corrosion.
+        - Seal the facade cracks during the next maintenance campaign.
+        Estimated repair cost: 75 000 EUR excluding VAT.

@@ -7,25 +7,13 @@ deterministic and fast without requiring a live LLM API.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 
-from backend.db.database import create_project, get_connection, init_db
+from backend.db.database import create_project
 from backend.rag.chain import run_chat_graph
-
-
-@pytest.fixture()
-def connection(tmp_path: Path):
-    db_path = tmp_path / "chain_quality.sqlite3"
-    conn = get_connection(db_path=db_path)
-    init_db(conn)
-    try:
-        yield conn
-    finally:
-        conn.close()
 
 
 class _FakeAgent:
@@ -117,7 +105,8 @@ CASES: list[dict[str, Any]] = [
 
 
 @pytest.mark.parametrize("case", CASES, ids=[case["question"][:40] for case in CASES])
-def test_routing_and_content(case: dict[str, Any], monkeypatch, connection) -> None:
+def test_routing_and_content(case: dict[str, Any], monkeypatch, tenant_connection, default_tenant) -> None:
+    connection = tenant_connection
     project_id = create_project(connection, name="Quality Suite")
 
     monkeypatch.setattr(
@@ -132,7 +121,7 @@ def test_routing_and_content(case: dict[str, Any], monkeypatch, connection) -> N
             lambda *_args, **_kwargs: fallback_output,
         )
 
-    result = run_chat_graph(connection, project_id, case["question"])
+    result = run_chat_graph(connection, project_id, case["question"], default_tenant)
     assert result["route"] == case["expected_route"]
 
     answer = str(result.get("response", "")).lower()

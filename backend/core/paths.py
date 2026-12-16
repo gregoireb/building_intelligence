@@ -10,8 +10,5 @@ from pathlib import Path
 # If this module moves, update this calculation accordingly.
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = REPO_ROOT / "data"
-_PROJECTS_DIRNAME = "projects"
-_DB_FILENAME = "building_intelligence.sqlite3"
-
-PROJECT_FILES_DIR = DATA_DIR / _PROJECTS_DIRNAME
-DB_PATH = DATA_DIR / _DB_FILENAME
+# Stored files live under settings.STORAGE_ROOT (default DATA_DIR), see backend/core/storage.py.
+EVAL_DATA_DIR = DATA_DIR / "eval"

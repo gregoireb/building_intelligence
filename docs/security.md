@@ -1,0 +1,283 @@
+# Security
+
+This page summarises the threat model, the controls in place and what is planned. Authentication
+(OIDC / JWT validation) is described in [authentication.md](authentication.md); tenancy and RBAC
+in [ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md) and
+[ADR 0002](adr/0002-role-based-access-control.md). To report a vulnerability, see
+[SECURITY.md](../SECURITY.md).
+
+## Threat model (summary)
+
+**Assets.** Confidential inspection reports and BIM models uploaded by customers, the chunks and
+embeddings derived from them, chat histories, LLM provider API keys, database credentials.
+
+**Actors.**
+
+| Actor | Can reach | Main concerns |
+|-------|-----------|---------------|
+| Anonymous internet client | `/health`, `/.well-known/jwks.json`, the SPA, the pre-login `/api/v1/auth/*` routes, any other `/api/v1` route (401 without a token) | With OIDC only, credential stuffing is the IdP's concern. With local accounts: credential stuffing, password spraying and account enumeration on `/api/v1/auth/login` and the reset flow (see [Local accounts](#local-accounts)); DoS through large bodies or expensive chat calls; probing for stack traces. |
+| Authenticated user | Every `/api/v1` route | Uploading malicious files (path traversal, polyglots, oversized files); burning LLM budget; reading other tenants' data (prevented by tenancy + RLS); acting beyond their role inside their tenant (prevented by RBAC, ADR 0002). |
+| Malicious document content | The LLM agent through retrieved chunks | Prompt injection steering agent tools (owned by the tenancy work, ADR 0001). |
+| Browser-side attacker (XSS, clickjacking, malicious site) | The SPA and the API from another origin | Token theft from `sessionStorage`, framing, cross-origin calls. |
+
+**Trust boundaries.** Browser ↔ API (bearer JWT over HTTPS), API ↔ identity provider (JWKS over
+HTTPS), API ↔ PostgreSQL, API ↔ LLM provider, uploaded files ↔ parsers (PyMuPDF, ifcopenshell,
+Tesseract).
+
+OWASP API Security Top 10 (2023) status:
+
+| Risk | Status |
+|------|--------|
+| API1 Broken object level authorization | **Across tenants: mitigated** (tenant resolved from the token, PostgreSQL RLS forced on every tenant table, tenant-scoped storage, cross-tenant API test suite; see [Tenant isolation](#tenant-isolation)). **Within a tenant: mitigated** (project roles: users only see projects they are members of, `404` otherwise; `:own` checks on file deletion; per-user chat threads; see [Role-based access control](#role-based-access-control)). Project membership is enforced in the API layer, not yet by RLS (ADR 0002 "Optional hardening"). |
+| API2 Broken authentication | OIDC JWT validation (signature, `iss`, `aud`, `exp`); exact issuer allow-list when local accounts issue their own tokens (per-issuer keys and algorithms); local accounts: argon2id, lockout, rate limits, generic errors, rotating refresh tokens with reuse detection, server-side session revocation; startup guard refuses `AUTH_ENABLED=false` in staging/prod. MFA is not implemented yet. |
+| API3 Broken object property level authorization | Response models are explicit Pydantic schemas; raw token claims are never serialised. |
+| API4 Unrestricted resource consumption | Body size caps, upload size cap, chat timeout, input length limits, per-user rate limits on chat and uploads. List endpoints are not paginated yet. |
+| API5 Broken function level authorization | **Mitigated**: every `/api/v1` route declares one permission from the matrix in `backend/core/rbac.py`; a test fails on any unguarded route and a role x endpoint test checks every route for the seven roles; `AUTH_ENFORCEMENT=enforce` is required in staging/prod. Denials and writes are recorded in an append-only audit log. |
+| API6 Unrestricted access to sensitive business flows | Chat (LLM cost) and uploads are rate limited. |
+| API7 SSRF | No user-controlled URLs: Geoportail and OIDC endpoints come from settings. |
+| API8 Security misconfiguration | Security headers, strict CORS, API docs off in prod, generic errors, startup guard, no `Server` header. |
+| API9 Improper inventory management | Single versioned prefix `/api/v1`; docs disabled in prod. |
+| API10 Unsafe consumption of APIs | Geoportail responses are parsed defensively; LLM output is rendered as text by React (no HTML injection). |
+
+## What is in place
+
+### Startup guard (`backend/core/startup_checks.py`)
+
+`ENVIRONMENT` is `dev` (default), `test`, `staging` or `prod`. In `staging` and `prod` the backend
+refuses to start when:
+
+- `AUTH_ENABLED` is false;
+- the `DATABASE_URL` password is a known default (`building`, `postgres`, `password`, ...) or shorter
+  than 12 characters;
+- `CORS_ORIGINS` contains `*` or a localhost origin;
+- `OIDC_ISSUER_URL` is not `https`;
+- with `LOCAL_AUTH_ENABLED`: no signing key file/secret (ephemeral key), `LOCAL_AUTH_ISSUER` not
+  `https`, `LOCAL_AUTH_REFRESH_COOKIE_SECURE=false`, access tokens longer than 15 minutes, a
+  minimum password length under 12, or neither lockout nor rate limits. An unreadable or
+  unsupported signing key stops startup in every environment. `LOCAL_AUTH_NOTIFIER=console` is
+  only a warning (it writes one-time links to the server output).
+
+In `dev`/`test` the same problems are logged as warnings. A missing `HSTS_ENABLED` is only a warning
+in prod (the TLS proxy may already send the header). The error message names the setting, never
+the secret value.
+
+### HTTP security middleware (`backend/api/middleware.py`)
+
+Every API response carries:
+
+| Header | Value |
+|--------|-------|
+| `Content-Security-Policy` | `default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` (a relaxed policy for `/docs` and `/redoc`, which load Swagger UI / ReDoc from jsDelivr) |
+| `X-Content-Type-Options` | `nosniff` |
+| `X-Frame-Options` | `DENY` |
+| `Referrer-Policy` | `no-referrer` |
+| `Cross-Origin-Opener-Policy` | `same-origin` |
+| `Permissions-Policy` | camera, microphone, geolocation, payment, usb disabled |
+| `Cache-Control` | `no-store` on `/api/*` |
+| `Strict-Transport-Security` | when `HSTS_ENABLED=true` (`HSTS_MAX_AGE_SECONDS`, `HSTS_INCLUDE_SUBDOMAINS`) |
+| `X-Request-ID` | echoed when the client sends a safe value (8-64 of `[A-Za-z0-9._-]`), generated otherwise |
+
+The same middleware:
+
+- **caps request bodies**: `MAX_REQUEST_BODY_BYTES` (1 MiB) for JSON, `MAX_UPLOAD_SIZE_MB` (+64 KiB
+  multipart overhead) for `POST /api/v1/projects/{id}/files`. A larger `Content-Length` is refused
+  with `413` before the route runs; chunked bodies are counted while streaming.
+- **hides internal errors**: an unhandled exception returns
+  `500 {"detail": "Internal server error.", "request_id": "..."}`; the stack trace is logged
+  server-side with the same request id. No SQL, paths or exception text reach the client.
+
+### CORS
+
+Settings-driven (`CORS_ORIGINS`, `CORS_ALLOW_METHODS`, `CORS_ALLOW_HEADERS`,
+`CORS_EXPOSE_HEADERS`, `CORS_MAX_AGE_SECONDS`). The SPA authenticates with an `Authorization`
+header, not cookies, so `CORS_ALLOW_CREDENTIALS` defaults to `false`; `*` combined with credentials
+is rejected at settings load in every environment. Only `GET, POST, PATCH, DELETE, OPTIONS` and the
+`Authorization, Content-Type, X-Request-ID, X-Tenant, X-Requested-With` headers are allowed.
+Exception, with `LOCAL_AUTH_ENABLED` only: `/api/v1/auth/*` allows credentials (the HttpOnly
+refresh cookie) for the same explicit origins (`ScopedCORSMiddleware`); `*` is then refused.
+
+### Uploads (`backend/core/storage.py`, `backend/api/routes/files.py`)
+
+- **Extension allow-list** `ALLOWED_UPLOAD_EXTENSIONS` (default `.pdf,.ifc`), else `415`.
+- **Content sniffing**: `.pdf` must contain `%PDF-` in its first 1 KiB, `.ifc` must start with
+  `ISO-10303-21`; a mismatch (renamed executable, HTML polyglot, PDF renamed `.ifc`) is `415`.
+  Empty files are `400`.
+- **Size cap** `MAX_UPLOAD_SIZE_MB` enforced twice: by the middleware on the raw body, and while
+  copying the file (`413`).
+- **Streaming**: the file is copied in `UPLOAD_CHUNK_SIZE_BYTES` chunks to a temporary
+  `.upload-<uuid>.part` file in the project directory, then atomically renamed once its database
+  row exists; it is never held in memory, and nothing is left on disk after a rejection.
+- **Filename sanitisation**: only the last path segment is kept (`/` and `\` separators), control
+  characters are removed, characters outside letters/digits/`._-() ` become `_`, leading dots are
+  stripped (no hidden files, no `..`), length is capped (`MAX_FILENAME_LENGTH`). The stored name
+  is `<file id>_<name>`, so two uploads never collide and nothing is overwritten (the final
+  rename refuses an existing target).
+- **Path confinement**: see [Tenant isolation](#tenant-isolation).
+
+### Tenant isolation
+
+[ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md); details in
+[database.md](database.md#tenancy) and [authentication.md](authentication.md#tenants).
+
+- **Tenant from the token**: issuer + tenant claim mapped in `tenant_identities`; `X-Tenant` can
+  only choose among tenants the token asserts; unknown or suspended tenant → `403`. Dev mode is
+  refused outside `ENVIRONMENT=dev`/`test`.
+- **Database**: every tenant-owned table has `FORCE ROW LEVEL SECURITY` with a `USING` + `WITH
+  CHECK` policy on `app.tenant_id`, set transaction-locally by `tenant_tx`. Without a tenant,
+  queries return nothing and writes fail. The runtime role is `NOSUPERUSER NOBYPASSRLS`, owns no
+  table and cannot write the tenant registry (startup guard). Composite foreign keys keep children
+  attached to a parent of the same tenant.
+- **Agent tools** are built per request with the server-side `TenantContext` and project id and run
+  in read-only tenant transactions: a prompt-injected question cannot reach another tenant even if
+  it names its project id.
+- **Files**: `<STORAGE_ROOT>/tenants/<tenant uuid>/projects/<project id>/files/<file id>_<name>`.
+  Keys are validated (tenant prefix, no `.`/`..`/empty segments, no backslash or NUL), resolved
+  (symlinks included) and must stay inside the tenant's directory; tenant ids must be UUIDs and
+  project ids numeric. A `CHECK` constraint binds `files.storage_key` to the row's tenant and project.
+- **Tests**: `tests/integration/test_row_level_security.py` (catalog: every table except the
+  shared allow-list has forced RLS with both clauses; fail-closed; cross-tenant INSERT/UPDATE
+  rejected), `tests/integration/test_tenant_isolation_api.py` (every project route enumerated
+  from `app.routes`, called by tenant A with tenant B's ids → `404`, a canary string never
+  appears, B's data intact; agent tools and the grounded fallback with B's project id),
+  `tests/integration/test_tenant_resolution.py`, `tests/integration/test_vector_search_recall.py`.
+
+### Role-based access control
+
+[ADR 0002](adr/0002-role-based-access-control.md); roles, IdP mappings and the bootstrap of the
+first admin in [authentication.md](authentication.md#roles-and-permissions).
+
+- **Matrix as code**: `backend/core/rbac.py` (tenant roles `tenant_admin`, `auditor`, `member`;
+  project roles `project_manager`, `inspector`, `reviewer`, `viewer`; `<module>.<action>`
+  permissions, `:own` grants). The same matrix drives enforcement, the agent tool filter,
+  `GET /api/v1/me/access` and the tests.
+- **Enforcement** (`backend/api/authorization.py`): each route depends on exactly one of
+  `require_identity` (`/me` only), `require_tenant_member`, `require_permission(...)`,
+  `require_project_permission(...)`. `404` when the project is missing or not visible to the
+  caller (no existence leak), `403` when visible but not permitted, `403` for a disabled member.
+  `AUTH_ENFORCEMENT`: `enforce` (default; required in staging/prod by the startup guard), `log`
+  (denials logged and audited but allowed: rollout aid), `off` (no permission checks; tenant
+  isolation unaffected).
+- **Agent tools** are filtered by the caller's permissions (`chat.ask`, `carbon.read`).
+- **Separation of duties**: `verification.approve` / `verification.reject` come only from the
+  `reviewer` project role (never from `tenant_admin`), and `ProjectAccess.require_sign_off`
+  refuses sign-off on work the reviewer authored, in every enforcement mode. The verification
+  module must call it.
+- **Last admin guard**: demoting, disabling or removing the last active tenant admin answers `409`.
+- **Audit log** (`audit_events`, migration `core/0007`): writes (projects, files, members, roles,
+  role mappings, chat clear/export) in the same transaction as the write, and every denial.
+  Append-only: the runtime role has `INSERT`/`SELECT` only (checked at startup) and a trigger
+  refuses `UPDATE`/`DELETE`/`TRUNCATE` for every role. Read with
+  `GET /api/v1/admin/audit-events` (`audit.read`: tenant admins, auditors).
+- **Tests**: `tests/unit/test_rbac.py` (matrix snapshot of the ADR table, invariants, sign-off),
+  `tests/integration/test_rbac_api.py` (no unguarded route, role x endpoint matrix, membership
+  filtering, per-user chat, admin API, audit), `tests/integration/test_rbac_auth_context.py`
+  (IdP mappings, dev roles, disabled members, enforcement modes, CLI bootstrap).
+
+### Local accounts
+
+Details and API contract: [authentication.md](authentication.md#local-accounts).
+
+- **Passwords**: argon2id (RFC 9106 parameters, rehash on change), 12-128 characters, common
+  passwords and the email refused, optional breached-password check (k-anonymity). The runtime
+  database role cannot read the credential tables: one user's hash at a time through
+  `SECURITY DEFINER` functions (startup-checked grants).
+- **Login**: one generic `401` for every failure, one argon2 verification even for unknown emails
+  and locked accounts, lockout after 5 consecutive failures (15 min), rate limits per IP and per
+  IP + email. Password-reset requests always answer `202` and deliver the link in a background task.
+- **Tokens**: access JWTs signed by the backend (Ed25519 or RSA, `kid` + JWKS, rotation with a
+  verification-key list), `typ: at+jwt`, 10 minutes; exact issuer and algorithm allow-lists per
+  issuer, so OIDC and local tokens cannot be confused. Refresh tokens are opaque, hashed at rest,
+  rotate on every use; reuse revokes the session. Each request with a local token checks that its
+  session is open, so logout, reuse, password change/reset and disabled users take effect at once.
+- **Cookie and CSRF**: refresh cookie `HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth`;
+  `POST /api/v1/auth/*` require `X-Requested-With` and refuse foreign `Origin`s and
+  `Sec-Fetch-Site: cross-site`. SPA and API must be same-site in production.
+- **One-time tokens** (invitations, resets): 256-bit, SHA-256 at rest, single use, expiring,
+  delivered in URL fragments; invitations are tenant-owned under RLS and can only be created by
+  tenant admins (`tenant.manage_users`). Tenant membership of local users comes only from accepted
+  invitations, is re-checked on every request and never provisioned just in time.
+- **Audit**: `auth.*` events and invitation changes in `audit_events`, without secrets (tested).
+- **Tests**: `tests/unit/test_passwords.py`, `tests/unit/test_local_tokens.py` (claims, header and
+  algorithm confusion, wrong issuer/audience/expiry, key rotation and JWKS, both issuers side by
+  side, settings and startup checks), `tests/integration/test_local_auth_api.py` (invitation,
+  login, lockout, generic errors, refresh rotation and reuse, logout, password change and reset,
+  CSRF, CORS scope, rate limits, cross-tenant isolation, audit without secrets, CLI bootstrap),
+  `tests/integration/test_row_level_security.py` (credential tables unreadable by the runtime role).
+
+### Rate limiting (`backend/core/rate_limit.py`, `backend/api/dependencies.py`)
+
+In-process token bucket, applied **after** authentication:
+
+| Endpoint | Setting | Default |
+|----------|---------|---------|
+| `POST /api/v1/projects/{id}/chat` | `RATE_LIMIT_CHAT_PER_MINUTE` | 20 / min |
+| `POST /api/v1/projects/{id}/files` | `RATE_LIMIT_UPLOAD_PER_MINUTE` | 30 / min |
+| every `POST /api/v1/auth/*` (per client IP, before authentication) | `RATE_LIMIT_AUTH_PER_IP_PER_MINUTE` | 30 / min |
+| `POST /api/v1/auth/login`, `/password/reset-request` (per IP + email); `/password/change` (per user) | `RATE_LIMIT_LOGIN_PER_MINUTE` | 5 / min |
+
+The key is the token `sub` when auth is enabled, the client IP otherwise. Excess requests get `429`
+with `Retry-After`. `RATE_LIMIT_ENABLED=false` turns it off (the test suite does). Limits are per
+worker process and reset on restart; behind a reverse proxy, run uvicorn with `--proxy-headers`
+and `FORWARDED_ALLOW_IPS` so the client IP is the real one.
+
+### Timeouts and input bounds
+
+- Chat answers are cut at `CHAT_TIMEOUT_SECONDS` (default 180 s) with `504`; the LLM client also has
+  `LLM_TIMEOUT_SECONDS` and the agent `AGENT_RECURSION_LIMIT`.
+- OIDC discovery/JWKS calls use `OIDC_HTTP_TIMEOUT_SECONDS`, Geoportail calls
+  `GEOPORTAIL_TIMEOUT_SECONDS`, ingestion `PIPELINE_TIMEOUT_SECONDS`.
+- Chat questions are limited to `CHAT_QUESTION_MAX_CHARS` (4000); project name / description /
+  address to 200 / 5000 / 500 characters.
+
+### Logging (`backend/core/log_config.py`)
+
+One root handler, `LOG_FORMAT=text` or `json`. Every line carries the request id. Bearer tokens,
+JWTs, `api_key=` / `password=` / `token=` values and database URL passwords are masked, including in
+stack traces. The access log (`backend.access`) records method, path (no query string), status and
+duration; it does not log user identifiers, bodies or headers.
+
+### Frontend container (`frontend/nginx.conf`)
+
+The nginx config is an envsubst template rendered at container start:
+
+- `Content-Security-Policy`: `default-src 'self'; script-src 'self'` (the Vite build has no inline
+  script), `style-src 'self' 'unsafe-inline'` (React/Recharts inline styles),
+  `connect-src 'self' $CSP_API_ORIGIN $CSP_OIDC_ORIGIN`, `frame-src 'self' $CSP_OIDC_ORIGIN`
+  (silent token renewal), `object-src 'none'`, `frame-ancestors 'none'`.
+- `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy:
+  strict-origin-when-cross-origin`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`.
+- `server_tokens off`, only `GET`/`HEAD`, long cache for hashed `/assets/`, no cache for
+  `index.html`. HSTS is left commented: enable it where TLS terminates.
+
+Set `CSP_API_ORIGIN` (defaults to `http://localhost:${API_PORT}`) and, with login enabled,
+`CSP_OIDC_ORIGIN` (the identity provider **origin**, e.g. `https://login.microsoftonline.com`) in
+`.env` for docker compose.
+
+Downloads that need the bearer token (chat export, cadastre KML) are fetched through the API client
+as blobs, never through plain links.
+
+### Production checklist
+
+1. `ENVIRONMENT=prod`, `AUTH_ENABLED=true` with `OIDC_*` set (and/or `LOCAL_AUTH_ENABLED=true` with
+   a mounted `LOCAL_AUTH_SIGNING_KEY_FILE` and an https `LOCAL_AUTH_ISSUER`), `VITE_AUTH_ENABLED=true`,
+   `AUTH_ENFORCEMENT=enforce` (the default); bootstrap the first tenant admin with
+   `python -m backend.tenants add-member`, an IdP role mapping, or `add-local-user`. With local
+   accounts, serve the SPA and the API on the same site (SameSite=Strict refresh cookie).
+2. Random `POSTGRES_PASSWORD` (12+ characters) in both `POSTGRES_PASSWORD` and `DATABASE_URL`; do
+   not publish the database port.
+3. `CORS_ORIGINS` = the exact SPA origin(s); `CSP_API_ORIGIN` / `CSP_OIDC_ORIGIN` set.
+4. TLS in front of both containers; `HSTS_ENABLED=true` (or HSTS at the proxy).
+5. Keep `.env` out of images and version control; rotate LLM keys if exposed.
+6. Run `npm audit --omit=dev` and `uvx pip-audit` before each release.
+
+## What is planned
+
+| Item | Reference |
+|------|-----------|
+| Hardening of tenant isolation: RLS (or `SECURITY DEFINER` lookups) on the tenant registry, break-glass `bi_ops` role | [ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md) |
+| Project-membership RLS policies (defence in depth behind the API checks); verification module using the sign-off hook | [ADR 0002](adr/0002-role-based-access-control.md) |
+| Local accounts: MFA (TOTP / WebAuthn), email delivery of invitation/reset links, purge of expired refresh/reset tokens, admin session listing/revocation | [authentication.md](authentication.md#limitations-and-follow-ups) |
+| Audit log retention policy and export | ADR 0002 |
+| Per-module enablement so disabled features are unreachable | [ADR 0003](adr/0003-module-registry.md) |
+| Shared rate-limit store (Redis) for multi-instance deployments; pagination on list endpoints | - |
+| Non-root containers, malware scanning of uploads, sandboxed parsing of untrusted files | - |

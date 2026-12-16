@@ -6,9 +6,9 @@ Context file for Claude Code. Read this before touching any file.
 
 ## What this project is
 
-A "Building Intelligence" mini-product built as a take-home challenge for SECO Group (AI & Data Engineer position).
+An open-source (MIT) "Building Intelligence" product for the construction and building inspection domain.
 
-SECO is a technical inspection and engineering bureau active in construction. They inspect buildings, assess risks, and produce huge volumes of technical data (inspection reports, BIM models, measurements) that remain largely underexploited.
+Technical inspection and engineering firms inspect buildings, assess risks, and produce huge volumes of technical data (inspection reports, BIM models, measurements) that remain largely underexploited.
 
 **The product:** an AI-powered assistant that lets an inspector or asset manager query heterogeneous building data (PDFs, IFC/BIM files, open datasets) in natural language and get structured, sourced answers.
 
@@ -25,9 +25,11 @@ building-intelligence/
 ```
 
 **The frontend never touches the database or runs any pipeline logic.**
+
 **The backend exposes everything via REST API (`/api/v1/...`).**
 
-If Streamlit is needed as a fallback UI, it lives in `backend/app_streamlit.py` and imports from the same backend modules — zero duplication.
+**Every `/api/v1` router is protected by the `get_current_user` OIDC dependency (`backend/api/dependencies.py`); see `docs/authentication.md`.**
+
 
 ---
 
@@ -37,9 +39,10 @@ If Streamlit is needed as a fallback UI, it lives in `backend/app_streamlit.py` 
 - **Python:** 3.12
 - **Framework:** FastAPI with Pydantic v2 schemas
 - **Config:** all settings via `backend/core/config.py` using `pydantic-settings`. No hardcoded values anywhere else.
-- **Database:** SQLite (`backend/db/database.py`). Vector search via `sqlite-vec`.
-- **Embeddings:** `sentence-transformers` — model `all-MiniLM-L6-v2` (384 dims)
-- **LLM:** Groq via `groq` SDK. Model: `llama-3.1-8b-instant` (free tier, no credit card required).
+- **Database:** PostgreSQL 17 + pgvector, via `psycopg` 3 (`backend/db/database.py`). Plain SQL with `%s` placeholders, dict rows, autocommit. JSON columns are JSONB.
+- **Schema changes:** add a new migration file `backend/db/migrations/core/NNNN_name.sql` (never edit an applied one: checksums are verified). The API runs as `bi_app` (`DATABASE_URL`, no superuser), migrations as `bi_owner` (`DATABASE_MIGRATION_URL`). See `docs/database.md`.
+- **Embeddings:** `sentence-transformers` — default model `BAAI/bge-m3` (1024 dims, multilingual). Tests use `all-MiniLM-L6-v2`.
+- **LLM:** provider-agnostic factory in `backend/rag/llm.py` (LangChain chat models). Default Mistral `mistral-large-latest`; Anthropic Claude supported via `LLM_PROVIDER=anthropic`.
 - **Agent orchestration:** LangGraph `create_react_agent` with tool-calling (`vector_search`, `sql_query`, `carbon_summary`).
 - **BIM parsing:** `ifcopenshell`
 - **PDF parsing:** `pymupdf` + `pytesseract` fallback for scanned PDFs
@@ -62,6 +65,7 @@ Adding a new source = implementing these 3 methods. Nothing else changes.
 ### API routes
 
 ```
+GET    /api/v1/me
 GET    /api/v1/projects
 POST   /api/v1/projects
 GET    /api/v1/projects/{id}
@@ -74,6 +78,7 @@ DELETE /api/v1/projects/{id}/files/{file_id}
 
 POST   /api/v1/projects/{id}/chat
 GET    /api/v1/projects/{id}/chat
+GET    /api/v1/projects/{id}/chat/export
 DELETE /api/v1/projects/{id}/chat
 
 GET    /api/v1/projects/{id}/carbon
@@ -106,10 +111,10 @@ Future sources (documented, not implemented): IoT/MQTT, BMS logs, Copernicus sat
 
 ## Key domain concepts
 
-- **Chunk:** atomic text unit stored in SQLite, embedded as a vector. Source-agnostic.
+- **Chunk:** atomic text unit stored in PostgreSQL, embedded as a vector. Source-agnostic.
 - **Building:** cross-source anchor. PDFs, IFC files, and API enrichments are linked to a `building_id`.
 - **Carbon report:** per-material embodied carbon estimate (A1-A3 scope) using ICE Database v3 factors. CSRD indicator: ESRS E1-6.
-- **Defect taxonomy:** normalized labels — `fissure`, `corrosion`, `humidite`, `spalling`, `deformation`, `autre`.
+- **Defect taxonomy:** normalized labels — `crack`, `corrosion`, `moisture`, `spalling`, `deformation`, `other`.
 
 ---
 
@@ -133,6 +138,7 @@ One logical unit per commit. No "WIP" or "various fixes" commits.
 - No OpenCV for crack detection — out of scope for MVP
 - No YOLOv8 — out of scope
 - No direct DB access from frontend
+- No SQLite: PostgreSQL + pgvector only
 - No hardcoded API keys anywhere
 - No `pip install` — use `uv add`
 - No single giant commit
@@ -141,16 +147,20 @@ One logical unit per commit. No "WIP" or "various fixes" commits.
 
 ## Running locally
 
-Get a free Groq API key (no credit card) at https://console.groq.com
+Get a Mistral API key at https://console.mistral.ai (or use Anthropic with `LLM_PROVIDER=anthropic`).
 
 ```bash
 cp .env.example .env
-# edit .env and set GROQ_API_KEY
+# edit .env and set MISTRAL_API_KEY
+
+# Database
+docker compose up -d db
 
 # Backend
 cd backend
 uv sync
-uv run uvicorn main:app --reload
+# The app is imported as the `backend` package, so the repo root must be on PYTHONPATH
+PYTHONPATH=.. uv run uvicorn backend.main:app --reload --port 8000
 
 # Frontend
 cd frontend
@@ -171,6 +181,6 @@ docker compose up --build -d
 
 ---
 
-## Deadline
+## Language
 
-Friday 5 June 2026 — GitHub repo (public or private with RaiSECO as collaborator).
+All code, comments, UI strings and documentation are in English.

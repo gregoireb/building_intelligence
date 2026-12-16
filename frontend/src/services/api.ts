@@ -1,22 +1,181 @@
-import axios from 'axios'
+import axios, { AxiosError, isAxiosError, type InternalAxiosRequestConfig } from 'axios'
 
 import type {
+  AuditEvent,
+  AuditEventQuery,
   CadastreSummary,
   CarbonSummary,
   ChatMessage,
   ChatResponse,
+  ChatScope,
+  CurrentUser,
   FileResponse,
+  MeAccess,
   PipelineStatus,
   ProjectCreate,
+  ProjectMember,
+  ProjectMemberCreate,
   ProjectResponse,
+  ProjectRole,
+  RoleMapping,
+  RoleMappingResponse,
+  TenantMember,
+  TenantMemberUpdate,
 } from '../types'
+import { authEnabled, getAccessToken, login, renewToken } from './auth'
+import { getActiveTenant, setActiveTenant } from './tenant'
+
+declare module 'axios' {
+  interface AxiosRequestConfig {
+    /** Do not send the X-Tenant header (used to discover the tenants available to the user). */
+    skipTenant?: boolean
+  }
+}
+
+export const TENANT_HEADER = 'X-Tenant'
+// Detail of the backend's 403 when X-Tenant names a tenant the token does not grant
+// (backend/core/tenant_resolution.py). The stored selection is then stale and is dropped.
+const TENANT_DENIED_DETAIL = 'No access to a tenant with this identity.'
 
 // Base URL comes from Vite env (`VITE_API_URL`) to decouple frontend code from deployment URL.
 // Every HTTP call goes through this module so changing backend host/version is a single-file edit.
-const api = axios.create({
+export const api = axios.create({
   baseURL: import.meta.env.VITE_API_URL ?? 'http://localhost:8000',
   timeout: 30000,
 })
+
+// Attach the OIDC access token (no-op when auth is disabled) and the selected tenant.
+api.interceptors.request.use(async (config) => {
+  const token = await getAccessToken()
+  if (token) {
+    config.headers.Authorization = `Bearer ${token}`
+  }
+  const tenant = config.skipTenant ? null : getActiveTenant()
+  if (tenant) {
+    config.headers.set(TENANT_HEADER, tenant)
+  } else {
+    config.headers.delete(TENANT_HEADER)
+  }
+  return config
+})
+
+type RetriableConfig = InternalAxiosRequestConfig & { _authRetried?: boolean; _tenantRetried?: boolean }
+
+api.interceptors.response.use(undefined, async (error: AxiosError) => {
+  const config = error.config as RetriableConfig | undefined
+  const status = error.response?.status
+  if (!config) {
+    throw error
+  }
+  // Stale tenant selection (tenant removed from the token, or dev mode): forget it and retry once.
+  if (
+    status === 403 &&
+    !config._tenantRetried &&
+    config.headers.has(TENANT_HEADER) &&
+    errorDetail(error) === TENANT_DENIED_DETAIL
+  ) {
+    config._tenantRetried = true
+    setActiveTenant(null)
+    return api.request(config)
+  }
+  // On 401: renew the token once and replay the request; otherwise send the user to sign in.
+  if (!authEnabled || status !== 401) {
+    throw error
+  }
+  if (!config._authRetried) {
+    config._authRetried = true
+    const token = await renewToken()
+    if (token) {
+      config.headers.Authorization = `Bearer ${token}`
+      return api.request(config)
+    }
+  }
+  // TODO(local-accounts): when the local password login lands (branch feat/local-accounts),
+  // route to it here instead of the OIDC redirect when the session is a local one.
+  await login()
+  throw error
+})
+
+function errorDetail(error: unknown): unknown {
+  return isAxiosError(error) ? error.response?.data?.detail : undefined
+}
+
+export async function getCurrentUser(): Promise<CurrentUser> {
+  const { data } = await api.get<CurrentUser>('/api/v1/me')
+  return data
+}
+
+/** Tenant role and permissions of the caller in the active tenant (input for `can()`). */
+export async function getMyAccess(): Promise<MeAccess> {
+  const { data } = await api.get<MeAccess>('/api/v1/me/access')
+  return data
+}
+
+/**
+ * Slugs of the tenants the caller may select (several only when the token asserts several).
+ * Asks the backend without X-Tenant: it answers with the single tenant, or 400
+ * `tenant_selection_required` listing the candidates.
+ */
+export async function getAvailableTenants(): Promise<string[]> {
+  try {
+    const { data } = await api.get<MeAccess>('/api/v1/me/access', { skipTenant: true })
+    return [data.tenant.slug]
+  } catch (error) {
+    const tenants = getTenantSelection(error)
+    if (tenants) return tenants
+    throw error
+  }
+}
+
+/** Tenants to choose from when the backend answered 400 `tenant_selection_required`, else null. */
+export function getTenantSelection(error: unknown): string[] | null {
+  if (!isAxiosError(error) || error.response?.status !== 400) return null
+  const detail = errorDetail(error) as { error?: unknown; tenants?: unknown } | undefined
+  if (detail && typeof detail === 'object' && detail.error === 'tenant_selection_required') {
+    return Array.isArray(detail.tenants) ? detail.tenants.map(String) : []
+  }
+  return null
+}
+
+/** True when the backend answered 404 (e.g. unknown project id). */
+export function isNotFoundError(error: unknown): boolean {
+  return isAxiosError(error) && error.response?.status === 404
+}
+
+/** True when the backend answered 403 (permission denied or disabled membership). */
+export function isForbiddenError(error: unknown): boolean {
+  return isAxiosError(error) && error.response?.status === 403
+}
+
+/** True when the backend answered 409 (conflict, e.g. the last tenant admin). */
+export function isConflictError(error: unknown): boolean {
+  return isAxiosError(error) && error.response?.status === 409
+}
+
+export const PERMISSION_DENIED_MESSAGE = "You don't have permission to do this."
+
+/** Turn any request error into a short message suitable for the UI. */
+export function getErrorMessage(error: unknown, fallback = 'Something went wrong. Please retry.'): string {
+  if (isAxiosError(error)) {
+    const detail = errorDetail(error)
+    if (error.response?.status === 403 && (typeof detail !== 'string' || detail.startsWith('Permission denied'))) {
+      return PERMISSION_DENIED_MESSAGE
+    }
+    if (typeof detail === 'string' && detail.trim()) {
+      return detail
+    }
+    if (detail && typeof detail === 'object' && typeof (detail as { message?: unknown }).message === 'string') {
+      return (detail as { message: string }).message
+    }
+    if (error.code === 'ECONNABORTED') {
+      return 'The server took too long to respond. Please retry.'
+    }
+    if (!error.response) {
+      return 'Cannot reach the server. Check your connection and retry.'
+    }
+  }
+  return fallback
+}
 
 export async function getProjects(): Promise<ProjectResponse[]> {
   const { data } = await api.get<ProjectResponse[]>('/api/v1/projects')
@@ -63,8 +222,10 @@ export async function sendMessage(projectId: number, question: string): Promise<
   return data
 }
 
-export async function getChatHistory(projectId: number): Promise<ChatMessage[]> {
-  const { data } = await api.get<ChatMessage[]>(`/api/v1/projects/${projectId}/chat`)
+export async function getChatHistory(projectId: number, scope?: ChatScope): Promise<ChatMessage[]> {
+  const { data } = await api.get<ChatMessage[]>(`/api/v1/projects/${projectId}/chat`, {
+    params: scope ? { scope } : undefined,
+  })
   return data
 }
 
@@ -72,17 +233,98 @@ export async function clearChat(projectId: number): Promise<void> {
   await api.delete(`/api/v1/projects/${projectId}/chat`)
 }
 
+// JSON export of the conversation; carries machine-readable AI-generated content markers.
+// Fetched through the client (not a plain link) so the bearer token is sent.
+export async function getChatExport(projectId: number, scope?: ChatScope): Promise<Blob> {
+  const { data } = await api.get<Blob>(`/api/v1/projects/${projectId}/chat/export`, {
+    responseType: 'blob',
+    params: scope ? { scope } : undefined,
+  })
+  return data
+}
+
 export async function getCadastreSummary(projectId: number): Promise<CadastreSummary> {
   const { data } = await api.get<CadastreSummary>(`/api/v1/projects/${projectId}/cadastre`)
   return data
 }
 
-export function getCadastreKmlUrl(projectId: number): string {
-  const baseUrl = String(api.defaults.baseURL ?? 'http://localhost:8000').replace(/\/$/, '')
-  return `${baseUrl}/api/v1/projects/${projectId}/cadastre/kml`
+// Fetched through the client (not a plain link) so the bearer token is sent.
+export async function getCadastreKml(projectId: number): Promise<Blob> {
+  const { data } = await api.get<Blob>(`/api/v1/projects/${projectId}/cadastre/kml`, {
+    responseType: 'blob',
+  })
+  return data
 }
 
 export async function getCarbonSummary(projectId: number): Promise<CarbonSummary> {
   const { data } = await api.get<CarbonSummary>(`/api/v1/projects/${projectId}/carbon`)
+  return data
+}
+
+// --------------------------------------------------------------------------- project members
+
+export async function getProjectMembers(projectId: number): Promise<ProjectMember[]> {
+  const { data } = await api.get<ProjectMember[]>(`/api/v1/projects/${projectId}/members`)
+  return data
+}
+
+export async function addProjectMember(projectId: number, payload: ProjectMemberCreate): Promise<ProjectMember> {
+  const { data } = await api.post<ProjectMember>(`/api/v1/projects/${projectId}/members`, payload)
+  return data
+}
+
+export async function updateProjectMember(
+  projectId: number,
+  userId: string,
+  projectRole: ProjectRole,
+): Promise<ProjectMember> {
+  const { data } = await api.patch<ProjectMember>(
+    `/api/v1/projects/${projectId}/members/${encodeURIComponent(userId)}`,
+    { project_role: projectRole },
+  )
+  return data
+}
+
+export async function removeProjectMember(projectId: number, userId: string): Promise<void> {
+  await api.delete(`/api/v1/projects/${projectId}/members/${encodeURIComponent(userId)}`)
+}
+
+// --------------------------------------------------------------------------- tenant administration
+
+export async function getTenantUsers(): Promise<TenantMember[]> {
+  const { data } = await api.get<TenantMember[]>('/api/v1/admin/users')
+  return data
+}
+
+export async function updateTenantUser(userId: string, payload: TenantMemberUpdate): Promise<TenantMember> {
+  const { data } = await api.patch<TenantMember>(`/api/v1/admin/users/${encodeURIComponent(userId)}`, payload)
+  return data
+}
+
+export async function removeTenantUser(userId: string): Promise<void> {
+  await api.delete(`/api/v1/admin/users/${encodeURIComponent(userId)}`)
+}
+
+export async function getRoleMappings(): Promise<RoleMappingResponse[]> {
+  const { data } = await api.get<RoleMappingResponse[]>('/api/v1/admin/role-mappings')
+  return data
+}
+
+export async function saveRoleMapping(payload: RoleMapping): Promise<RoleMappingResponse> {
+  const { data } = await api.post<RoleMappingResponse>('/api/v1/admin/role-mappings', payload)
+  return data
+}
+
+export async function deleteRoleMapping(idpValue: string): Promise<void> {
+  await api.delete('/api/v1/admin/role-mappings', { params: { idp_value: idpValue } })
+}
+
+export const AUDIT_PAGE_SIZE = 50
+
+export async function getAuditEvents(query: AuditEventQuery = {}): Promise<AuditEvent[]> {
+  const params = Object.fromEntries(
+    Object.entries({ limit: AUDIT_PAGE_SIZE, ...query }).filter(([, value]) => value !== undefined && value !== ''),
+  )
+  const { data } = await api.get<AuditEvent[]>('/api/v1/admin/audit-events', { params })
   return data
 }

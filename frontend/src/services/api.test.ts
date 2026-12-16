@@ -1,0 +1,113 @@
+import { AxiosError, AxiosHeaders, type AxiosAdapter, type InternalAxiosRequestConfig } from 'axios'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import {
+  api,
+  getAvailableTenants,
+  getErrorMessage,
+  getProjects,
+  getTenantSelection,
+  PERMISSION_DENIED_MESSAGE,
+  TENANT_HEADER,
+} from './api'
+import { getActiveTenant, setActiveTenant } from './tenant'
+
+type Handler = (config: InternalAxiosRequestConfig) => { status: number; data: unknown }
+
+let seen: InternalAxiosRequestConfig[] = []
+const originalAdapter = api.defaults.adapter
+
+function respondWith(handler: Handler): void {
+  const adapter: AxiosAdapter = async (config) => {
+    seen.push(config)
+    const { status, data } = handler(config)
+    const response = { status, data, statusText: String(status), headers: {}, config }
+    if (status >= 400) {
+      throw new AxiosError(`HTTP ${status}`, String(status), config, null, response)
+    }
+    return response
+  }
+  api.defaults.adapter = adapter
+}
+
+function tenantHeader(config: InternalAxiosRequestConfig): string | undefined {
+  const value = AxiosHeaders.from(config.headers).get(TENANT_HEADER)
+  return typeof value === 'string' ? value : undefined
+}
+
+function httpError(status: number, detail: unknown): AxiosError {
+  const config = { headers: new AxiosHeaders() } as InternalAxiosRequestConfig
+  return new AxiosError('x', String(status), config, null, {
+    status,
+    data: { detail },
+    statusText: '',
+    headers: {},
+    config,
+  })
+}
+
+beforeEach(() => {
+  seen = []
+})
+
+afterEach(() => {
+  api.defaults.adapter = originalAdapter
+  vi.restoreAllMocks()
+})
+
+describe('X-Tenant header', () => {
+  it('is not sent until a tenant is selected', async () => {
+    respondWith(() => ({ status: 200, data: [] }))
+    await getProjects()
+    expect(tenantHeader(seen[0])).toBeUndefined()
+  })
+
+  it('carries the selected tenant on every request', async () => {
+    respondWith(() => ({ status: 200, data: [] }))
+    setActiveTenant('acme')
+    await getProjects()
+    await getProjects()
+    expect(seen.map(tenantHeader)).toEqual(['acme', 'acme'])
+  })
+
+  it('drops a stale selection and retries once without it', async () => {
+    setActiveTenant('gone')
+    respondWith((config) =>
+      tenantHeader(config)
+        ? { status: 403, data: { detail: 'No access to a tenant with this identity.' } }
+        : { status: 200, data: [{ id: 1 }] },
+    )
+    await expect(getProjects()).resolves.toEqual([{ id: 1 }])
+    expect(seen.map(tenantHeader)).toEqual(['gone', undefined])
+    expect(getActiveTenant()).toBeNull()
+  })
+
+  it('discovers the available tenants without the header', async () => {
+    setActiveTenant('acme')
+    respondWith(() => ({
+      status: 400,
+      data: { detail: { error: 'tenant_selection_required', message: 'pick', tenants: ['acme', 'globex'] } },
+    }))
+    await expect(getAvailableTenants()).resolves.toEqual(['acme', 'globex'])
+    expect(tenantHeader(seen[0])).toBeUndefined()
+    expect(getActiveTenant()).toBe('acme')
+  })
+})
+
+describe('error helpers', () => {
+  it('reads the tenant list of a tenant_selection_required answer', () => {
+    expect(getTenantSelection(httpError(400, { error: 'tenant_selection_required', tenants: ['a', 'b'] }))).toEqual(['a', 'b'])
+    expect(getTenantSelection(httpError(400, 'bad request'))).toBeNull()
+    expect(getTenantSelection(httpError(403, 'nope'))).toBeNull()
+  })
+
+  it('turns permission denials into a plain sentence and keeps other 403 reasons', () => {
+    expect(getErrorMessage(httpError(403, 'Permission denied: files.upload.'))).toBe(PERMISSION_DENIED_MESSAGE)
+    expect(getErrorMessage(httpError(403, 'Your access to this tenant is disabled.'))).toBe(
+      'Your access to this tenant is disabled.',
+    )
+    expect(getErrorMessage(httpError(409, 'The tenant must keep at least one active tenant admin.'))).toBe(
+      'The tenant must keep at least one active tenant admin.',
+    )
+  })
+})

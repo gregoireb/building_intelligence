@@ -1,4 +1,7 @@
-import { deleteFile } from '../../services/api'
+import { useState } from 'react'
+
+import { useCan } from '../../hooks/useAccess'
+import { deleteFile, getErrorMessage } from '../../services/api'
 import type { FileResponse, PipelineStatus } from '../../types'
 
 interface FileListProps {
@@ -22,6 +25,9 @@ function badgeClass(status: string): string {
 }
 
 export function FileList({ projectId, files, statuses, onDeleted }: FileListProps): JSX.Element {
+  const can = useCan()
+  const [deleteError, setDeleteError] = useState('')
+
   if (!files.length) {
     return (
       <div className="panel p-4">
@@ -30,13 +36,24 @@ export function FileList({ projectId, files, statuses, onDeleted }: FileListProp
     )
   }
 
-  async function handleDelete(fileId: number): Promise<void> {
-    await deleteFile(projectId, fileId)
-    onDeleted()
+  async function handleDelete(fileId: number, filename: string): Promise<void> {
+    if (!window.confirm(`Delete ${filename}? Its extracted content is removed from the assistant.`)) return
+    setDeleteError('')
+    try {
+      await deleteFile(projectId, fileId)
+      onDeleted()
+    } catch (error) {
+      setDeleteError(`Unable to delete ${filename}. ${getErrorMessage(error)}`)
+    }
   }
 
   return (
-    <div className="panel overflow-hidden">
+    <div className="panel overflow-x-auto">
+      {deleteError && (
+        <p role="alert" className="px-4 pt-3 text-sm font-medium text-red-600">
+          {deleteError}
+        </p>
+      )}
       <table className="min-w-full divide-y divide-slate-200">
         <thead className="bg-slate-50">
           <tr className="text-left text-xs uppercase tracking-wide text-slate-500">
@@ -45,7 +62,9 @@ export function FileList({ projectId, files, statuses, onDeleted }: FileListProp
             <th className="px-4 py-3">Status</th>
             <th className="px-4 py-3">Date</th>
             <th className="px-4 py-3">Chunks</th>
-            <th className="px-4 py-3" />
+            <th className="px-4 py-3">
+              <span className="sr-only">Actions</span>
+            </th>
           </tr>
         </thead>
         <tbody className="divide-y divide-slate-100 bg-white text-sm text-slate-700">
@@ -65,15 +84,19 @@ export function FileList({ projectId, files, statuses, onDeleted }: FileListProp
                 <td className="px-4 py-3">{new Date(file.created_at).toLocaleString()}</td>
                 <td className="px-4 py-3">{chunkCount}</td>
                 <td className="px-4 py-3 text-right">
-                  <button
-                    type="button"
-                    className="rounded-md border border-slate-200 px-2 py-1 text-xs font-semibold text-slate-600 hover:border-red-200 hover:text-red-700"
-                    onClick={() => {
-                      void handleDelete(file.id)
-                    }}
-                  >
-                    Delete
-                  </button>
+                  {/* Inspectors hold files.delete:own: only files they uploaded. */}
+                  {can('files.delete', { projectId, ownerId: file.uploaded_by ?? null }) && (
+                    <button
+                      type="button"
+                      className="rounded-md border border-slate-200 px-2 py-1 text-xs font-semibold text-slate-600 hover:border-red-200 hover:text-red-700"
+                      onClick={() => {
+                        void handleDelete(file.id, file.filename)
+                      }}
+                      aria-label={`Delete ${file.filename}`}
+                    >
+                      Delete
+                    </button>
+                  )}
                 </td>
               </tr>
             )

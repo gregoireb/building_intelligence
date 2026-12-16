@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 
-import { getCadastreKmlUrl, getCadastreSummary } from '../../services/api'
+import { getCadastreKml, getCadastreSummary } from '../../services/api'
 import type { CadastreSummary } from '../../types'
 
 interface CadastrePanelProps {
@@ -11,7 +11,7 @@ function formatSurface(value: number | null | undefined): string {
   if (typeof value !== 'number' || Number.isNaN(value)) {
     return 'Unknown'
   }
-  return `${value.toFixed(2)} m2`
+  return `${value.toFixed(2)} m²`
 }
 
 function formatCoordinates(summary: CadastreSummary | undefined): string {
@@ -20,21 +20,21 @@ function formatCoordinates(summary: CadastreSummary | undefined): string {
   if (typeof lat !== 'number' || typeof lon !== 'number') {
     return 'Unknown'
   }
-  return `${lat.toFixed(9)}, ${lon.toFixed(9)}`
+  return `${lat.toFixed(6)}, ${lon.toFixed(6)}`
 }
 
 function formatStatusLabel(status: string): string {
   switch (status) {
     case 'available':
-      return 'Disponible'
+      return 'Available'
     case 'pending':
-      return 'En cours'
+      return 'Pending'
     case 'failed':
-      return 'Echec'
+      return 'Failed'
     case 'unavailable':
-      return 'Sans donnees'
+      return 'No data'
     default:
-      return 'Non lance'
+      return 'Not started'
   }
 }
 
@@ -107,7 +107,16 @@ export function CadastrePanel({ projectId }: CadastrePanelProps): JSX.Element {
 
   const summary = cadastreQuery.data
   const isAvailable = summary.status === 'available'
-  const kmlUrl = getCadastreKmlUrl(projectId)
+
+  const downloadKml = async (): Promise<void> => {
+    const blob = await getCadastreKml(projectId)
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `${summary.cadastral_reference || `project-${projectId}`}.kml`
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 0)
+  }
 
   return (
     <section className="space-y-4">
@@ -116,7 +125,7 @@ export function CadastrePanel({ projectId }: CadastrePanelProps): JSX.Element {
           <div className="space-y-1">
             <h3 className="text-lg font-semibold text-ink">Cadastre</h3>
             <p className="text-sm text-slate-600">
-              Donnees enrichies depuis <span className="font-medium text-slate-700">{summary.source}</span>.
+              Enriched from <span className="font-medium text-slate-700">{summary.source}</span>.
             </p>
           </div>
           <span className={`inline-flex w-fit rounded-full px-3 py-1 text-xs font-semibold ${statusClasses(summary.status)}`}>
@@ -132,7 +141,7 @@ export function CadastrePanel({ projectId }: CadastrePanelProps): JSX.Element {
 
         {!isAvailable && !summary.error_message && (
           <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-600">
-            Les informations cadastrales ne sont pas encore disponibles pour ce projet.
+            Cadastral information is not available for this project yet.
           </div>
         )}
       </div>
@@ -140,35 +149,36 @@ export function CadastrePanel({ projectId }: CadastrePanelProps): JSX.Element {
       {isAvailable && (
         <>
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-            <InfoCard label="Adresse normalisee" value={summary.normalized_address ?? 'Unknown'} />
-            <InfoCard label="Reference cadastrale" value={summary.cadastral_reference ?? 'Unknown'} />
-            <InfoCard label="Coordonnees" value={formatCoordinates(summary)} />
-            <InfoCard label="Surface parcelle" value={formatSurface(summary.surface_m2)} />
-            <InfoCard label="Libelle parcelle" value={summary.parcel_label ?? 'Unknown'} />
-            <InfoCard label="Polygone" value={summary.has_parcel_geometry ? countVertices(summary) : 'Unavailable'} />
+            <InfoCard label="Normalized address" value={summary.normalized_address ?? 'Unknown'} />
+            <InfoCard label="Cadastral reference" value={summary.cadastral_reference ?? 'Unknown'} />
+            <InfoCard label="Coordinates" value={formatCoordinates(summary)} />
+            <InfoCard label="Parcel area" value={formatSurface(summary.surface_m2)} />
+            <InfoCard label="Parcel label" value={summary.parcel_label ?? 'Unknown'} />
+            <InfoCard label="Polygon" value={summary.has_parcel_geometry ? countVertices(summary) : 'Unavailable'} />
           </div>
 
           {summary.has_parcel_geometry && (
             <div className="panel p-5">
               <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
                 <div>
-                  <h4 className="text-sm font-semibold text-ink">Export parcelle</h4>
+                  <h4 className="text-sm font-semibold text-ink">Parcel export</h4>
                   <p className="mt-1 text-sm text-slate-600">
-                    Le polygone cadastral est disponible en GeoJSON ci-dessous et en KML pour Google Earth.
+                    The cadastral polygon is available as GeoJSON below and as KML for Google Earth.
                   </p>
                 </div>
-                <a
-                  href={kmlUrl}
+                <button
+                  type="button"
+                  onClick={() => void downloadKml()}
                   className="inline-flex w-fit items-center rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-white"
                 >
                   Download KML
-                </a>
+                </button>
               </div>
 
               {summary.parcel_geometry && (
                 <details className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4">
                   <summary className="cursor-pointer text-sm font-semibold text-slate-700">
-                    Voir le polygone GeoJSON
+                    Show GeoJSON polygon
                   </summary>
                   <pre className="mt-3 overflow-x-auto rounded-lg bg-slate-900 p-4 text-xs text-slate-100">
                     {JSON.stringify(summary.parcel_geometry, null, 2)}

@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
+DEFAULT_EMBEDDING_MODEL = "BAAI/bge-m3"
 
+# Known sentence-transformers models and their output dimension.
+# bge-m3 is the default: multilingual (FR/DE/EN reports are common), strong retrieval quality.
 _EMBEDDING_MODEL_DIMS: dict[str, int] = {
+    "bge-m3": 1024,
+    "multilingual-e5-large": 1024,
+    "multilingual-e5-base": 768,
+    "paraphrase-multilingual-mpnet-base-v2": 768,
     "all-MiniLM-L6-v2": 384,
-    "sentence-transformers/all-MiniLM-L6-v2": 384,
 }
 
 

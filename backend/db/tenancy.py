@@ -1,0 +1,269 @@
+"""Tenant context and tenant-scoped transactions (ADR 0001).
+
+Every access to tenant-owned tables runs inside `tenant_tx`: one short, explicit transaction
+that sets `app.tenant_id` (and `app.user_id`) with `set_config(..., true)`. Row-level security
+policies read them through `app_current_tenant()`; the settings vanish at COMMIT/ROLLBACK, so a
+connection never carries a tenant from one unit of work to the next. Connections stay in
+autocommit mode outside `tenant_tx` and must never hold a transaction across slow work (LLM
+calls, connector runs, embedding).
+
+This module also holds the shared-table helpers: tenant lookup (tables `tenants`,
+`tenant_identities`, read-only for the runtime role), JIT user provisioning (`users`,
+`user_identities`) and the owner-only tenant administration used by `python -m backend.tenants`.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any
+from uuid import UUID
+
+from psycopg.pq import TransactionStatus
+
+from backend.db.database import Connection
+
+TENANT_SLUG_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+DEFAULT_TENANT_SLUG = "default"
+
+
+@dataclass(frozen=True, slots=True)
+class TenantContext:
+    """The tenant (and acting user) a unit of work runs for.
+
+    Built from the authenticated request (`backend.api.dependencies.get_tenant_context`) and
+    passed explicitly to background jobs and agent tools; never derived from request paths,
+    bodies or model output.
+    """
+
+    tenant_id: UUID
+    slug: str = ""
+    user_id: UUID | None = None  # None for system work on behalf of a tenant
+
+
+class TenantNotFoundError(LookupError):
+    """Raised when a tenant slug does not exist."""
+
+
+@contextmanager
+def tenant_tx(
+    conn: Connection,
+    tenant: TenantContext,
+    *,
+    read_only: bool = False,
+    statement_timeout_ms: int | None = None,
+) -> Iterator[Connection]:
+    """Run statements in one transaction scoped to `tenant` (row-level security).
+
+    Parameters:
+        conn: An autocommit connection with no open transaction. Nesting is refused so a
+            tenant can never be switched inside a transaction.
+        tenant: Tenant (and user) for the transaction.
+        read_only: Start a READ ONLY transaction (agent tools).
+        statement_timeout_ms: Transaction-local per-statement timeout.
+    """
+    if conn.info.transaction_status != TransactionStatus.IDLE:
+        msg = "tenant_tx needs an idle connection: it cannot be nested or run inside another transaction."
+        raise RuntimeError(msg)
+    if not isinstance(tenant, TenantContext):
+        msg = f"tenant_tx needs a TenantContext, got {type(tenant).__name__}."
+        raise TypeError(msg)
+    with conn.transaction():
+        if read_only:
+            conn.execute("SET TRANSACTION READ ONLY")
+        conn.execute(
+            "SELECT set_config('app.tenant_id', %s, true), set_config('app.user_id', %s, true)",
+            (str(tenant.tenant_id), str(tenant.user_id) if tenant.user_id else ""),
+        )
+        if statement_timeout_ms is not None:
+            conn.execute("SELECT set_config('statement_timeout', %s, true)", (str(int(statement_timeout_ms)),))
+        yield conn
+
+
+# --------------------------------------------------------------------------- tenant lookup
+
+
+def get_tenant_by_slug(conn: Connection, slug: str) -> dict[str, Any] | None:
+    """Read one tenant (`id`, `slug`, `name`, `status`) by slug."""
+    return conn.execute(
+        "SELECT id, slug, name, status, created_at FROM tenants WHERE slug = %s", (slug,)
+    ).fetchone()
+
+
+def tenant_context_for_slug(conn: Connection, slug: str, user_id: UUID | None = None) -> TenantContext:
+    """Build a TenantContext for an existing tenant (system jobs, eval harness, tests)."""
+    row = get_tenant_by_slug(conn, slug)
+    if row is None:
+        msg = f"Tenant '{slug}' does not exist."
+        raise TenantNotFoundError(msg)
+    return TenantContext(tenant_id=row["id"], slug=str(row["slug"]), user_id=user_id)
+
+
+def find_tenants_for_identity(conn: Connection, issuer: str, external_ids: Sequence[str]) -> list[dict[str, Any]]:
+    """Tenants mapped to (`issuer`, any of `external_ids`) in `tenant_identities`, by slug."""
+    if not issuer or not external_ids:
+        return []
+    return conn.execute(
+        """
+        SELECT DISTINCT t.id, t.slug, t.name, t.status
+        FROM tenant_identities i
+        JOIN tenants t ON t.id = i.tenant_id
+        WHERE i.issuer = %s AND i.external_id = ANY(%s)
+        ORDER BY t.slug
+        """,
+        (issuer, list(external_ids)),
+    ).fetchall()
+
+
+def find_tenants_by_ids(conn: Connection, tenant_ids: Sequence[str]) -> list[dict[str, Any]]:
+    """Tenants whose id is among `tenant_ids` (local-account tokens), by slug. Invalid ids are ignored."""
+    ids: list[UUID] = []
+    for value in tenant_ids:
+        try:
+            ids.append(UUID(str(value)))
+        except ValueError:
+            continue
+    if not ids:
+        return []
+    return conn.execute(
+        "SELECT id, slug, name, status FROM tenants WHERE id = ANY(%s) ORDER BY slug", (ids,)
+    ).fetchall()
+
+
+# --------------------------------------------------------------------------- users
+
+
+def provision_user(
+    conn: Connection,
+    *,
+    issuer: str,
+    subject: str,
+    email: str | None = None,
+    display_name: str | None = None,
+) -> UUID:
+    """Return the user id for (`issuer`, `subject`), creating the user on first sight (JIT).
+
+    Profile fields are refreshed from the token; `last_seen_at` at most every 5 minutes, so a
+    request normally costs one indexed read. Concurrent first requests are serialized with a
+    transaction-level advisory lock on the identity.
+    """
+    with conn.transaction():
+        row = _touch_user(conn, issuer, subject, email, display_name)
+        if row is not None:
+            return row
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"user-identity\n{issuer}\n{subject}",)
+        )
+        row = _touch_user(conn, issuer, subject, email, display_name)
+        if row is not None:
+            return row
+        user_id = conn.execute(
+            "INSERT INTO users (email, display_name) VALUES (%s, %s) RETURNING id", (email, display_name)
+        ).fetchone()["id"]
+        conn.execute(
+            "INSERT INTO user_identities (issuer, subject, user_id) VALUES (%s, %s, %s)",
+            (issuer, subject, user_id),
+        )
+        return user_id
+
+
+def find_users_by_email(conn: Connection, email: str) -> list[dict[str, Any]]:
+    """Users whose email matches (case-insensitive), with their identities. Owner/CLI use only:
+    the API never looks users up outside a tenant's memberships."""
+    return conn.execute(
+        """
+        SELECT u.id, u.email, u.display_name,
+               COALESCE(array_agg(i.issuer || ' ' || i.subject) FILTER (WHERE i.issuer IS NOT NULL), '{}') AS identities
+        FROM users u
+        LEFT JOIN user_identities i ON i.user_id = u.id
+        WHERE lower(u.email) = lower(%s)
+        GROUP BY u.id
+        ORDER BY u.created_at
+        """,
+        (email.strip(),),
+    ).fetchall()
+
+
+def _touch_user(
+    conn: Connection, issuer: str, subject: str, email: str | None, display_name: str | None
+) -> UUID | None:
+    row = conn.execute(
+        "SELECT user_id FROM user_identities WHERE issuer = %s AND subject = %s", (issuer, subject)
+    ).fetchone()
+    if row is None:
+        return None
+    conn.execute(
+        """
+        UPDATE users
+        SET email = %s, display_name = %s, last_seen_at = now()
+        WHERE id = %s
+          AND (email IS DISTINCT FROM %s OR display_name IS DISTINCT FROM %s
+               OR last_seen_at < now() - interval '5 minutes')
+        """,
+        (email, display_name, row["user_id"], email, display_name),
+    )
+    return row["user_id"]
+
+
+# --------------------------------------------------------------------------- administration
+# These write `tenants` / `tenant_identities`, which the runtime role cannot: connect as the
+# owner role (DATABASE_MIGRATION_URL) or a superuser.
+
+
+def validate_tenant_slug(slug: str) -> str:
+    """Return `slug` if it is a valid tenant slug (lowercase letters, digits, inner hyphens)."""
+    if not TENANT_SLUG_RE.match(slug or ""):
+        msg = f"Invalid tenant slug '{slug}': use 1-63 lowercase letters, digits or inner hyphens."
+        raise ValueError(msg)
+    return slug
+
+
+def create_tenant(conn: Connection, slug: str, name: str) -> dict[str, Any]:
+    """Insert a tenant and return it."""
+    validate_tenant_slug(slug)
+    if not name.strip():
+        raise ValueError("Tenant name must not be empty.")
+    return conn.execute(
+        "INSERT INTO tenants (slug, name) VALUES (%s, %s) RETURNING id, slug, name, status, created_at",
+        (slug, name.strip()),
+    ).fetchone()
+
+
+def add_tenant_identity(conn: Connection, slug: str, issuer: str, external_id: str) -> None:
+    """Map (`issuer`, `external_id`) from tokens to the tenant `slug`."""
+    if not issuer.strip() or not external_id.strip():
+        raise ValueError("issuer and external id must not be empty.")
+    tenant = get_tenant_by_slug(conn, slug)
+    if tenant is None:
+        msg = f"Tenant '{slug}' does not exist."
+        raise TenantNotFoundError(msg)
+    conn.execute(
+        "INSERT INTO tenant_identities (tenant_id, issuer, external_id) VALUES (%s, %s, %s)",
+        (tenant["id"], issuer.strip(), external_id.strip()),
+    )
+
+
+def set_tenant_status(conn: Connection, slug: str, status: str) -> None:
+    """Set a tenant `active` or `suspended` (suspended tenants get 403 on every request)."""
+    if status not in {"active", "suspended"}:
+        raise ValueError("status must be 'active' or 'suspended'.")
+    if conn.execute("UPDATE tenants SET status = %s WHERE slug = %s", (status, slug)).rowcount != 1:
+        msg = f"Tenant '{slug}' does not exist."
+        raise TenantNotFoundError(msg)
+
+
+def list_tenants(conn: Connection) -> list[dict[str, Any]]:
+    """Tenants with their identity mappings (`issuer` -> `external_id` pairs)."""
+    return conn.execute(
+        """
+        SELECT t.id, t.slug, t.name, t.status,
+               COALESCE(array_agg(i.issuer || ' ' || i.external_id ORDER BY i.issuer, i.external_id)
+                        FILTER (WHERE i.issuer IS NOT NULL), '{}') AS identities
+        FROM tenants t
+        LEFT JOIN tenant_identities i ON i.tenant_id = t.id
+        GROUP BY t.id
+        ORDER BY t.slug
+        """
+    ).fetchall()

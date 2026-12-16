@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
-from typing import Annotated
+from pathlib import Path
+from typing import Annotated, Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from backend.core.embedding_constants import DEFAULT_EMBEDDING_MODEL
-from backend.core.paths import REPO_ROOT
+from backend.core.paths import DATA_DIR, EVAL_DATA_DIR, REPO_ROOT
 
 
 class Settings(BaseSettings):
@@ -22,11 +23,46 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    GROQ_API_KEY: str = ""
-    GROQ_MODEL: str = "llama-3.1-8b-instant"
+    # System identity, stamped on AI-generated content (EU AI Act Art. 50 provenance).
+    APP_NAME: str = "Building Intelligence"
+    APP_VERSION: str = "0.1.0"
+
+    # Runtime connection (API, workers): the `bi_app` role, NOSUPERUSER NOBYPASSRLS, DML only.
+    DATABASE_URL: str = "postgresql://bi_app:bi_app@localhost:5432/building_intelligence"
+    # Schema owner (`bi_owner`) used by `python -m backend.db.migrate` and, when
+    # DB_MIGRATE_ON_STARTUP=apply, by the API at startup. Empty: falls back to DATABASE_URL.
+    DATABASE_MIGRATION_URL: str = ""
+    # "verify" (default): refuse to start while migrations are pending or were edited.
+    # "apply": apply pending migrations at startup first (local development, docker compose).
+    DB_MIGRATE_ON_STARTUP: Literal["verify", "apply"] = "verify"
+    # Escape hatch for the runtime-role guard (superuser, BYPASSRLS or schema owner). Row-level
+    # security does not apply to such roles, so never enable it outside throw-away setups.
+    DB_ALLOW_PRIVILEGED_RUNTIME_ROLE: bool = False
+
+    # Deployment environment. `dev` and `test` (automated test suite) are permissive; any other
+    # value (`staging`, `prod`) turns on the startup security guard in backend/core/startup_checks.py.
+    ENVIRONMENT: Literal["dev", "test", "staging", "prod"] = "dev"
+
+    # LLM provider: "mistral" (default) or "anthropic".
+    LLM_PROVIDER: str = "mistral"
+    LLM_MODEL: str = "mistral-large-latest"
+    LLM_TEMPERATURE: float = 0.0
+    LLM_TIMEOUT_SECONDS: int = 60
+    MISTRAL_API_KEY: str = ""
+    ANTHROPIC_API_KEY: str = ""
     AGENT_RECURSION_LIMIT: int = 25
+    # Hard limits for agent tool queries (read-only transaction, per-statement timeout, row cap).
+    AGENT_TOOL_STATEMENT_TIMEOUT_MS: int = 5000
+    AGENT_TOOL_MAX_ROWS: int = 5000
     EMBEDDING_MODEL: str = DEFAULT_EMBEDDING_MODEL
     EMBEDDING_BATCH_SIZE: int = 32
+    # pgvector HNSW settings applied (transaction-local) to every similarity search. The global
+    # HNSW index is filtered by tenant (RLS) and project after the scan; iterative scans keep
+    # scanning until the requested number of rows is found, so small tenants keep their recall
+    # (ADR 0001, "Vector search under RLS"). Needs pgvector >= 0.8.
+    VECTOR_HNSW_ITERATIVE_SCAN: Literal["off", "relaxed_order", "strict_order"] = "relaxed_order"
+    VECTOR_HNSW_EF_SEARCH: int = 100
+    VECTOR_HNSW_MAX_SCAN_TUPLES: int = 20000
     PIPELINE_TIMEOUT_SECONDS: int = 60
 
     OCR_QUALITY_THRESHOLD: float = 0.6
@@ -36,12 +72,59 @@ class Settings(BaseSettings):
     CHUNK_SIZE: int = 800
     CHUNK_OVERLAP: int = 120
 
+    # CORS. The SPA authenticates with a bearer header, not cookies, so credentials stay off,
+    # except on /api/v1/auth/* when LOCAL_AUTH_ENABLED (refresh cookie; backend/api/middleware.py).
+    # A wildcard origin is rejected when credentials are allowed (and in staging/prod).
     CORS_ORIGINS: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["http://localhost:5173"]
     )
+    CORS_ALLOW_CREDENTIALS: bool = False
+    CORS_ALLOW_METHODS: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"]
+    )
+    CORS_ALLOW_HEADERS: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["Authorization", "Content-Type", "X-Request-ID", "X-Tenant", "X-Requested-With"]
+    )
+    CORS_EXPOSE_HEADERS: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["Content-Disposition", "X-Request-ID", "Retry-After"]
+    )
+    CORS_MAX_AGE_SECONDS: int = 600
+
+    # Security headers. Enable HSTS only when the API is served over HTTPS (directly or behind a
+    # TLS-terminating proxy): browsers then refuse plain HTTP for HSTS_MAX_AGE_SECONDS.
+    HSTS_ENABLED: bool = False
+    HSTS_MAX_AGE_SECONDS: int = 31_536_000
+    HSTS_INCLUDE_SUBDOMAINS: bool = True
+    # Interactive API docs (/docs, /redoc, /openapi.json). Defaults to on in dev/test only.
+    API_DOCS_ENABLED: bool | None = None
+
+    # Request limits. JSON bodies are capped at MAX_REQUEST_BODY_BYTES; file uploads at
+    # MAX_UPLOAD_SIZE_MB (plus a small multipart overhead).
+    MAX_REQUEST_BODY_BYTES: int = 1_048_576
+    MAX_UPLOAD_SIZE_MB: int = 100
+    UPLOAD_CHUNK_SIZE_BYTES: int = 1_048_576
+    ALLOWED_UPLOAD_EXTENSIONS: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [".pdf", ".ifc"]
+    )
+    MAX_FILENAME_LENGTH: int = 200
+    # Root of stored files. Layout: <STORAGE_ROOT>/tenants/<tenant id>/projects/<project id>/
+    # files/<file id>_<name>; the database stores the path relative to this root (`storage_key`).
+    STORAGE_ROOT: Path = DATA_DIR
+    CHAT_QUESTION_MAX_CHARS: int = 4000
+    # Wall-clock limit for one chat answer (agent + LLM); the request returns 504 past it.
+    CHAT_TIMEOUT_SECONDS: int = 180
+
+    # In-process rate limiting (token bucket per user `sub`, or per client IP when auth is off).
+    # Per worker process: with several workers the effective limit is multiplied.
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_CHAT_PER_MINUTE: int = 20
+    RATE_LIMIT_UPLOAD_PER_MINUTE: int = 30
     API_HOST: str = "0.0.0.0"
     API_PORT: int = 8000
     LOG_LEVEL: str = "INFO"
+    # "text" (human-readable) or "json" (one object per line). Both carry the request id and
+    # mask bearer tokens, JWTs, API keys and database passwords.
+    LOG_FORMAT: Literal["text", "json"] = "text"
     GEOPORTAIL_GEOCODE_URL: str = "https://apiv4.geoportail.lu/geocode/search"
     GEOPORTAIL_PARCELS_URL: str = "https://features.geoportail.lu/collections/359/items"
     GEOPORTAIL_WFS_URL: str = "https://map.geoportail.lu/geowebcache/service/wfs"
@@ -49,10 +132,145 @@ class Settings(BaseSettings):
     GEOPORTAIL_TIMEOUT_SECONDS: int = 20
     GEOPORTAIL_MAX_FEATURES: int = 5
 
-    @field_validator("CORS_ORIGINS", mode="before")
+    # QA evaluation harness (backend/eval, see docs/eval.md).
+    EVAL_DATASET_PATH: Path = EVAL_DATA_DIR / "qa_seed.yaml"
+    EVAL_OUTPUT_DIR: Path = EVAL_DATA_DIR / "results"
+    # Server on which `run` creates its throw-away database: the role needs CREATEDB and must be
+    # allowed to create the `vector` extension (a superuser in local development).
+    # Empty: DATABASE_MIGRATION_URL, then DATABASE_URL.
+    EVAL_DATABASE_URL: str = ""
+    EVAL_TOP_K: int = 5
+    # Minimum share of an expected quote a retrieved chunk must contain to count as a hit
+    # (quotes can straddle chunk boundaries, so an exact substring match is too strict).
+    EVAL_QUOTE_MATCH_THRESHOLD: float = 0.6
+
+    # Authentication (OIDC). Disabled by default so local dev and tests need no identity provider.
+    AUTH_ENABLED: bool = False
+    # Issuer URL exactly as it appears in the token `iss` claim, e.g.
+    # Keycloak: https://sso.example.com/realms/<realm>
+    # Entra ID: https://login.microsoftonline.com/<tenant-id>/v2.0
+    OIDC_ISSUER_URL: str = ""
+    # Accepted `aud` values (comma-separated list or JSON array). At least one is required.
+    OIDC_AUDIENCE: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # Client ID of the API / SPA registration. Used to read Keycloak client roles.
+    OIDC_CLIENT_ID: str = ""
+    # Optional JWKS URL override. When empty it is discovered from
+    # <OIDC_ISSUER_URL>/.well-known/openid-configuration.
+    OIDC_JWKS_URL: str = ""
+    OIDC_ALGORITHMS: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["RS256"])
+    OIDC_JWKS_CACHE_SECONDS: int = 3600
+    OIDC_HTTP_TIMEOUT_SECONDS: int = 5
+    OIDC_LEEWAY_SECONDS: int = 30
+    # Dotted claim paths. When OIDC_ROLES_CLAIM is empty, roles are collected from `roles`
+    # (Entra ID app roles), `realm_access.roles` and `resource_access.<OIDC_CLIENT_ID>.roles`
+    # (Keycloak).
+    OIDC_ROLES_CLAIM: str = ""
+    OIDC_GROUPS_CLAIM: str = "groups"
+    # When empty, the first present claim among `tid`, `tenant_id`, `tenant`, `org_id`,
+    # `organization` is used.
+    OIDC_TENANT_CLAIM: str = ""
+
+    # Fixed identity returned when AUTH_ENABLED is false (refused unless ENVIRONMENT is dev/test).
+    AUTH_DEV_USER_SUB: str = "dev-user"
+    AUTH_DEV_USER_EMAIL: str = "dev@localhost"
+    AUTH_DEV_USER_NAME: str = "Local Developer"
+    # Tenant (slug) of the development user. `default` is created by migration core/0003; another
+    # slug is created at startup when DB_MIGRATE_ON_STARTUP=apply, otherwise it must exist
+    # (`python -m backend.tenants create`).
+    AUTH_DEV_TENANT: str = "default"
+    # Roles of the development user (its `roles` claim). The strongest tenant role among them
+    # (`tenant_admin` > `auditor` > `member`) becomes the dev user's tenant role on every request;
+    # anything else (or nothing) means `member`. The dev user may always create projects (except
+    # as auditor). Development mode only: real tokens get tenant roles from tenant_role_mappings.
+    AUTH_DEV_ROLES: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["tenant_admin"])
+
+    # Role-based access control (ADR 0002). `enforce`: denied requests get 403 (404 for projects
+    # the user cannot see). `log`: decisions are computed and denials logged/audited, but the
+    # request proceeds (rollout aid). `off`: no permission checks (tenant isolation still
+    # applies). Staging and prod refuse to start with anything but `enforce`.
+    AUTH_ENFORCEMENT: Literal["off", "log", "enforce"] = "enforce"
+
+    # Local password accounts (docs/authentication.md#local-accounts). Needs AUTH_ENABLED=true;
+    # works with or without OIDC. The backend then issues its own access tokens (JWT) and
+    # validates them next to the OIDC issuer's (exact issuer allow-list).
+    LOCAL_AUTH_ENABLED: bool = False
+    # `iss` of local tokens: the API's public base URL (https in staging/prod). Must differ from
+    # OIDC_ISSUER_URL. Changing it invalidates the access tokens in flight (not the sessions).
+    LOCAL_AUTH_ISSUER: str = "http://localhost:8000"
+    LOCAL_AUTH_AUDIENCE: str = "building-intelligence-api"
+    # Signing key: an Ed25519 (EdDSA, recommended) or RSA >= 2048 bits (RS256) private key in PEM,
+    # from a file (preferred: a mounted secret) or inline. Without either, dev/test use an
+    # ephemeral key (tokens die with the process); staging/prod refuse to start.
+    LOCAL_AUTH_SIGNING_KEY_FILE: str = ""
+    LOCAL_AUTH_SIGNING_KEY: str = ""
+    # Key rotation: PEM files (public or private keys) of previous signing keys. They are still
+    # published in /.well-known/jwks.json and accepted until removed (keep them at least
+    # LOCAL_AUTH_ACCESS_TOKEN_TTL_SECONDS after switching the signing key).
+    LOCAL_AUTH_VERIFICATION_KEY_FILES: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    LOCAL_AUTH_ACCESS_TOKEN_TTL_SECONDS: int = 600
+    # Refresh tokens rotate on every use; each one lives LOCAL_AUTH_REFRESH_TOKEN_TTL_SECONDS
+    # (idle timeout) and a session (token family) at most LOCAL_AUTH_SESSION_MAX_SECONDS.
+    LOCAL_AUTH_REFRESH_TOKEN_TTL_SECONDS: int = 1_209_600
+    LOCAL_AUTH_SESSION_MAX_SECONDS: int = 2_592_000
+    # The refresh token travels in an HttpOnly, SameSite=Strict cookie scoped to /api/v1/auth.
+    # `Secure` may only be turned off for plain-http development hosts other than localhost.
+    LOCAL_AUTH_REFRESH_COOKIE_SECURE: bool = True
+    # Non-browser clients may ask for the refresh token in the JSON body instead of the cookie
+    # (`"token_delivery": "body"` at login, `refresh_token` in refresh/logout bodies).
+    LOCAL_AUTH_ALLOW_BODY_REFRESH_TOKEN: bool = False
+    # Password policy (NIST SP 800-63B: length over composition rules).
+    LOCAL_AUTH_PASSWORD_MIN_LENGTH: int = 12
+    LOCAL_AUTH_PASSWORD_MAX_LENGTH: int = 128
+    # Reject passwords found in public breaches (Have I Been Pwned range API, k-anonymity: only
+    # the first 5 hex chars of the SHA-1 leave the server). Fails open when unreachable.
+    LOCAL_AUTH_BREACHED_PASSWORD_CHECK: bool = False
+    LOCAL_AUTH_BREACHED_PASSWORD_API_URL: str = "https://api.pwnedpasswords.com/range/"
+    # argon2id parameters (argon2-cffi defaults, RFC 9106 "low memory" profile). Existing hashes
+    # are upgraded at the next successful login when these change.
+    LOCAL_AUTH_ARGON2_TIME_COST: int = 3
+    LOCAL_AUTH_ARGON2_MEMORY_KIB: int = 65_536
+    LOCAL_AUTH_ARGON2_PARALLELISM: int = 4
+    # Every LOCAL_AUTH_LOCKOUT_THRESHOLD consecutive failures lock the account for
+    # LOCAL_AUTH_LOCKOUT_SECONDS (0 disables the lockout; rate limits still apply).
+    LOCAL_AUTH_LOCKOUT_THRESHOLD: int = 5
+    LOCAL_AUTH_LOCKOUT_SECONDS: int = 900
+    LOCAL_AUTH_INVITATION_TTL_SECONDS: int = 604_800
+    LOCAL_AUTH_RESET_TOKEN_TTL_SECONDS: int = 1_800
+    # How invitation and password-reset links are delivered: `console` writes them to the
+    # server's stderr (development; no email infrastructure yet), `none` drops them.
+    LOCAL_AUTH_NOTIFIER: Literal["console", "none"] = "console"
+    # Base URL of the SPA, used to build the links (`<base>/auth/accept-invitation#token=...`).
+    LOCAL_AUTH_LINK_BASE_URL: str = "http://localhost:5173"
+    # Rate limits of the unauthenticated auth endpoints (per client IP, and per IP + email for
+    # login and password-reset requests).
+    RATE_LIMIT_AUTH_PER_IP_PER_MINUTE: int = 30
+    RATE_LIMIT_LOGIN_PER_MINUTE: int = 5
+
+    @property
+    def migration_database_url(self) -> str:
+        """Connection string used to run migrations (owner role)."""
+        return self.DATABASE_MIGRATION_URL or self.DATABASE_URL
+
+    @field_validator("DB_MIGRATE_ON_STARTUP", "AUTH_ENFORCEMENT", mode="before")
     @classmethod
-    def _parse_cors_origins(cls, value: object) -> list[str] | object:
-        """Accept JSON array or comma-separated origins from env vars."""
+    def _normalize_migrate_mode(cls, value: object) -> object:
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator(
+        "CORS_ORIGINS",
+        "CORS_ALLOW_METHODS",
+        "CORS_ALLOW_HEADERS",
+        "CORS_EXPOSE_HEADERS",
+        "ALLOWED_UPLOAD_EXTENSIONS",
+        "OIDC_AUDIENCE",
+        "OIDC_ALGORITHMS",
+        "AUTH_DEV_ROLES",
+        "LOCAL_AUTH_VERIFICATION_KEY_FILES",
+        mode="before",
+    )
+    @classmethod
+    def _parse_str_list(cls, value: object) -> list[str] | object:
+        """Accept a JSON array or a comma-separated string for list settings."""
         if isinstance(value, str):
             candidate = value.strip()
             if not candidate:
@@ -60,10 +278,98 @@ class Settings(BaseSettings):
             if candidate.startswith("["):
                 loaded = json.loads(candidate)
                 if not isinstance(loaded, list):
-                    msg = "CORS_ORIGINS JSON value must be a list."
+                    msg = "List settings given as JSON must be arrays."
                     raise ValueError(msg)
-                return [str(origin).strip() for origin in loaded if str(origin).strip()]
-            return [origin.strip() for origin in candidate.split(",") if origin.strip()]
+                return [str(item).strip() for item in loaded if str(item).strip()]
+            return [item.strip() for item in candidate.split(",") if item.strip()]
         return value
+
+    @field_validator("LLM_PROVIDER", mode="before")
+    @classmethod
+    def _normalize_provider(cls, value: object) -> object:
+        """Normalize provider names so `Mistral` and `mistral` are equivalent."""
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("ENVIRONMENT", mode="before")
+    @classmethod
+    def _normalize_environment(cls, value: object) -> object:
+        """Accept common spellings (`Production`, `development`)."""
+        if not isinstance(value, str):
+            return value
+        normalized = value.strip().lower()
+        aliases = {"development": "dev", "local": "dev", "production": "prod", "stage": "staging"}
+        return aliases.get(normalized, normalized)
+
+    @field_validator("ALLOWED_UPLOAD_EXTENSIONS")
+    @classmethod
+    def _normalize_extensions(cls, value: list[str]) -> list[str]:
+        """Store extensions lower-case with a leading dot."""
+        return [item.lower() if item.startswith(".") else f".{item.lower()}" for item in value]
+
+    @property
+    def is_strict_environment(self) -> bool:
+        """True for deployed environments (`staging`, `prod`) where the security guard applies."""
+        return self.ENVIRONMENT not in {"dev", "test"}
+
+    @property
+    def api_docs_enabled(self) -> bool:
+        """Whether /docs, /redoc and /openapi.json are served."""
+        if self.API_DOCS_ENABLED is not None:
+            return self.API_DOCS_ENABLED
+        return not self.is_strict_environment
+
+    @property
+    def max_upload_size_bytes(self) -> int:
+        return self.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+
+    @model_validator(mode="after")
+    def _check_cors_settings(self) -> Settings:
+        """A wildcard origin must never be combined with credentials."""
+        if "*" in self.CORS_ORIGINS and self.CORS_ALLOW_CREDENTIALS:
+            msg = "CORS_ORIGINS='*' cannot be combined with CORS_ALLOW_CREDENTIALS=true."
+            raise ValueError(msg)
+        if "*" in self.CORS_ORIGINS and self.LOCAL_AUTH_ENABLED:
+            # /api/v1/auth always allows credentials (the refresh cookie) when local auth is on.
+            msg = "CORS_ORIGINS='*' cannot be combined with LOCAL_AUTH_ENABLED=true."
+            raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
+    def _check_auth_settings(self) -> Settings:
+        """Fail fast when authentication is enabled without a usable token issuer.
+
+        AUTH_ENABLED needs OIDC (issuer and audience), local accounts, or both. Local accounts
+        need AUTH_ENABLED and an issuer distinct from the OIDC one.
+        """
+        if self.LOCAL_AUTH_ENABLED:
+            if not self.AUTH_ENABLED:
+                raise ValueError("LOCAL_AUTH_ENABLED=true requires AUTH_ENABLED=true.")
+            if not self.LOCAL_AUTH_ISSUER.strip() or not self.LOCAL_AUTH_AUDIENCE.strip():
+                raise ValueError("LOCAL_AUTH_ENABLED=true requires LOCAL_AUTH_ISSUER and LOCAL_AUTH_AUDIENCE.")
+            if self.LOCAL_AUTH_ISSUER == self.OIDC_ISSUER_URL:
+                raise ValueError("LOCAL_AUTH_ISSUER must differ from OIDC_ISSUER_URL.")
+        if self.AUTH_ENABLED and (self.OIDC_ISSUER_URL or self.OIDC_AUDIENCE or not self.LOCAL_AUTH_ENABLED):
+            missing = [
+                name
+                for name, value in (
+                    ("OIDC_ISSUER_URL", self.OIDC_ISSUER_URL),
+                    ("OIDC_AUDIENCE", self.OIDC_AUDIENCE),
+                )
+                if not value
+            ]
+            if missing:
+                msg = f"AUTH_ENABLED=true requires: {', '.join(missing)} (or LOCAL_AUTH_ENABLED=true alone)."
+                raise ValueError(msg)
+        return self
+
+    @property
+    def oidc_enabled(self) -> bool:
+        """Whether tokens of the external OIDC issuer are accepted."""
+        return self.AUTH_ENABLED and bool(self.OIDC_ISSUER_URL)
+
+    @property
+    def local_auth_enabled(self) -> bool:
+        """Whether local password accounts (and the backend-issued tokens) are on."""
+        return self.AUTH_ENABLED and self.LOCAL_AUTH_ENABLED
 
 settings = Settings()

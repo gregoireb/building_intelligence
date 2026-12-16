@@ -1,26 +1,35 @@
 # Building Intelligence
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Python 3.12](https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white)](backend/pyproject.toml)
 [![Runs with Docker Compose](https://img.shields.io/badge/docker--compose-ready-2496ED?logo=docker&logoColor=white)](#docker)
 
-AI-powered technical inspection assistant for the construction industry.
+**Open-source AI assistant for building inspection data.**
 
-Turns heterogeneous building data - inspection PDFs, IFC/BIM models, and cadastral open data - into actionable insights through a RAG pipeline backed by an open-source LLM.
+Building Intelligence turns heterogeneous building data (inspection reports in PDF, IFC/BIM models, and open cadastral data) into structured, sourced answers. It runs on PostgreSQL + pgvector, open-source multilingual embeddings, and a pluggable LLM (Mistral by default, Claude supported). Inspectors and asset managers ask questions in natural language and get grounded responses with traceable citations.
 
-Built as a take-home challenge for [SECO Group](https://groupseco.lu) (AI & Data Engineer position).
-
-Implementation note: this project was built with the help of AI coding agents, specifically Claude Code and Codex.
-
-Frontend note: this was my first React project. I chose to build the frontend in React because it was the technology used for the challenge and aligns with the stack used at SECO, so it felt more relevant to learn and apply it directly in that context.
+![Chat interface](docs/assets/chat_board.png)
 
 ---
 
-## The problem
+## Why
 
-Marc is a building inspector at SECO. Every week he receives 2-3 new dossiers: a PDF inspection report from a previous visit, an IFC model from the architect, and cadastral context tied to the site address. To answer a client question like "is the 2nd-floor slab at risk?" he manually cross-references those documents, a process that can take 20-40 minutes per question. Building Intelligence gives Marc a single chat interface over all three sources. He uploads files once, the project address is enriched automatically, and he gets grounded answers with traceable citations in seconds.
+A building inspector typically receives, for each site, a PDF report from a previous visit, an IFC model from the architect, and cadastral context tied to the address. Answering a client question such as *"Is the 2nd-floor slab at risk?"* means manually cross-referencing those documents, which takes 20–40 minutes per question.
 
-## The product
+Building Intelligence gives a single chat interface over all of those sources. Files are uploaded once, the project address is enriched automatically, and answers come back in seconds with their sources.
 
-A mini "Building Intelligence" assistant for inspectors and asset managers. Given a building dossier (PDFs + IFC model + contextual cadastral data), it answers natural language questions like:
+## Features
+
+- **Multi-source ingestion**: native and scanned PDFs (OCR fallback), IFC/BIM models, and Luxembourg Geoportail cadastral data.
+- **Agentic RAG**: a LangGraph tool-calling agent picks between vector search, SQL queries and carbon summaries, and can combine them in a single answer.
+- **Multilingual retrieval**: `BAAI/bge-m3` embeddings match questions and documents across French, German and English.
+- **Pluggable LLM**: Mistral or Anthropic Claude, selected through configuration.
+- **Sourced answers**: every response lists the chunks and documents it relies on.
+- **Cadastre view**: parcel reference, surface, polygon and KML export per project.
+- **Embodied carbon (CSRD)**: A1–A3 estimate per material from IFC quantities × ICE Database v3 factors, reported under ESRS E1-6.
+- **Extensible connectors**: adding a data source means implementing a single class.
+
+Example questions:
 
 - *"What structural defects were observed on the 2nd floor?"*
 - *"What is the estimated embodied carbon of this building?"*
@@ -29,44 +38,42 @@ A mini "Building Intelligence" assistant for inspectors and asset managers. Give
 
 ## Architecture
 
-Strict separation between backend and frontend - swappable independently.
+The backend owns all business logic and exposes it through a REST API. The frontend is a thin UI layer. Each side can be replaced independently.
 
 ```text
 building-intelligence/
 |-- backend/        <- FastAPI - Python 3.12 - uv
 |   |-- api/        <- REST endpoints (/api/v1/...)
-|   |-- pipeline/   <- connectors (PDF, IFC, API) + transforms
-|   |-- rag/        <- embeddings + retrieval + LLM
-|   |-- db/         <- SQLite + sqlite-vec
-|   `-- core/       <- config, settings
+|   |-- pipeline/   <- connectors (PDF, IFC, Geoportail) + orchestrator
+|   |-- rag/        <- embeddings, retrieval, LLM agent
+|   |-- db/         <- PostgreSQL + pgvector access layer
+|   `-- core/       <- configuration
 |-- frontend/       <- React 18 - Vite - TypeScript - Tailwind
-|-- data/samples/   <- sample PDF and IFC files
+|-- data/samples/   <- synthetic sample PDF and IFC files
+|-- scripts/        <- seeding and end-to-end checks
 `-- tests/
+```
+
+See [docs/architecture.md](docs/architecture.md) for the agent loop and ingestion flows.
+See [docs/compliance/ai-act-article-50.md](docs/compliance/ai-act-article-50.md) for EU AI Act Art. 50 transparency (AI disclosure and provenance markers).
+
+### Agent loop
+
+```text
+question -> LLM reasons -> tool call(s): vector_search | sql_query | carbon_summary
+         -> tool outputs -> LLM reasons again (optionally calls another tool)
+         -> final sourced answer
 ```
 
 ## Data sources
 
-| Source | Format | What we extract |
-|--------|--------|-----------------|
-| Inspection reports (synthetic) | PDF (text + scanned) | Defects, observations, dates |
-| IFC/BIM open models | `.ifc` | Materials, elements, storeys, quantities |
-| geoportail.lu (API v4 + OGC Features) | API | Surface, parcel polygon, coordinates, cadastral reference, KML export |
+| Source | Format | What is extracted |
+|--------|--------|-------------------|
+| Inspection reports | PDF (text + scanned) | Defects, observations, dates |
+| BIM models | `.ifc` | Materials, elements, storeys, quantities |
+| geoportail.lu (API v4 + OGC Features) | REST API | Cadastral reference, parcel surface, polygon, coordinates, KML |
 
-**Extensible by design** - adding a new source means implementing one class (`DataConnector`), nothing else changes.
-
-Future sources (documented, not implemented): IoT sensors, BMS logs, Copernicus satellite imagery, ADEME carbon API.
-
-## Geoportail cadastre flow
-
-When a project is created with an `address`, the backend:
-
-1. calls Geoportail Luxembourg geocoding (`apiv4`) to normalize the address and retrieve parcel identifiers
-2. calls Geoportail OGC Features to retrieve the parcel polygon
-3. stores the result as API chunks in SQLite
-4. embeds those chunks in the background for RAG retrieval
-5. exposes the result in the `Cadastre` tab and as a downloadable KML export
-
-This means the cadastral context is visible directly in the project UI and is also queryable through chat.
+Adding a source means implementing `extract`, `validate` and `to_chunks` on a `DataConnector` subclass ([backend/pipeline/connectors/base.py](backend/pipeline/connectors/base.py)). Nothing else changes.
 
 ## Tech stack
 
@@ -74,35 +81,53 @@ This means the cadastral context is visible directly in the project UI and is al
 |-------|-----------|
 | API | FastAPI + Pydantic v2 |
 | Package manager | uv |
-| Database | SQLite + sqlite-vec (vector search) |
-| Embeddings | sentence-transformers `all-MiniLM-L6-v2` |
-| Agentic orchestration | LangGraph `create_react_agent` |
+| Database | PostgreSQL 17 + pgvector (HNSW cosine index) |
+| Embeddings | sentence-transformers `BAAI/bge-m3` (1024 dims, multilingual, open source) |
+| Agent orchestration | LangGraph `create_react_agent` |
+| LLM | Mistral `mistral-large-latest` (default) or Anthropic Claude, via LangChain |
 | BIM parsing | IfcOpenShell |
 | PDF parsing | PyMuPDF + Tesseract (OCR fallback) |
-| LLM | Groq - `llama-3.1-8b-instant` (free tier) |
-| Frontend | React 18 + Vite + TypeScript + Tailwind |
+| Frontend | React 18 + Vite + TypeScript + Tailwind + React Query |
 
-## Running locally
+## Getting started
 
 ### Prerequisites
 
-- Python 3.12+
-- [uv](https://docs.astral.sh/uv/) - `curl -LsSf https://astral.sh/uv/install.sh | sh`
+- Python 3.12+ and [uv](https://docs.astral.sh/uv/)
 - Node.js 20+
-- A free Groq API key - [console.groq.com](https://console.groq.com) (no credit card required)
+- Docker (for PostgreSQL + pgvector)
+- Tesseract OCR (for scanned PDFs)
+- An LLM API key: [Mistral](https://console.mistral.ai) (default, free "Experiment" plan available) or [Anthropic](https://console.anthropic.com)
+
+### Configuration
+
+```bash
+cp .env.example .env
+# set MISTRAL_API_KEY (or LLM_PROVIDER=anthropic + ANTHROPIC_API_KEY)
+```
+
+All settings are documented in [.env.example](.env.example) and defined in [backend/core/config.py](backend/core/config.py).
+
+### Database
+
+```bash
+docker compose up -d db
+```
+
+This starts PostgreSQL 17 with the pgvector extension on `localhost:5432` (change it with `POSTGRES_PORT`) and, on first start, creates the `bi_owner` (schema owner, migrations) and `bi_app` (runtime, `NOSUPERUSER NOBYPASSRLS`) roles. With `DB_MIGRATE_ON_STARTUP=apply` (as in `.env.example`) the backend applies pending SQL migrations at startup; otherwise run `PYTHONPATH=.. uv run python -m backend.db.migrate upgrade` from `backend/`. The backend refuses to start as a superuser. **Upgrading an existing database** created before the role split: see [docs/database.md](docs/database.md#existing-setups-database-created-as-building-by-init_db).
 
 ### Backend
 
 ```bash
-cp .env.example .env
-# Set GROQ_API_KEY in .env
-
 cd backend
 uv sync
-uv run uvicorn main:app --reload
-# API available at http://localhost:8000
-# Docs at http://localhost:8000/docs
+# The app is imported as the `backend` package, so the repo root must be on PYTHONPATH
+PYTHONPATH=.. uv run uvicorn backend.main:app --reload --port 8000
+# API:  http://localhost:8000
+# Docs: http://localhost:8000/docs
 ```
+
+The first ingestion downloads the embedding model (~2 GB for `BAAI/bge-m3`) into the Hugging Face cache.
 
 ### Frontend
 
@@ -110,8 +135,18 @@ uv run uvicorn main:app --reload
 cd frontend
 npm install
 npm run dev
-# UI available at http://localhost:5173
+# UI: http://localhost:5173
+# If the API is not on port 8000: VITE_API_URL=http://localhost:8010 npm run dev
 ```
+
+### Sample data
+
+```bash
+cd backend
+uv run python ../scripts/seed.py
+```
+
+This creates a demo project and ingests the synthetic samples from [data/samples/](data/samples/README.md).
 
 ## Docker
 
@@ -119,60 +154,26 @@ npm run dev
 docker compose up --build -d
 ```
 
-- Frontend: http://localhost:5173
-- Backend API: http://localhost:8000
-- Swagger docs: http://localhost:8000/docs
+| Service | URL |
+|---------|-----|
+| Frontend | http://localhost:5173 |
+| Backend API | http://localhost:8000 |
+| Swagger docs | http://localhost:8000/docs |
+| Health check | http://localhost:8000/health |
 
-### First start / init checklist
+Ports clash with another local stack? Set `POSTGRES_PORT`, `API_PORT` and `FRONTEND_PORT` in `.env` (and add the frontend origin to `CORS_ORIGINS`), e.g. `API_PORT=8010`, `FRONTEND_PORT=5174`.
 
-1. Ensure `.env` exists at repo root and contains a valid `GROQ_API_KEY`.
-2. Start stack:
+Persistence:
 
-```bash
-docker compose up --build -d
-```
+- PostgreSQL data lives in the `pgdata` Docker volume.
+- Uploaded files are stored under `./data/projects` (bind mount).
+- The embedding model is cached in the `hf-cache` volume, so it is downloaded only once.
 
-3. Verify backend health:
-
-```bash
-curl http://localhost:8000/health
-```
-
-Expected:
-
-```json
-{"status":"ok"}
-```
-
-4. Open apps:
-- Frontend: http://localhost:5173
-- API docs: http://localhost:8000/docs
-- Health: http://localhost:8000/health
-
-5. Stop stack:
-
-```bash
-docker compose down
-```
-
-Data persistence is configured through the `./data:/app/data` volume in `docker-compose.yml`:
-- SQLite database persists under `./data`
-- Uploaded project files persist under `./data/projects`
-- DB file path on host: `data/building_intelligence.sqlite3`
-- DB file path in backend container: `/app/data/building_intelligence.sqlite3`
-
-### SQLite + sqlite-vec note
-
-`chunk_embeddings` is a `sqlite-vec` virtual table. Generic SQLite viewers often cannot read it correctly unless the `sqlite-vec` extension is loaded in that viewer session.
-Use backend runtime checks if needed:
-
-```bash
-docker compose exec backend uv run python -c "from backend.db.database import get_connection; c=get_connection(); print(c.execute('select count(*) from chunk_embeddings').fetchone()[0]); c.close()"
-```
-
-## API endpoints
+## API
 
 ```text
+GET    /api/v1/me
+
 GET    /api/v1/projects
 POST   /api/v1/projects
 GET    /api/v1/projects/{id}
@@ -188,6 +189,7 @@ DELETE /api/v1/projects/{id}/files/{file_id}
 
 POST   /api/v1/projects/{id}/chat
 GET    /api/v1/projects/{id}/chat
+GET    /api/v1/projects/{id}/chat/export
 DELETE /api/v1/projects/{id}/chat
 
 GET    /api/v1/projects/{id}/carbon
@@ -195,74 +197,75 @@ GET    /api/v1/projects/{id}/carbon
 GET    /health
 ```
 
-## Technical decisions & trade-offs
+Full interactive documentation is available at `/docs` when the backend is running.
 
-| Decision | Rationale | Trade-off |
-|----------|-----------|-----------|
-| SQLite + sqlite-vec | Zero infrastructure, fully reproducible | Not suitable for concurrent writes at scale |
-| Groq free tier | No cost, fast inference, no credit card | Rate limits (30 req/min), open-source models only |
-| Connector pattern | Adding a source = 1 class, no pipeline changes | Slightly more boilerplate per connector |
-| Synthetic PDFs | Fully public, reproducible demo | Less realistic than real inspection reports |
-| ICE Database v3 factors | Open, widely used | Generic - not certifiable without supplier EPDs |
+All `/api/v1` routes require an OIDC bearer token when `AUTH_ENABLED=true` (`/health` stays open).
+See [docs/authentication.md](docs/authentication.md) for Keycloak and Microsoft Entra ID setup.
+Security headers, upload validation, rate limits and the production startup guard are described in
+[docs/security.md](docs/security.md); report vulnerabilities as explained in [SECURITY.md](SECURITY.md).
 
-## Routing architecture trade-offs
+## Tests
 
-| Dimension | Custom router | LangGraph agent |
-|----------|---------------|-----------|
-| Routing logic | Keyword frequency | LLM decision |
-| Dependencies | None | `langgraph`, `groq`, `langchain-core` |
-| Explainability | Low | High - tool execution is inspectable |
-| Industry alignment | Poor | Strong |
-| Complexity | Low | Medium |
+Tests run against a real PostgreSQL server; each test creates and drops its own database.
 
-## CSRD / Carbon module
+```bash
+docker compose up -d db
+cd backend
+uv sync --extra dev
+uv run pytest ../tests
+```
 
-Embodied carbon (scope A1-A3) is estimated from IFC material quantities x ICE Database v3 factors, aggregated per material and reported under **ESRS E1-6**.
+Set `TEST_DATABASE_URL` (environment or `.env`) to use another server; it must be a superuser, the suite creates throw-away databases and `bi_test_*` roles and runs as a non-superuser app role. Tests use the small `all-MiniLM-L6-v2` model (override with `TEST_EMBEDDING_MODEL`) and never call a real LLM.
 
-**Limitations:** generic factors, not certifiable without supplier Environmental Product Declarations (EPDs). Clearly documented in the UI.
+The citation-grounded QA evaluation harness (retrieval recall@k/MRR, opt-in answer, citation and abstention metrics on a FR/DE/NL/EN synthetic corpus) is documented in [docs/eval.md](docs/eval.md).
 
-## Demo assets
+## Configuration reference
 
-### Demo video
-<video src="docs/assets/video.mp4" controls width="100%"></video>
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `DATABASE_URL` | `postgresql://bi_app:bi_app@localhost:5432/building_intelligence` | Runtime connection (`bi_app`, never a superuser) |
+| `DATABASE_MIGRATION_URL` | — (falls back to `DATABASE_URL`) | Schema owner (`bi_owner`) used by migrations |
+| `DB_MIGRATE_ON_STARTUP` | `verify` | `apply` runs pending migrations at startup (dev); `verify` refuses to start while some are pending |
+| `LLM_PROVIDER` | `mistral` | `mistral` or `anthropic` |
+| `LLM_MODEL` | `mistral-large-latest` | Model name for the chosen provider |
+| `MISTRAL_API_KEY` / `ANTHROPIC_API_KEY` | — | Key for the chosen provider |
+| `EMBEDDING_MODEL` | `BAAI/bge-m3` | Any model listed in `backend/core/embedding_constants.py` |
+| `AUTH_ENABLED` | `false` | Require OIDC tokens on `/api/v1` (see [docs/authentication.md](docs/authentication.md)) |
+| `OIDC_ISSUER_URL` / `OIDC_AUDIENCE` | — | Token issuer and accepted audiences |
+| `VITE_AUTH_ENABLED` | `false` | Enable the SPA login (Authorization Code + PKCE) |
+| `ENVIRONMENT` | `dev` | `dev`, `test`, `staging` or `prod`; staging/prod refuse insecure settings at startup (see [docs/security.md](docs/security.md)) |
+| `MAX_UPLOAD_SIZE_MB` / `ALLOWED_UPLOAD_EXTENSIONS` | `100` / `.pdf,.ifc` | Upload limits |
+| `RATE_LIMIT_ENABLED` | `true` | Per-user limits on chat and uploads |
 
-If the embedded player is not available in your Markdown viewer, open [the demo video](docs/assets/video.mp4) directly.
+Changing `EMBEDDING_MODEL` changes the vector dimension: the backend refuses to start until the `chunk_embeddings` table is dropped and project chunks are re-embedded. See [.env.example](.env.example) for every setting.
 
-### Project overview
-![Project board](docs/assets/project_board.png)
+## Carbon module limitations
 
-### Files tab
-![Files board](docs/assets/files_board.png)
+Embodied carbon is estimated with generic ICE Database v3 factors. Results are indicative and **not certifiable** without supplier Environmental Product Declarations (EPDs). The UI states this clearly.
 
-### Cadastre tab
-![Cadastre board](docs/assets/cadastre_board.png)
+## Screenshots
 
-### Chat interface
-![Chat board](docs/assets/chat_board.png)
+| Projects | Files |
+|----------|-------|
+| ![Projects](docs/assets/project_board.png) | ![Files](docs/assets/files_board.png) |
 
-### Carbon dashboard
-![Carbon dashboard](docs/assets/csrd_carbon_board.png)
+| Cadastre | Carbon dashboard |
+|----------|------------------|
+| ![Cadastre](docs/assets/cadastre_board.png) | ![Carbon](docs/assets/csrd_carbon_board.png) |
 
-## What would go to production tomorrow
+## Roadmap
 
-- The connector architecture and RAG pipeline
-- The SQLite schema (would migrate to PostgreSQL + pgvector)
-- The FastAPI layer and Pydantic schemas
+- [ ] Schema migrations with Alembic and a connection pool
+- [ ] Re-embedding command for embedding model changes
+- [ ] Supplier EPD database for certifiable carbon figures
+- [ ] Multi-building portfolio view with CSRD dashboard
+- [ ] IoT / BMS time-series integration (MQTT)
+- [ ] Additional open data sources (Copernicus, ADEME carbon API)
 
-## What would be thrown away
+## Contributing
 
-- Synthetic PDF samples -> replaced by real anonymised inspection reports
-- Generic ICE carbon factors -> replaced by supplier EPD database
-- Groq free tier -> replaced by a self-hosted or enterprise LLM
+Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
-## If we had 3 more months
+## License
 
-- Real-time IoT integration (MQTT -> time-series anomaly detection)
-- Computer vision on inspection photos (crack detection, YOLOv8)
-- Multi-building portfolio view with CSRD dashboard
-
-
----
-
-*Deadline: Friday 5 June 2026*
-
+Released under the [MIT License](LICENSE).

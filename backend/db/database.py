@@ -1,19 +1,25 @@
-"""SQLite database layer with sqlite-vec integration for vector retrieval."""
+"""PostgreSQL database layer with pgvector integration for vector retrieval."""
 
 from __future__ import annotations
 
 import json
-import sqlite3
-from pathlib import Path
+from datetime import datetime
 from typing import Any, Sequence
+from uuid import UUID
 
-import sqlite_vec
+import psycopg
+from psycopg.pq import TransactionStatus
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
-from backend.core.embedding_constants import embedding_dimension_for_model
 from backend.core.config import settings
-from backend.core.paths import DB_PATH, PROJECT_FILES_DIR
+from backend.core.embedding_constants import embedding_dimension_for_model
 
-TABLE_NAMES: tuple[str, ...] = (
+Connection = psycopg.Connection
+
+# Tenant-owned tables: `tenant_id` column, row-level security forced (migrations 0003, 0004,
+# 0006 for the RBAC memberships, 0007 for the audit log, 0008 for local-account invitations).
+TENANT_TABLE_NAMES: tuple[str, ...] = (
     "projects",
     "files",
     "chunks",
@@ -21,538 +27,460 @@ TABLE_NAMES: tuple[str, ...] = (
     "chat_messages",
     "carbon_reports",
     "pipeline_runs",
+    "tenant_memberships",
+    "project_memberships",
+    "tenant_role_mappings",
+    "audit_events",
+    "tenant_invitations",
 )
+# Tenant tables the runtime role may only INSERT into and SELECT from (migration 0007).
+APPEND_ONLY_TABLE_NAMES: tuple[str, ...] = ("audit_events",)
+# Shared tables read before the tenant is known (no RLS). The runtime role may only read
+# READ_ONLY_TABLE_NAMES; tenants are managed by the owner role (`python -m backend.tenants`).
+READ_ONLY_TABLE_NAMES: tuple[str, ...] = ("tenants", "tenant_identities")
+# Shared credential tables of local accounts (migration 0008): the runtime role has no privilege
+# at all on them; it reaches them only through the `local_auth_*` SECURITY DEFINER functions.
+PRIVATE_TABLE_NAMES: tuple[str, ...] = (
+    "local_credentials",
+    "refresh_token_families",
+    "refresh_tokens",
+    "password_reset_tokens",
+)
+SHARED_TABLE_NAMES: tuple[str, ...] = (*READ_ONLY_TABLE_NAMES, "users", "user_identities", *PRIVATE_TABLE_NAMES)
+TABLE_NAMES: tuple[str, ...] = (*TENANT_TABLE_NAMES, *SHARED_TABLE_NAMES)
 
 
-def _resolve_db_path(db_path: str | Path | None) -> str:
-    """Resolve and prepare a sqlite3 database path.
-
-    Parameters:
-        db_path: Optional custom path (or ':memory:'). If omitted, uses the backend default DB path.
-
-    Returns:
-        A sqlite3-compatible string path.
-
-    Side effects:
-        Creates parent directories for file-based database paths.
-    """
-    candidate = DB_PATH if db_path is None else db_path
-    if isinstance(candidate, str) and candidate == ":memory:":
-        return candidate
-
-    resolved = Path(candidate).expanduser().resolve()
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    return str(resolved)
-
-
-def get_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
-    """Create a SQLite connection with sqlite-vec loaded and foreign keys enabled.
+def get_connection(database_url: str | None = None) -> Connection:
+    """Open a PostgreSQL connection returning rows as dictionaries.
 
     Parameters:
-        db_path: Optional database override path. Use ':memory:' for ephemeral tests.
+        database_url: Optional libpq connection string. Defaults to `settings.DATABASE_URL`.
 
     Returns:
-        A configured sqlite3 connection using Row-based dict-like access.
+        A psycopg connection in autocommit mode with dict rows.
 
-    Side effects:
-        Loads the sqlite-vec extension on the connection.
+    Notes:
+        Autocommit keeps each statement in its own transaction, so long-lived
+        connections (background ingestion, agent tools) never sit idle in a transaction.
     """
-    # LangChain agents may execute tools in worker threads, so chat-time reads
-    # must be allowed to reuse the same SQLite connection across threads.
-    connection = sqlite3.connect(_resolve_db_path(db_path), check_same_thread=False)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON;")
-    connection.enable_load_extension(True)
+    return psycopg.connect(
+        database_url or settings.DATABASE_URL,
+        autocommit=True,
+        row_factory=dict_row,
+    )
+
+
+def get_db_connection(database_url: str | None = None) -> Connection:
+    """Open a short-lived connection for one API request."""
+    return get_connection(database_url=database_url)
+
+
+def vector_literal(embedding: Sequence[float]) -> str:
+    """Serialize a vector to pgvector's text input format (`[x1,x2,...]`)."""
+    return "[" + ",".join(repr(float(value)) for value in embedding) + "]"
+
+
+def json_value(value: Any, default: Any) -> Any:
+    """Return a decoded JSON payload whether the driver gave a str or an object."""
+    if value is None:
+        return default
+    if isinstance(value, (dict, list)):
+        return value
     try:
-        sqlite_vec.load(connection)
-    finally:
-        connection.enable_load_extension(False)
-    return connection
+        return json.loads(str(value))
+    except json.JSONDecodeError:
+        return default
 
 
-def get_db_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
-    """Compatibility helper used by API routes for short-lived DB connections."""
-    return get_connection(db_path=db_path)
+def iso_timestamp(value: Any) -> str:
+    """Render a DB timestamp as an ISO-8601 string (empty string when missing)."""
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value)
 
 
-def init_db(connection: sqlite3.Connection | None = None) -> None:
-    """Create all required tables and indexes when absent.
+def _existing_embedding_dimension(conn: Connection) -> int | None:
+    row = conn.execute(
+        """
+        SELECT a.atttypmod AS dim
+        FROM pg_attribute a
+        JOIN pg_class c ON c.oid = a.attrelid
+        WHERE c.relname = 'chunk_embeddings'
+          AND c.relnamespace = to_regnamespace(current_schema())
+          AND a.attname = 'embedding'
+        """
+    ).fetchone()
+    return int(row["dim"]) if row else None
 
-    Parameters:
-        connection: Optional external connection. If omitted, this function opens and closes one.
 
-    Returns:
-        None.
+def check_embedding_dimension(conn: Connection) -> None:
+    """Fail when the stored vector dimension does not match the configured embedding model.
 
-    Side effects:
-        Creates schema objects in SQLite and ensures project file root exists on disk.
+    Raises:
+        RuntimeError: the `chunk_embeddings` table must be rebuilt after a model change.
     """
-    PROJECT_FILES_DIR.mkdir(parents=True, exist_ok=True)
-
-    should_close = connection is None
-    conn = connection or get_connection()
-
-    try:
-        embedding_dim = embedding_dimension_for_model(settings.EMBEDDING_MODEL)
-        conn.executescript(
-            f"""
-            CREATE TABLE IF NOT EXISTS projects (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                description TEXT,
-                address TEXT,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE TABLE IF NOT EXISTS files (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                filename TEXT NOT NULL,
-                file_type TEXT NOT NULL,
-                file_path TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE TABLE IF NOT EXISTS chunks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
-                source_type TEXT NOT NULL,
-                text TEXT NOT NULL,
-                metadata TEXT NOT NULL DEFAULT '{{}}',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE VIRTUAL TABLE IF NOT EXISTS chunk_embeddings
-            USING vec0(
-                chunk_id INTEGER PRIMARY KEY,
-                embedding FLOAT[{embedding_dim}]
-            );
-
-            CREATE TABLE IF NOT EXISTS chat_messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                role TEXT NOT NULL,
-                content TEXT NOT NULL,
-                sources TEXT NOT NULL DEFAULT '[]',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE TABLE IF NOT EXISTS carbon_reports (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
-                material TEXT NOT NULL,
-                volume_m3 REAL NOT NULL,
-                carbon_kgco2e REAL NOT NULL,
-                factor_source TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS pipeline_runs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
-                status TEXT NOT NULL,
-                chunk_count INTEGER NOT NULL DEFAULT 0,
-                error_msg TEXT,
-                duration_ms INTEGER,
-                run_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_files_project_id ON files(project_id);
-            CREATE INDEX IF NOT EXISTS idx_chunks_project_id ON chunks(project_id);
-            CREATE INDEX IF NOT EXISTS idx_chunks_file_id ON chunks(file_id);
-            CREATE INDEX IF NOT EXISTS idx_chat_messages_project_id ON chat_messages(project_id);
-            CREATE INDEX IF NOT EXISTS idx_carbon_reports_project_id ON carbon_reports(project_id);
-            CREATE INDEX IF NOT EXISTS idx_pipeline_runs_project_id ON pipeline_runs(project_id);
-            """
+    embedding_dim = embedding_dimension_for_model(settings.EMBEDDING_MODEL)
+    stored_dim = _existing_embedding_dimension(conn)
+    if stored_dim is not None and stored_dim != embedding_dim:
+        msg = (
+            f"chunk_embeddings stores {stored_dim}-dim vectors but EMBEDDING_MODEL "
+            f"'{settings.EMBEDDING_MODEL}' produces {embedding_dim}. Drop the "
+            "chunk_embeddings table and re-embed project chunks after changing models."
         )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        if should_close:
-            conn.close()
+        raise RuntimeError(msg)
 
 
-def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
-    """Convert sqlite rows to plain Python dictionaries.
+def _insert_returning_id(connection: Connection, query: str, params: Sequence[Any]) -> int:
+    row = connection.execute(query + " RETURNING id", params).fetchone()
+    if row is None:  # pragma: no cover - INSERT ... RETURNING always yields a row
+        msg = "Insert did not return an id."
+        raise RuntimeError(msg)
+    return int(row["id"])
 
-    Parameters:
-        row: A sqlite3.Row result instance.
 
-    Returns:
-        A dictionary with identical keys and values.
-
-    Side effects:
-        None.
-    """
-    return dict(row)
+# Every helper below reads or writes tenant-owned tables. Call them inside
+# `backend.db.tenancy.tenant_tx`: row-level security then scopes them to the transaction's
+# tenant, and inserts take `tenant_id` (and the author columns) from it by default.
 
 
 def create_project(
-    connection: sqlite3.Connection,
+    connection: Connection,
     name: str,
     description: str | None = None,
     address: str | None = None,
 ) -> int:
-    """Insert one project.
-
-    Parameters:
-        connection: Active SQLite connection.
-        name: Project name.
-        description: Optional description text.
-        address: Optional building/site address.
-
-    Returns:
-        The inserted project id.
-
-    Side effects:
-        Inserts into `projects` and commits.
-    """
-    cursor = connection.execute(
-        "INSERT INTO projects (name, description, address) VALUES (?, ?, ?)",
+    """Insert one project and return its id."""
+    return _insert_returning_id(
+        connection,
+        "INSERT INTO projects (name, description, address) VALUES (%s, %s, %s)",
         (name, description, address),
     )
-    connection.commit()
-    return int(cursor.lastrowid)
 
 
-def get_project(connection: sqlite3.Connection, project_id: int) -> dict[str, Any] | None:
-    """Read one project by id.
-
-    Parameters:
-        connection: Active SQLite connection.
-        project_id: Project id.
-
-    Returns:
-        A project dictionary or None if missing.
-
-    Side effects:
-        Executes a SELECT query.
-    """
-    row = connection.execute(
-        "SELECT id, name, description, address, created_at FROM projects WHERE id = ?",
+def get_project(connection: Connection, project_id: int) -> dict[str, Any] | None:
+    """Read one project by id, or None when missing."""
+    return connection.execute(
+        "SELECT id, name, description, address, created_at FROM projects WHERE id = %s",
         (project_id,),
     ).fetchone()
-    return _row_to_dict(row) if row else None
 
 
-def get_project_with_file_count(connection: sqlite3.Connection, project_id: int) -> dict[str, Any] | None:
+def get_project_with_file_count(connection: Connection, project_id: int) -> dict[str, Any] | None:
     """Read one project by id with aggregated linked file count."""
-    row = connection.execute(
+    return connection.execute(
         """
-        SELECT
-            p.id,
-            p.name,
-            p.description,
-            p.address,
-            p.created_at,
-            COUNT(f.id) AS file_count
+        SELECT p.id, p.name, p.description, p.address, p.created_at, COUNT(f.id) AS file_count
         FROM projects p
-        LEFT JOIN files f ON f.project_id = p.id
-        WHERE p.id = ?
+        LEFT JOIN files f ON f.tenant_id = p.tenant_id AND f.project_id = p.id
+        WHERE p.id = %s
         GROUP BY p.id
         """,
         (project_id,),
     ).fetchone()
-    return _row_to_dict(row) if row else None
 
 
-def list_projects(connection: sqlite3.Connection) -> list[dict[str, Any]]:
-    """Read all projects.
+def list_projects(connection: Connection, member_id: UUID | None = None) -> list[dict[str, Any]]:
+    """Read the tenant's projects with file counts, newest first.
 
-    Parameters:
-        connection: Active SQLite connection.
-
-    Returns:
-        A list of project dictionaries ordered by newest first.
-
-    Side effects:
-        Executes a SELECT query.
+    `member_id`: only projects where that user holds a project role (RBAC visibility).
     """
-    rows = connection.execute(
-        """
-        SELECT
-            p.id,
-            p.name,
-            p.description,
-            p.address,
-            p.created_at,
-            COUNT(f.id) AS file_count
+    member_filter = (
+        "WHERE EXISTS (SELECT 1 FROM project_memberships pm "
+        "WHERE pm.tenant_id = p.tenant_id AND pm.project_id = p.id AND pm.user_id = %(member_id)s)"
+        if member_id is not None
+        else ""
+    )
+    return connection.execute(
+        f"""
+        SELECT p.id, p.name, p.description, p.address, p.created_at, COUNT(f.id) AS file_count
         FROM projects p
-        LEFT JOIN files f ON f.project_id = p.id
+        LEFT JOIN files f ON f.tenant_id = p.tenant_id AND f.project_id = p.id
+        {member_filter}
         GROUP BY p.id
         ORDER BY p.id DESC
-        """
+        """,
+        {"member_id": member_id},
     ).fetchall()
-    return [_row_to_dict(row) for row in rows]
+
+
+def update_project(
+    connection: Connection, project_id: int, changes: dict[str, str | None]
+) -> bool:
+    """Update name/description/address of one project; False when it does not exist."""
+    allowed = {"name", "description", "address"}
+    columns = [column for column in changes if column in allowed]
+    if not columns:
+        return get_project(connection, project_id) is not None
+    assignments = ", ".join(f"{column} = %({column})s" for column in columns)
+    params = {column: changes[column] for column in columns} | {"project_id": project_id}
+    return bool(connection.execute(f"UPDATE projects SET {assignments} WHERE id = %(project_id)s", params).rowcount)
+
+
+def allocate_file_id(connection: Connection) -> int:
+    """Reserve a file id before the row is inserted (the id is part of the storage key)."""
+    row = connection.execute("SELECT nextval(pg_get_serial_sequence('files', 'id')) AS id").fetchone()
+    return int(row["id"])
 
 
 def create_file(
-    connection: sqlite3.Connection,
+    connection: Connection,
     project_id: int,
     filename: str,
     file_type: str,
-    file_path: str,
+    file_path: str | None = None,
     status: str = "pending",
+    *,
+    storage_key: str | None = None,
+    file_id: int | None = None,
 ) -> int:
-    """Insert one project file metadata row.
+    """Insert one project file metadata row and return its id.
 
-    Parameters:
-        connection: Active SQLite connection.
-        project_id: Parent project id.
-        filename: Original file name.
-        file_type: Canonical type label (e.g. pdf, ifc, csv).
-        file_path: Saved filesystem path.
-        status: Current pipeline status.
-
-    Returns:
-        The inserted file id.
-
-    Side effects:
-        Inserts into `files` and commits.
+    Stored uploads have a `storage_key` (relative to STORAGE_ROOT, see `backend.core.storage`);
+    `file_path` is only for files living outside the storage root (legacy rows, eval corpus).
+    `file_id` comes from `allocate_file_id` when the id is needed before the insert.
     """
-    cursor = connection.execute(
+    if file_id is None:
+        return _insert_returning_id(
+            connection,
+            """
+            INSERT INTO files (project_id, filename, file_type, file_path, storage_key, status)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            (project_id, filename, file_type, file_path, storage_key, status),
+        )
+    return _insert_returning_id(
+        connection,
         """
-        INSERT INTO files (project_id, filename, file_type, file_path, status)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO files (id, project_id, filename, file_type, file_path, storage_key, status)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
         """,
-        (project_id, filename, file_type, file_path, status),
+        (file_id, project_id, filename, file_type, file_path, storage_key, status),
     )
-    connection.commit()
-    return int(cursor.lastrowid)
 
 
-def list_files(connection: sqlite3.Connection, project_id: int) -> list[dict[str, Any]]:
-    """Read file metadata for a project.
-
-    Parameters:
-        connection: Active SQLite connection.
-        project_id: Parent project id.
-
-    Returns:
-        A list of file dictionaries ordered by newest first.
-
-    Side effects:
-        Executes a SELECT query.
-    """
-    rows = connection.execute(
+def get_file(connection: Connection, project_id: int, file_id: int) -> dict[str, Any] | None:
+    """Read one file of a project, or None when missing."""
+    return connection.execute(
         """
-        SELECT id, project_id, filename, file_type, file_path, status, created_at
+        SELECT id, project_id, filename, file_type, file_path, storage_key, status, created_at, uploaded_by
         FROM files
-        WHERE project_id = ?
+        WHERE id = %s AND project_id = %s
+        """,
+        (file_id, project_id),
+    ).fetchone()
+
+
+def list_files(connection: Connection, project_id: int) -> list[dict[str, Any]]:
+    """Read file metadata for a project, newest first."""
+    return connection.execute(
+        """
+        SELECT id, project_id, filename, file_type, file_path, storage_key, status, created_at, uploaded_by
+        FROM files
+        WHERE project_id = %s
         ORDER BY id DESC
         """,
         (project_id,),
     ).fetchall()
-    return [_row_to_dict(row) for row in rows]
 
 
 def create_chunk(
-    connection: sqlite3.Connection,
+    connection: Connection,
     project_id: int,
     file_id: int | None,
     source_type: str,
     text: str,
     metadata: dict[str, Any] | None = None,
 ) -> int:
-    """Insert one extracted chunk.
-
-    Parameters:
-        connection: Active SQLite connection.
-        project_id: Parent project id.
-        file_id: Optional source file id.
-        source_type: Source type tag.
-        text: Chunk text payload.
-        metadata: Optional structured metadata serialized as JSON.
-
-    Returns:
-        The inserted chunk id.
-
-    Side effects:
-        Inserts into `chunks` and commits.
-    """
-    payload = json.dumps(metadata or {}, ensure_ascii=False)
-    cursor = connection.execute(
+    """Insert one extracted chunk and return its id."""
+    return _insert_returning_id(
+        connection,
         """
         INSERT INTO chunks (project_id, file_id, source_type, text, metadata)
-        VALUES (?, ?, ?, ?, ?)
+        VALUES (%s, %s, %s, %s, %s)
         """,
-        (project_id, file_id, source_type, text, payload),
+        (project_id, file_id, source_type, text, Jsonb(metadata or {})),
     )
-    connection.commit()
-    return int(cursor.lastrowid)
 
 
 def list_chunks(
-    connection: sqlite3.Connection,
+    connection: Connection,
     project_id: int,
     file_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Read chunks for a project (optionally restricted to one file).
-
-    Parameters:
-        connection: Active SQLite connection.
-        project_id: Parent project id.
-        file_id: Optional file filter.
-
-    Returns:
-        A list of chunk dictionaries ordered by insertion, with metadata deserialized.
-
-    Side effects:
-        Executes one SELECT query.
+    """Read chunks for a project (optionally restricted to one file), in insertion order."""
+    query = """
+        SELECT id, project_id, file_id, source_type, text, metadata, created_at
+        FROM chunks
+        WHERE project_id = %s
     """
-    if file_id is None:
-        rows = connection.execute(
-            """
-            SELECT id, project_id, file_id, source_type, text, metadata, created_at
-            FROM chunks
-            WHERE project_id = ?
-            ORDER BY id ASC
-            """,
-            (project_id,),
-        ).fetchall()
-    else:
-        rows = connection.execute(
-            """
-            SELECT id, project_id, file_id, source_type, text, metadata, created_at
-            FROM chunks
-            WHERE project_id = ? AND file_id = ?
-            ORDER BY id ASC
-            """,
-            (project_id, file_id),
-        ).fetchall()
-
-    parsed: list[dict[str, Any]] = []
-    for row in rows:
-        row_dict = _row_to_dict(row)
-        row_dict["metadata"] = json.loads(row_dict["metadata"])
-        parsed.append(row_dict)
-    return parsed
+    params: list[Any] = [project_id]
+    if file_id is not None:
+        query += " AND file_id = %s"
+        params.append(file_id)
+    query += " ORDER BY id ASC"
+    return connection.execute(query, params).fetchall()
 
 
 def upsert_chunk_embedding(
-    connection: sqlite3.Connection,
+    connection: Connection,
     chunk_id: int,
     embedding: Sequence[float],
 ) -> None:
-    """Insert or replace one chunk embedding row.
-
-    Parameters:
-        connection: Active SQLite connection.
-        chunk_id: Linked chunk id.
-        embedding: Numeric embedding vector matching configured dimension.
-
-    Returns:
-        None.
-
-    Side effects:
-        Deletes prior vector for chunk_id, inserts new vector bytes, and commits.
-    """
+    """Insert or replace the embedding vector of one chunk."""
     vector = [float(value) for value in embedding]
     embedding_dim = embedding_dimension_for_model(settings.EMBEDDING_MODEL)
     if len(vector) != embedding_dim:
         msg = f"Embedding length must be {embedding_dim}, got {len(vector)}."
         raise ValueError(msg)
 
-    connection.execute("DELETE FROM chunk_embeddings WHERE chunk_id = ?", (chunk_id,))
-    connection.execute(
-        "INSERT INTO chunk_embeddings (chunk_id, embedding) VALUES (?, ?)",
-        (chunk_id, sqlite_vec.serialize_float32(vector)),
-    )
-    connection.commit()
+    # tenant_id / project_id are denormalized from the chunk (visible to this tenant only).
+    inserted = connection.execute(
+        """
+        INSERT INTO chunk_embeddings (chunk_id, tenant_id, project_id, embedding)
+        SELECT c.id, c.tenant_id, c.project_id, %s::vector
+        FROM chunks c
+        WHERE c.id = %s
+        ON CONFLICT (chunk_id) DO UPDATE SET embedding = EXCLUDED.embedding
+        """,
+        (vector_literal(vector), chunk_id),
+    ).rowcount
+    if inserted != 1:
+        msg = f"Chunk {chunk_id} not found."
+        raise ValueError(msg)
 
 
-def get_chunk_embedding(connection: sqlite3.Connection, chunk_id: int) -> bytes | None:
-    """Read serialized embedding bytes for one chunk.
-
-    Parameters:
-        connection: Active SQLite connection.
-        chunk_id: Linked chunk id.
-
-    Returns:
-        Serialized float32 bytes or None when missing.
-
-    Side effects:
-        Executes one SELECT query.
-    """
+def get_chunk_embedding(connection: Connection, chunk_id: int) -> list[float] | None:
+    """Read the embedding vector of one chunk, or None when missing."""
     row = connection.execute(
-        "SELECT embedding FROM chunk_embeddings WHERE chunk_id = ?",
+        "SELECT embedding::text AS embedding FROM chunk_embeddings WHERE chunk_id = %s",
         (chunk_id,),
     ).fetchone()
-    return bytes(row["embedding"]) if row else None
+    return [float(value) for value in json.loads(row["embedding"])] if row else None
+
+
+def _set_vector_search_settings(connection: Connection) -> None:
+    """Transaction-local pgvector settings that keep ANN recall under RLS filtering.
+
+    With a global HNSW index, RLS and the project filter are applied *after* the index scan.
+    Without iterative scans the scan stops after `hnsw.ef_search` candidates, so a small tenant
+    silently gets fewer than `k` rows (ADR 0001 spike: 0 of 10). Iterative scans (pgvector >= 0.8)
+    keep scanning until LIMIT is satisfied, bounded by `hnsw.max_scan_tuples`.
+    """
+    connection.execute(
+        """
+        SELECT set_config('hnsw.iterative_scan', %s, true),
+               set_config('hnsw.ef_search', %s, true),
+               set_config('hnsw.max_scan_tuples', %s, true)
+        """,
+        (
+            settings.VECTOR_HNSW_ITERATIVE_SCAN,
+            str(int(settings.VECTOR_HNSW_EF_SEARCH)),
+            str(int(settings.VECTOR_HNSW_MAX_SCAN_TUPLES)),
+        ),
+    )
+
+
+def search_similar_chunks(
+    connection: Connection,
+    project_id: int,
+    query_embedding: Sequence[float],
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Return the project chunks closest to a query vector (cosine distance, ascending).
+
+    Must run inside a transaction (`tenant_tx`): the pgvector settings are transaction-local.
+    Candidates are taken from `chunk_embeddings` alone (tenant_id / project_id are denormalized
+    there, so RLS and the project filter need no join), materialized, then joined to `chunks`
+    and re-sorted, because `relaxed_order` iterative scans may return them slightly out of order.
+    For a selective filter (a project, a small tenant) the planner usually prefers the
+    (tenant_id, project_id) B-tree and an exact sort; large tenants go through HNSW.
+    """
+    if connection.info.transaction_status == TransactionStatus.IDLE:
+        msg = "search_similar_chunks must run inside a transaction (backend.db.tenancy.tenant_tx)."
+        raise RuntimeError(msg)
+    _set_vector_search_settings(connection)
+    return connection.execute(
+        """
+        WITH candidates AS MATERIALIZED (
+            SELECT e.chunk_id, e.embedding <=> %(query)s::vector AS distance
+            FROM chunk_embeddings e
+            WHERE e.project_id = %(project_id)s
+            ORDER BY e.embedding <=> %(query)s::vector
+            LIMIT %(limit)s
+        )
+        SELECT c.id, c.project_id, c.text, c.metadata, cand.distance
+        FROM candidates cand
+        JOIN chunks c ON c.id = cand.chunk_id
+        ORDER BY cand.distance ASC, c.id ASC
+        """,
+        {"query": vector_literal(query_embedding), "project_id": project_id, "limit": int(limit)},
+    ).fetchall()
 
 
 def create_chat_message(
-    connection: sqlite3.Connection,
+    connection: Connection,
     project_id: int,
     role: str,
     content: str,
     sources: list[dict[str, Any]] | None = None,
+    provenance: dict[str, Any] | None = None,
 ) -> int:
-    """Insert one chat message.
+    """Insert one chat message and return its id.
 
-    Parameters:
-        connection: Active SQLite connection.
-        project_id: Parent project id.
-        role: Message role (user/assistant/system).
-        content: Message text content.
-        sources: Optional citation/source payload serialized to JSON.
-
-    Returns:
-        The inserted chat message id.
-
-    Side effects:
-        Inserts into `chat_messages` and commits.
+    `provenance` carries the AI-generation metadata of assistant messages (None for user input).
     """
-    payload = json.dumps(sources or [], ensure_ascii=False)
-    cursor = connection.execute(
+    return _insert_returning_id(
+        connection,
         """
-        INSERT INTO chat_messages (project_id, role, content, sources)
-        VALUES (?, ?, ?, ?)
+        INSERT INTO chat_messages (project_id, role, content, sources, provenance)
+        VALUES (%s, %s, %s, %s, %s)
         """,
-        (project_id, role, content, payload),
+        (
+            project_id,
+            role,
+            content,
+            Jsonb(sources or []),
+            Jsonb(provenance) if provenance is not None else None,
+        ),
     )
-    connection.commit()
-    return int(cursor.lastrowid)
 
 
-def list_chat_messages(connection: sqlite3.Connection, project_id: int) -> list[dict[str, Any]]:
-    """Read chat messages for a project.
+_ALL_USERS: Any = object()
 
-    Parameters:
-        connection: Active SQLite connection.
-        project_id: Parent project id.
 
-    Returns:
-        A list of chat message dictionaries ordered oldest to newest, with sources deserialized.
+def list_chat_messages(
+    connection: Connection, project_id: int, user_id: UUID | None | Any = _ALL_USERS
+) -> list[dict[str, Any]]:
+    """Read chat messages for a project, oldest to newest.
 
-    Side effects:
-        Executes one SELECT query.
+    `user_id`: only that user's thread (per-user threads, ADR 0002). Omitted: every thread,
+    including messages without an author (stored before per-user threads).
     """
-    rows = connection.execute(
+    if user_id is _ALL_USERS:
+        return connection.execute(
+            """
+            SELECT id, project_id, user_id, role, content, sources, provenance, created_at
+            FROM chat_messages
+            WHERE project_id = %s
+            ORDER BY id ASC
+            """,
+            (project_id,),
+        ).fetchall()
+    return connection.execute(
         """
-        SELECT id, project_id, role, content, sources, created_at
+        SELECT id, project_id, user_id, role, content, sources, provenance, created_at
         FROM chat_messages
-        WHERE project_id = ?
+        WHERE project_id = %s AND user_id IS NOT DISTINCT FROM %s
         ORDER BY id ASC
         """,
-        (project_id,),
+        (project_id, user_id),
     ).fetchall()
-
-    parsed: list[dict[str, Any]] = []
-    for row in rows:
-        row_dict = _row_to_dict(row)
-        row_dict["sources"] = json.loads(row_dict["sources"])
-        parsed.append(row_dict)
-    return parsed
 
 
 def create_carbon_report(
-    connection: sqlite3.Connection,
+    connection: Connection,
     project_id: int,
     file_id: int | None,
     material: str,
@@ -560,80 +488,40 @@ def create_carbon_report(
     carbon_kgco2e: float,
     factor_source: str,
 ) -> int:
-    """Insert one carbon report line.
-
-    Parameters:
-        connection: Active SQLite connection.
-        project_id: Parent project id.
-        file_id: Optional source file id.
-        material: Material name/category.
-        volume_m3: Volume in cubic meters.
-        carbon_kgco2e: Embodied carbon estimate.
-        factor_source: Name/version of emissions factor source.
-
-    Returns:
-        The inserted carbon report id.
-
-    Side effects:
-        Inserts into `carbon_reports` and commits.
-    """
-    cursor = connection.execute(
+    """Insert one carbon report line and return its id."""
+    return _insert_returning_id(
+        connection,
         """
         INSERT INTO carbon_reports (
             project_id, file_id, material, volume_m3, carbon_kgco2e, factor_source
         )
-        VALUES (?, ?, ?, ?, ?, ?)
+        VALUES (%s, %s, %s, %s, %s, %s)
         """,
         (project_id, file_id, material, volume_m3, carbon_kgco2e, factor_source),
     )
-    connection.commit()
-    return int(cursor.lastrowid)
 
 
 def list_carbon_reports(
-    connection: sqlite3.Connection,
+    connection: Connection,
     project_id: int,
     file_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Read carbon reports for a project (optionally filtered by file).
-
-    Parameters:
-        connection: Active SQLite connection.
-        project_id: Parent project id.
-        file_id: Optional file filter.
-
-    Returns:
-        A list of carbon report dictionaries ordered by insertion.
-
-    Side effects:
-        Executes one SELECT query.
+    """Read carbon reports for a project (optionally filtered by file), in insertion order."""
+    query = """
+        SELECT id, project_id, file_id, material, volume_m3, carbon_kgco2e, factor_source
+        FROM carbon_reports
+        WHERE project_id = %s
     """
-    if file_id is None:
-        rows = connection.execute(
-            """
-            SELECT id, project_id, file_id, material, volume_m3, carbon_kgco2e, factor_source
-            FROM carbon_reports
-            WHERE project_id = ?
-            ORDER BY id ASC
-            """,
-            (project_id,),
-        ).fetchall()
-    else:
-        rows = connection.execute(
-            """
-            SELECT id, project_id, file_id, material, volume_m3, carbon_kgco2e, factor_source
-            FROM carbon_reports
-            WHERE project_id = ? AND file_id = ?
-            ORDER BY id ASC
-            """,
-            (project_id, file_id),
-        ).fetchall()
-
-    return [_row_to_dict(row) for row in rows]
+    params: list[Any] = [project_id]
+    if file_id is not None:
+        query += " AND file_id = %s"
+        params.append(file_id)
+    query += " ORDER BY id ASC"
+    return connection.execute(query, params).fetchall()
 
 
 def create_pipeline_run(
-    connection: sqlite3.Connection,
+    connection: Connection,
     project_id: int,
     file_id: int | None,
     status: str,
@@ -641,73 +529,33 @@ def create_pipeline_run(
     error_msg: str | None = None,
     duration_ms: int | None = None,
 ) -> int:
-    """Insert one pipeline run audit record.
-
-    Parameters:
-        connection: Active SQLite connection.
-        project_id: Parent project id.
-        file_id: Optional source file id.
-        status: Run status label.
-        chunk_count: Number of generated chunks.
-        error_msg: Optional error details when failed.
-        duration_ms: Optional runtime in milliseconds.
-
-    Returns:
-        The inserted pipeline run id.
-
-    Side effects:
-        Inserts into `pipeline_runs` and commits.
-    """
-    cursor = connection.execute(
+    """Insert one pipeline run audit record and return its id."""
+    return _insert_returning_id(
+        connection,
         """
         INSERT INTO pipeline_runs (
             project_id, file_id, status, chunk_count, error_msg, duration_ms
         )
-        VALUES (?, ?, ?, ?, ?, ?)
+        VALUES (%s, %s, %s, %s, %s, %s)
         """,
         (project_id, file_id, status, chunk_count, error_msg, duration_ms),
     )
-    connection.commit()
-    return int(cursor.lastrowid)
 
 
 def list_pipeline_runs(
-    connection: sqlite3.Connection,
+    connection: Connection,
     project_id: int,
     file_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Read pipeline run history for a project (optionally filtered by file).
-
-    Parameters:
-        connection: Active SQLite connection.
-        project_id: Parent project id.
-        file_id: Optional file filter.
-
-    Returns:
-        A list of pipeline run dictionaries ordered newest first.
-
-    Side effects:
-        Executes one SELECT query.
+    """Read pipeline run history for a project (optionally filtered by file), newest first."""
+    query = """
+        SELECT id, project_id, file_id, status, chunk_count, error_msg, duration_ms, run_at
+        FROM pipeline_runs
+        WHERE project_id = %s
     """
-    if file_id is None:
-        rows = connection.execute(
-            """
-            SELECT id, project_id, file_id, status, chunk_count, error_msg, duration_ms, run_at
-            FROM pipeline_runs
-            WHERE project_id = ?
-            ORDER BY id DESC
-            """,
-            (project_id,),
-        ).fetchall()
-    else:
-        rows = connection.execute(
-            """
-            SELECT id, project_id, file_id, status, chunk_count, error_msg, duration_ms, run_at
-            FROM pipeline_runs
-            WHERE project_id = ? AND file_id = ?
-            ORDER BY id DESC
-            """,
-            (project_id, file_id),
-        ).fetchall()
-
-    return [_row_to_dict(row) for row in rows]
+    params: list[Any] = [project_id]
+    if file_id is not None:
+        query += " AND file_id = %s"
+        params.append(file_id)
+    query += " ORDER BY id DESC"
+    return connection.execute(query, params).fetchall()

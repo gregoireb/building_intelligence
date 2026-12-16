@@ -9,7 +9,7 @@ __pycache__/
 
 # DB
 backend/db/*.db
-data/*.sqlite3
+*.sqlite3
 
 # Data raw
 data/raw/
@@ -25,3 +25,6 @@ frontend/dist/
 # OS
 .DS_Store
 backend/.venv/
+
+# Evaluation run outputs
+data/eval/results/

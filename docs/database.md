@@ -1,0 +1,283 @@
+# Database: migrations, roles and tenancy
+
+Implements steps 2-9 of the [ADR implementation plan](adr/README.md): a plain-SQL migration
+runner ([ADR 0003](adr/0003-module-registry.md#migrations)), split database roles and
+multi-tenancy with row-level security ([ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md)).
+
+## Roles
+
+| Role | Attributes | Used by | Setting |
+|---|---|---|---|
+| `POSTGRES_USER` (`building`) | superuser | administration, role provisioning, tests, eval harness | `TEST_DATABASE_URL`, `EVAL_DATABASE_URL` |
+| `bi_owner` | `NOSUPERUSER NOBYPASSRLS`, owns every table | migrations | `DATABASE_MIGRATION_URL` |
+| `bi_app` | `NOSUPERUSER NOBYPASSRLS`, `SELECT/INSERT/UPDATE/DELETE` on tables, `USAGE/SELECT` on sequences | API and background jobs | `DATABASE_URL` |
+
+Row-level security (plan step 7) never applies to superusers or `BYPASSRLS` roles, and only
+applies to a table owner with `FORCE ROW LEVEL SECURITY`. The API therefore refuses to start when
+its `DATABASE_URL` role is a superuser, has `BYPASSRLS` (directly or through a role it is a member
+of) or owns application tables (`backend/db/bootstrap.py`). `DB_ALLOW_PRIVILEGED_RUNTIME_ROLE=true`
+disables the guard; do not use it outside throw-away setups (the test suite does not need it).
+
+The roles and grants are defined once, in [`backend/db/roles.sql`](../backend/db/roles.sql)
+(idempotent, run as a superuser connected to the application database). It:
+
+- creates or updates both roles (`LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`) and sets
+  their passwords, refusing to touch a role that is a superuser or has `BYPASSRLS`;
+- creates the `vector` extension (not a trusted extension: only a superuser can create it);
+- grants `USAGE, CREATE` on schema `public` to the owner and `USAGE` only to the app role;
+- transfers ownership of existing relations and functions in `public` to the owner (extension
+  members excepted): this adopts databases created by the former `init_db()`;
+- grants DML on existing tables and sequences to the app role, plus `ALTER DEFAULT PRIVILEGES
+  FOR ROLE bi_owner` so tables and sequences created by future migrations are granted
+  automatically;
+- keeps `schema_migrations`, `tenants` and `tenant_identities` read-only for the app role
+  (the tenant registry is managed with the owner role, see [Tenancy](#tenancy)), `audit_events`
+  append-only, and the local-account credential tables private (no privilege; `EXECUTE` on the
+  `local_auth_*` functions instead).
+
+A break-glass `bi_ops BYPASSRLS` role (ADR 0001) is not created yet.
+
+## Migrations
+
+```
+backend/db/migrations/<module_key>/NNNN_<snake_case_name>.sql
+```
+
+- `backend/db/migrate.py` applies modules in `MIGRATION_SOURCES` order (`core` first), files in
+  version order, each file in its own transaction together with its row in
+  `schema_migrations(module_key, version, name, checksum, applied_at)`.
+- A session advisory lock serializes concurrent runners (several replicas starting with
+  `apply`, a CLI run during a deploy); state is re-read after the lock is taken.
+- The SHA-256 checksum of each applied file is stored. Editing an applied migration makes both
+  `upgrade` and the API startup fail: never edit, add a new migration.
+- `{{EMBEDDING_DIM}}` is replaced by the dimension of `EMBEDDING_MODEL` at apply time (the
+  checksum covers the file as written).
+- Statements that cannot run in a transaction (`CREATE INDEX CONCURRENTLY`) are not supported yet.
+- `core/0001_baseline` is the DDL formerly run by `init_db()`, `core/0002` the AI Act
+  `chat_messages.provenance` column. Both use `IF NOT EXISTS`, so on a database built by
+  `init_db()` they are no-ops that only get recorded.
+- `core/0003_tenancy` (tenant registry, users, `tenant_id` everywhere with backfill to the
+  `default` tenant, composite foreign keys), `core/0004_row_level_security`,
+  `core/0005_file_storage_key`: see [Tenancy](#tenancy). `core/0006`/`0007`: RBAC and the audit
+  log; `core/0008_local_accounts`: local password accounts (private credential tables, functions,
+  `tenant_invitations`).
+- Module migrations (ADR 0003, plan step 14): add a `MigrationSource(key, directory)` to
+  `MIGRATION_SOURCES` (the directory may live under `backend/modules/<key>/migrations`). Every
+  new table must be tenant-owned: `tenant_id uuid NOT NULL DEFAULT app_current_tenant()`, RLS
+  enabled + forced with the `tenant_isolation` policy (copy `core/0004`), and listed in
+  `TENANT_TABLE_NAMES`. `tests/integration/test_row_level_security.py` fails otherwise.
+
+CLI, from the repository root (or `backend/` with `PYTHONPATH=..`):
+
+```bash
+uv run --project backend python -m backend.db.migrate status    # exit 1 unless up to date
+uv run --project backend python -m backend.db.migrate upgrade   # as DATABASE_MIGRATION_URL
+# --database-url URL overrides the connection string
+```
+
+### At startup
+
+`DB_MIGRATE_ON_STARTUP`:
+
+- `verify` (default, production): the API checks that every migration is applied unchanged and
+  refuses to start otherwise. Run `python -m backend.db.migrate upgrade` as a deploy step.
+- `apply` (local development; the Compose stack sets it): pending migrations are applied with
+  `DATABASE_MIGRATION_URL` first, then verified.
+
+Startup then checks the runtime-role guard, DML privileges of the app role on every
+application table (and that it cannot write the tenant registry), the stored embedding dimension,
+and, in dev mode, that `AUTH_DEV_TENANT` exists (created with the owner role when
+`DB_MIGRATE_ON_STARTUP=apply`).
+
+## Tenancy
+
+Shared schema, `tenant_id` on every tenant-owned row, PostgreSQL row-level security
+([ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md)).
+
+### Tables
+
+| Table | Scope | Notes |
+|---|---|---|
+| `tenants` | shared, read-only for `bi_app` | `id uuid`, `slug` (`^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$`, used in `X-Tenant` and `AUTH_DEV_TENANT`), `name`, `status` `active`/`suspended`. Migration `0003` creates `default`. |
+| `tenant_identities` | shared, read-only for `bi_app` | `(issuer, external_id) -> tenant_id`: maps the token tenant claim of an issuer (Entra `tid`, Keycloak organization, ...) to a tenant. |
+| `users`, `user_identities` | shared, no tenant data | JIT-provisioned on the first request: `(issuer, subject) -> user`. A local password account is one identity under `LOCAL_AUTH_ISSUER` (subject = user id) plus a credential. |
+| `local_credentials`, `refresh_token_families`, `refresh_tokens`, `password_reset_tokens` | shared, **no privilege for `bi_app`** | Migration `0008` ([local accounts](authentication.md#local-accounts)): argon2id hash and lockout counters, refresh token families (SHA-256 of rotating tokens, revocation), reset tokens. Reached only through the `SECURITY DEFINER` functions `local_auth_*` (owner, not executable by `PUBLIC`); startup and `roles.sql` enforce the grants. |
+| `projects`, `files`, `chunks`, `chunk_embeddings`, `chat_messages`, `carbon_reports`, `pipeline_runs` | tenant-owned, RLS forced | `tenant_id uuid NOT NULL DEFAULT app_current_tenant()`; `projects.created_by`, `files.uploaded_by`, `chat_messages.user_id` default to `app_current_user()`. |
+| `tenant_memberships`, `project_memberships`, `tenant_role_mappings` | tenant-owned, RLS forced | RBAC (ADR 0002, migration `0006`): `(tenant, user) -> tenant_role, can_create_projects, managed_by app/idp, status`; `(tenant, project, user) -> project_role` with composite FKs to `projects` and `tenant_memberships`; `(tenant, idp_value) -> tenant_role`. `0006` makes existing project creators project managers. See [authentication.md](authentication.md#roles-and-permissions). |
+| `tenant_invitations` | tenant-owned, RLS forced | Migration `0008`: invitations of local accounts (email, tenant role, SHA-256 of the one-time token, expiry, accepted/revoked). |
+| `audit_events` | tenant-owned, RLS forced, **append-only** | Migration `0007`. `bi_app` has `INSERT`/`SELECT` only (startup check); a trigger refuses `UPDATE`/`DELETE`/`TRUNCATE` for every role, the owner included. |
+
+Children reference their project with composite foreign keys `(tenant_id, project_id) ->
+projects(tenant_id, id)` (and `(tenant_id, file_id)`, `(tenant_id, project_id, chunk_id)` for
+embeddings), so a row can never point at another tenant's parent even if RLS were off.
+`chunk_embeddings` carries `tenant_id` and `project_id` (copied from its chunk) so vector search
+filters without a join. Indexes lead with `tenant_id`.
+
+### Row-level security and `tenant_tx`
+
+Every tenant-owned table has `ENABLE` + `FORCE ROW LEVEL SECURITY` and one policy
+`tenant_isolation ... USING (tenant_id = app_current_tenant()) WITH CHECK (same)`.
+`app_current_tenant()` reads the transaction-local setting `app.tenant_id` and returns `NULL` when
+unset: **no tenant, no rows** (and no writes). The owner role is subject to RLS too.
+
+Application code runs tenant work in short transactions (`backend/db/tenancy.py`):
+
+```python
+with tenant_tx(conn, tenant):            # BEGIN; set_config('app.tenant_id', ..., true)
+    project = get_project(conn, project_id)
+# COMMIT: the setting is gone, a pooled connection cannot leak it
+```
+
+- `tenant` is a `TenantContext` (resolved per request by `get_tenant_context`, passed explicitly
+  to background jobs); `tenant_tx` refuses nested use and anything that is not a `TenantContext`.
+- No transaction is held during LLM calls, embedding computation or file parsing: routes and the
+  ingestion orchestrator read in one transaction, compute outside, write in another.
+- Agent tools use `tenant_tx(read_only=True, statement_timeout_ms=AGENT_TOOL_STATEMENT_TIMEOUT_MS)`.
+
+### Vector search
+
+One global HNSW index on `chunk_embeddings.embedding`; RLS and the project filter are applied
+after the index scan. Without pgvector iterative scans a small tenant would get fewer than k rows
+(the spike and `tests/integration/test_vector_search_recall.py`: 1.4 of 10 rows for a tenant
+holding 1 % of 10 100 vectors). `search_similar_chunks` therefore sets, transaction-locally,
+`hnsw.iterative_scan` (`VECTOR_HNSW_ITERATIVE_SCAN`, default `relaxed_order`),
+`hnsw.ef_search` and `hnsw.max_scan_tuples`, selects candidates in a `MATERIALIZED` CTE and
+re-sorts them by distance. It must run inside `tenant_tx`. Requires pgvector >= 0.8.
+
+### Onboarding tenants
+
+The registry is written with the owner role (`DATABASE_MIGRATION_URL` by default):
+
+```bash
+uv run --project backend python -m backend.tenants create acme --name "Acme Inspection" \
+  --issuer https://login.microsoftonline.com/<tid>/v2.0 --external-id <tid>
+uv run --project backend python -m backend.tenants add-identity acme --issuer <iss> --external-id <id>
+uv run --project backend python -m backend.tenants list
+uv run --project backend python -m backend.tenants suspend acme    # or: activate acme
+# first tenant admin (RBAC): by token sub, or by email after a first sign-in
+uv run --project backend python -m backend.tenants add-member acme --sub <sub> --role tenant_admin
+uv run --project backend python -m backend.tenants map-role acme --idp-value <group> --role tenant_admin
+```
+
+### Audit log retention
+
+`audit_events` cannot be modified by the application. A retention purge is a deliberate owner
+operation, in one transaction (the owner is subject to RLS too, so set the tenant):
+
+```sql
+BEGIN;
+ALTER TABLE audit_events DISABLE TRIGGER audit_events_append_only;
+SELECT set_config('app.tenant_id', '<tenant uuid>', true);
+DELETE FROM audit_events WHERE at < now() - interval '<retention>';
+ALTER TABLE audit_events ENABLE TRIGGER audit_events_append_only;
+COMMIT;
+```
+
+### File storage
+
+Files live at `<STORAGE_ROOT>/tenants/<tenant uuid>/projects/<project id>/files/<file id>_<name>`;
+`files.storage_key` holds the path relative to `STORAGE_ROOT`. A `CHECK` constraint binds the key
+to the row's tenant and project, and `backend/core/storage.py` resolves every key inside the
+tenant's directory (see [security.md](security.md#tenant-isolation)). Rows created before
+`0005` keep `file_path` and `storage_key IS NULL` until moved:
+
+```bash
+uv run --project backend python -m backend.db.relocate_files --dry-run
+uv run --project backend python -m backend.db.relocate_files
+```
+
+It moves `data/projects/<p>/files/<name>` to the new layout, sets `storage_key`, is idempotent and
+reports missing or invalid rows (exit code 1 if any row is invalid).
+
+### Upgrading an existing database to tenancy
+
+1. Stop the backend; back up the database.
+2. `python -m backend.db.migrate upgrade` (owner role) applies `0003`-`0005`: every existing row
+   is assigned to the `default` tenant. With `DB_MIGRATE_ON_STARTUP=apply` startup does it.
+3. Optional: `python -m backend.db.roles --admin-url <superuser url>` re-applies grants (makes the
+   tenant registry read-only for `bi_app` on databases provisioned before this change; the
+   migration already revokes it).
+4. `python -m backend.db.relocate_files` moves existing uploads.
+5. Dev mode (`AUTH_ENABLED=false`) uses `AUTH_DEV_TENANT=default`: nothing else to do. With
+   authentication on, map your IdP tenant to it:
+   `python -m backend.tenants add-identity default --issuer <OIDC_ISSUER_URL> --external-id <tenant claim>`.
+6. RBAC (`0006`, `0007`): with authentication on, every user is a plain `member` until given a
+   role. Grant the first tenant admin (`python -m backend.tenants add-member ... --role
+   tenant_admin`) or map an IdP group (`map-role`); creators of existing projects already are
+   their project managers. Re-running `python -m backend.db.roles` keeps `audit_events`
+   append-only.
+
+## Fresh setup (Docker Compose)
+
+On the first start of an empty `pgdata` volume, `docker/db/initdb.d/10-bi-roles.sh` runs
+`roles.sql` with `BI_OWNER_USER`/`BI_OWNER_PASSWORD` and `BI_APP_USER`/`BI_APP_PASSWORD` from
+`.env` (see `.env.example`). The backend container connects as `bi_app` and migrates as
+`bi_owner`. Passwords must be URL-safe or percent-encoded in the URLs.
+
+Init scripts only run on an empty volume; changing the `BI_*` values later requires running the
+provisioning step below again.
+
+## Existing setups (database created as `building` by `init_db()`)
+
+Data is kept: the schema is adopted, not recreated. With the database container running:
+
+1. Update `.env` from `.env.example`:
+
+   ```bash
+   BI_OWNER_PASSWORD=<owner password>
+   BI_APP_PASSWORD=<app password>
+   DATABASE_URL=postgresql://bi_app:<app password>@localhost:5442/building_intelligence
+   DATABASE_MIGRATION_URL=postgresql://bi_owner:<owner password>@localhost:5442/building_intelligence
+   DB_MIGRATE_ON_STARTUP=apply
+   # Tests and eval need the superuser:
+   TEST_DATABASE_URL=postgresql://building:building@localhost:5442/building_intelligence
+   EVAL_DATABASE_URL=postgresql://building:building@localhost:5442/building_intelligence
+   ```
+
+2. Create the roles, transfer ownership and grant privileges (role names and passwords are read
+   from `DATABASE_MIGRATION_URL` and `DATABASE_URL`):
+
+   ```bash
+   cd backend
+   PYTHONPATH=.. uv run python -m backend.db.roles \
+     --admin-url postgresql://building:building@localhost:5442/building_intelligence
+   ```
+
+   Without a host Python environment, run the Compose init script by hand. Recreating the `db`
+   container (same volume, data kept) gives it the new mounts and the `BI_*` variables:
+
+   ```bash
+   docker compose up -d db
+   docker compose exec db /docker-entrypoint-initdb.d/10-bi-roles.sh
+   ```
+
+3. Record the baseline (no-op DDL on this database) and check:
+
+   ```bash
+   PYTHONPATH=.. uv run python -m backend.db.migrate upgrade
+   PYTHONPATH=.. uv run python -m backend.db.migrate status
+   ```
+
+   With `DB_MIGRATE_ON_STARTUP=apply` the API would also do this at startup, but step 2 must
+   come first: `bi_owner` cannot alter tables still owned by `building`.
+
+4. Start the backend: it now runs as `bi_app`. If it was started by Compose, recreate it
+   (`docker compose up -d --build backend`): Compose builds its URLs from the `BI_*` values.
+
+Step 2 is idempotent (re-run it to rotate passwords). To roll back, point `DATABASE_URL` at the
+superuser again and set `DB_ALLOW_PRIVILEGED_RUNTIME_ROLE=true` temporarily.
+
+## Tests and eval harness
+
+- `tests/conftest.py` creates two roles per test session (`bi_test_<random>_owner` / `_app`,
+  dropped at the end), a throw-away database per test provisioned with `roles.sql`, runs the
+  migrations as the owner and points `settings.DATABASE_URL` to the app role, so the suite runs
+  as a `NOSUPERUSER NOBYPASSRLS` role like production. `TEST_DATABASE_URL` (environment or
+  `.env`, falling back to `DATABASE_URL`) must be a superuser. The `empty_database` fixture gives
+  an unmigrated database with both URLs. `default_tenant` / `tenant_connection` give the
+  migration-created tenant; `two_tenants` creates `tenant-a` / `tenant-b` mapped to the test
+  issuer. `settings.STORAGE_ROOT` points to a per-test temporary directory.
+- The eval harness (`python -m backend.eval run`) creates its throw-away database on
+  `--database-url`, `EVAL_DATABASE_URL`, `DATABASE_MIGRATION_URL` or `DATABASE_URL` (first set)
+  and migrates it with that same role, which needs `CREATEDB` and the right to create the
+  `vector` extension (the superuser locally). It ingests and queries in the `default` tenant.

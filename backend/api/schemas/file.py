@@ -14,6 +14,9 @@ class FileResponse(BaseModel):
     file_type: str
     status: str = Field(description="Current ingestion status (e.g., pending, processing, success, failed).")
     created_at: str
+    uploaded_by: str | None = Field(
+        default=None, description="User id of the uploader (null for files stored before RBAC)."
+    )
 
 
 class PipelineStatus(BaseModel):

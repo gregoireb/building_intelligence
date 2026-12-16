@@ -1,22 +1,24 @@
-"""Text embedding helpers using sentence-transformers and sqlite-vec.
+"""Text embedding helpers using sentence-transformers and pgvector storage.
 
 Model choice:
-    `all-MiniLM-L6-v2` offers a strong speed/quality trade-off for retrieval tasks,
-    returns 384-dimensional vectors, and performs well on multilingual semantic similarity.
+    The default `BAAI/bge-m3` is an open-source multilingual retrieval model (1024 dims)
+    that handles the French, German and English documents typical of building dossiers.
+    Any sentence-transformers model listed in `backend.core.embedding_constants` can be
+    configured through `EMBEDDING_MODEL`.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-import sqlite3
 from functools import lru_cache
 from typing import Iterable
 
+import psycopg
 from sentence_transformers import SentenceTransformer
 
 from backend.core.config import settings
-from backend.db.database import upsert_chunk_embedding
+from backend.db.database import Connection, upsert_chunk_embedding
 from backend.pipeline.connectors.base import Chunk
 
 logger = logging.getLogger(__name__)
@@ -65,11 +67,12 @@ def embed_chunks(chunks: list[Chunk]) -> list[Chunk]:
     return chunks
 
 
-def store_embeddings(conn: sqlite3.Connection, chunks: list[Chunk]) -> int:
-    """Store normalized embeddings into sqlite-vec.
+def store_embeddings(conn: Connection, chunks: list[Chunk]) -> int:
+    """Store normalized embeddings into pgvector.
 
     Expects `chunk.metadata['db_chunk_id']` to map embedding vectors to DB chunk rows.
-    Returns number of inserted vectors.
+    Returns number of inserted vectors. Run inside `tenant_tx`: each vector is written in its own
+    savepoint, so one failing vector does not abort the surrounding transaction.
     """
     inserted = 0
     for chunk in chunks:
@@ -79,10 +82,11 @@ def store_embeddings(conn: sqlite3.Connection, chunks: list[Chunk]) -> int:
         if db_chunk_id is None:
             continue
         try:
-            upsert_chunk_embedding(conn, int(db_chunk_id), chunk.embedding)
+            with conn.transaction():
+                upsert_chunk_embedding(conn, int(db_chunk_id), chunk.embedding)
             inserted += 1
-        except sqlite3.Error as exc:
-            logger.warning("sqlite-vec unavailable or insertion failed for chunk %s: %s", db_chunk_id, exc)
+        except psycopg.Error as exc:
+            logger.warning("Embedding insertion failed for chunk %s: %s", db_chunk_id, exc)
         except ValueError as exc:
             logger.warning("Invalid embedding payload for chunk %s: %s", db_chunk_id, exc)
     return inserted

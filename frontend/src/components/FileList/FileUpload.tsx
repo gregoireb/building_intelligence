@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { ChangeEvent, DragEvent } from 'react'
 
-import { getFileStatus, uploadFile } from '../../services/api'
+import { getErrorMessage, getFileStatus, uploadFile } from '../../services/api'
 import type { PipelineStatus } from '../../types'
 
 interface FileUploadProps {
@@ -9,7 +9,8 @@ interface FileUploadProps {
   onUploaded: () => void
 }
 
-const ACCEPTED_EXTENSIONS = ['.pdf', '.ifc', '.csv']
+// Mirrors the backend ALLOWED_UPLOAD_EXTENSIONS default; the backend also checks content and size.
+const ACCEPTED_EXTENSIONS = ['.pdf', '.ifc']
 
 export function FileUpload({ projectId, onUploaded }: FileUploadProps): JSX.Element {
   const [isUploading, setIsUploading] = useState(false)
@@ -39,7 +40,7 @@ export function FileUpload({ projectId, onUploaded }: FileUploadProps): JSX.Elem
 
   async function handleFile(file: File): Promise<void> {
     if (!isAcceptedFile(file)) {
-      setError('Only .pdf, .ifc and .csv files are accepted.')
+      setError('Only .pdf and .ifc files are accepted.')
       return
     }
 
@@ -56,9 +57,7 @@ export function FileUpload({ projectId, onUploaded }: FileUploadProps): JSX.Elem
       setProgress(100)
       onUploaded()
     } catch (uploadError) {
-      const message =
-        uploadError instanceof Error ? uploadError.message : 'Upload failed unexpectedly.'
-      setError(message)
+      setError(getErrorMessage(uploadError, 'Upload failed unexpectedly.'))
     } finally {
       setIsUploading(false)
     }
@@ -94,12 +93,12 @@ export function FileUpload({ projectId, onUploaded }: FileUploadProps): JSX.Elem
         }}
         onDragOver={(event) => event.preventDefault()}
       >
-        <label className="inline-flex cursor-pointer items-center rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-white">
+        <label className="inline-flex cursor-pointer items-center rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-white focus-within:ring-2 focus-within:ring-accent focus-within:ring-offset-2">
           Browse file
           <input
             type="file"
-            className="hidden"
-            accept=".pdf,.ifc,.csv"
+            className="sr-only"
+            accept=".pdf,.ifc"
             onChange={(event) => {
               void handleInputChange(event)
             }}
@@ -115,7 +114,7 @@ export function FileUpload({ projectId, onUploaded }: FileUploadProps): JSX.Elem
               style={{ width: `${progress}%` }}
             />
           </div>
-          <p className="mt-2 text-xs text-slate-600">Uploading and processing...</p>
+          <p role="status" className="mt-2 text-xs text-slate-600">Uploading and processing...</p>
         </div>
       )}
 
@@ -126,7 +125,7 @@ export function FileUpload({ projectId, onUploaded }: FileUploadProps): JSX.Elem
         </p>
       )}
 
-      {error && <p className="mt-3 text-sm font-medium text-red-600">{error}</p>}
+      {error && <p role="alert" className="mt-3 text-sm font-medium text-red-600">{error}</p>}
     </div>
   )
 }

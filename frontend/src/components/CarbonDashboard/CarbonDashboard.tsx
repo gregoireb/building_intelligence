@@ -1,7 +1,9 @@
 import { useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 
-import { getCarbonSummary, getFiles } from '../../services/api'
+import { getCarbonSummary, getErrorMessage, getFiles } from '../../services/api'
+import { carbonSummaryToCsv, downloadBlob } from '../../services/export'
+import { Can } from '../auth/Can'
 import type { CarbonRow } from '../../types'
 import { CarbonChart } from './CarbonChart'
 
@@ -50,16 +52,32 @@ export function CarbonDashboard({ projectId }: CarbonDashboardProps): JSX.Elemen
     return <p className="text-sm text-slate-600">Loading carbon context...</p>
   }
 
+  if (filesQuery.isError) {
+    return (
+      <div role="alert" className="panel p-6 text-sm text-red-700">
+        Unable to load project files. {getErrorMessage(filesQuery.error)}
+      </div>
+    )
+  }
+
   if (!hasIfcFile) {
     return (
       <div className="panel p-6 text-sm text-slate-600">
-        Uploadez un fichier IFC pour voir le bilan carbone.
+        Upload an IFC file in the Files tab to see the embodied carbon summary.
       </div>
     )
   }
 
   if (carbonQuery.isLoading) {
     return <p className="text-sm text-slate-600">Calculating embodied carbon summary...</p>
+  }
+
+  if (carbonQuery.isError) {
+    return (
+      <div role="alert" className="panel p-6 text-sm text-red-700">
+        Unable to compute the carbon summary. {getErrorMessage(carbonQuery.error)}
+      </div>
+    )
   }
 
   return (
@@ -85,10 +103,27 @@ export function CarbonDashboard({ projectId }: CarbonDashboardProps): JSX.Elemen
 
       <CarbonChart rows={materialRows} />
 
+      {carbonQuery.data && (
+        <Can permission="carbon.export" projectId={projectId}>
+          <div className="flex justify-end">
+            <button
+              type="button"
+              className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 hover:border-slate-300 hover:text-ink"
+              onClick={() => {
+                const csv = carbonSummaryToCsv(carbonQuery.data)
+                downloadBlob(new Blob([csv], { type: 'text/csv' }), `project-${projectId}-carbon.csv`)
+              }}
+            >
+              Export (CSV)
+            </button>
+          </div>
+        </Can>
+      )}
+
       {/* Mandatory transparency note: carbon estimates are indicative and not certifiable without EPDs. */}
       <div className="panel border-l-4 border-amber-400 bg-amber-50 p-4 text-sm text-amber-900">
-        ⚠️ Estimation indicative basée sur les facteurs génériques ICE Database v3. Non certifiable sans DEP
-        fournisseurs. Indicateur ESRS E1-6. Scope couvert : A1-A3 (production matériaux).
+        ⚠️ Indicative estimate based on generic ICE Database v3 factors. Not certifiable without supplier EPDs.
+        ESRS E1-6 indicator. Scope covered: A1-A3 (material production).
       </div>
     </section>
   )
