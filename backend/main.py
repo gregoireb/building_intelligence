@@ -19,13 +19,13 @@ from backend.api.routes import (
     projects_router,
 )
 from backend.core.config import settings
-from backend.db.database import init_db
+from backend.db.bootstrap import prepare_database
 logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize DB at startup."""
-    init_db()
+    """Apply or verify DB migrations and check the runtime role at startup."""
+    prepare_database()
     yield
 
 

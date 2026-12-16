@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -30,6 +30,12 @@ class Settings(BaseSettings):
     DATABASE_URL: str = (
         "postgresql://building:building@localhost:5432/building_intelligence"
     )
+    # Schema owner used by `python -m backend.db.migrate` and, when
+    # DB_MIGRATE_ON_STARTUP=apply, by the API at startup. Empty: falls back to DATABASE_URL.
+    DATABASE_MIGRATION_URL: str = ""
+    # "verify" (default): refuse to start while migrations are pending or were edited.
+    # "apply": apply pending migrations at startup first (local development, docker compose).
+    DB_MIGRATE_ON_STARTUP: Literal["verify", "apply"] = "verify"
 
     # LLM provider: "mistral" (default) or "anthropic".
     LLM_PROVIDER: str = "mistral"
@@ -66,6 +72,10 @@ class Settings(BaseSettings):
     # QA evaluation harness (backend/eval, see docs/eval.md).
     EVAL_DATASET_PATH: Path = EVAL_DATA_DIR / "qa_seed.yaml"
     EVAL_OUTPUT_DIR: Path = EVAL_DATA_DIR / "results"
+    # Server on which `run` creates its throw-away database: the role needs CREATEDB and must be
+    # allowed to create the `vector` extension (a superuser in local development).
+    # Empty: DATABASE_MIGRATION_URL, then DATABASE_URL.
+    EVAL_DATABASE_URL: str = ""
     EVAL_TOP_K: int = 5
     # Minimum share of an expected quote a retrieved chunk must contain to count as a hit
     # (quotes can straddle chunk boundaries, so an exact substring match is too strict).
@@ -101,6 +111,16 @@ class Settings(BaseSettings):
     AUTH_DEV_USER_SUB: str = "dev-user"
     AUTH_DEV_USER_EMAIL: str = "dev@localhost"
     AUTH_DEV_USER_NAME: str = "Local Developer"
+
+    @property
+    def migration_database_url(self) -> str:
+        """Connection string used to run migrations (owner role)."""
+        return self.DATABASE_MIGRATION_URL or self.DATABASE_URL
+
+    @field_validator("DB_MIGRATE_ON_STARTUP", mode="before")
+    @classmethod
+    def _normalize_migrate_mode(cls, value: object) -> object:
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator("CORS_ORIGINS", "OIDC_AUDIENCE", "OIDC_ALGORITHMS", mode="before")
     @classmethod

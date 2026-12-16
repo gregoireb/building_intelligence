@@ -1,0 +1,155 @@
+"""Tests for the SQL migration runner (backend/db/migrate.py)."""
+
+from __future__ import annotations
+
+import shutil
+import threading
+from pathlib import Path
+
+import psycopg
+import pytest
+from psycopg.rows import dict_row
+
+from backend.db import migrate
+from backend.db.database import TABLE_NAMES, create_project, get_connection, list_projects
+from backend.db.migrate import MigrationError, MigrationSource, discover_migrations, migration_status, upgrade
+from tests.conftest import ThrowAwayDatabase
+
+CORE_LABELS = ["core/0001_baseline", "core/0002_chat_messages_provenance"]
+
+
+def _states(url: str) -> dict[str, str]:
+    with get_connection(url) as conn:
+        return {state.label: state.state for state in migration_status(conn)}
+
+
+def _copy_core(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Use a copy of the core migrations as the only migration source."""
+    directory = tmp_path / "core"
+    shutil.copytree(migrate.MIGRATIONS_ROOT / "core", directory)
+    monkeypatch.setattr(migrate, "MIGRATION_SOURCES", (MigrationSource("core", directory),))
+    return directory
+
+
+def test_discover_orders_core_migrations() -> None:
+    labels = [migration.label for migration in discover_migrations()]
+    assert labels[:2] == CORE_LABELS
+
+
+def test_discover_rejects_bad_names(tmp_path: Path) -> None:
+    (tmp_path / "1_bad.sql").write_text("SELECT 1;")
+    with pytest.raises(MigrationError, match="Invalid migration file name"):
+        discover_migrations([MigrationSource("core", tmp_path)])
+
+
+def test_upgrade_fresh_database_is_idempotent(empty_database: ThrowAwayDatabase) -> None:
+    assert set(_states(empty_database.owner_url).values()) == {"pending"}
+
+    applied = upgrade(empty_database.owner_url)
+    assert [migration.label for migration in applied] == CORE_LABELS
+    assert upgrade(empty_database.owner_url) == []
+    assert _states(empty_database.app_url) == dict.fromkeys(CORE_LABELS, "applied")
+
+    with get_connection(empty_database.app_url) as conn:
+        tables = {
+            row["table_name"]
+            for row in conn.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+            ).fetchall()
+        }
+        column = conn.execute(
+            "SELECT data_type FROM information_schema.columns "
+            "WHERE table_name = 'chat_messages' AND column_name = 'provenance'"
+        ).fetchone()
+    assert set(TABLE_NAMES) | {"schema_migrations"} <= tables
+    assert column["data_type"] == "jsonb"
+
+
+def test_baseline_adopts_legacy_database(empty_database: ThrowAwayDatabase) -> None:
+    """A database built by the former init_db() (no history) is adopted without data loss."""
+    with psycopg.connect(empty_database.admin_url, autocommit=True, row_factory=dict_row) as admin:
+        for migration in discover_migrations():  # same DDL init_db() used to run, no history
+            admin.execute(migration.render())
+        admin.execute("INSERT INTO projects (name) VALUES ('legacy')")
+        assert admin.execute("SELECT to_regclass('schema_migrations') AS reg").fetchone()["reg"] is None
+
+    assert [migration.label for migration in upgrade(empty_database.owner_url)] == CORE_LABELS
+    with get_connection(empty_database.app_url) as conn:
+        create_project(conn, name="after adoption")
+        assert {row["name"] for row in list_projects(conn)} == {"legacy", "after adoption"}
+
+
+def test_edited_migration_is_rejected(
+    empty_database: ThrowAwayDatabase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = _copy_core(tmp_path, monkeypatch)
+    upgrade(empty_database.owner_url)
+    path = directory / "0002_chat_messages_provenance.sql"
+    path.write_text(path.read_text() + "\n-- edited\n")
+
+    assert _states(empty_database.owner_url)["core/0002_chat_messages_provenance"] == "modified"
+    with pytest.raises(MigrationError, match="edited after being applied"):
+        upgrade(empty_database.owner_url)
+    with get_connection(empty_database.app_url) as conn, pytest.raises(MigrationError, match="edited"):
+        migrate.verify_migrations(conn)
+
+
+def test_pending_migration_fails_verify_then_applies(
+    empty_database: ThrowAwayDatabase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = _copy_core(tmp_path, monkeypatch)
+    upgrade(empty_database.owner_url)
+    (directory / "0003_add_notes.sql").write_text("CREATE TABLE notes (id BIGSERIAL PRIMARY KEY, body TEXT);")
+
+    with get_connection(empty_database.app_url) as conn, pytest.raises(MigrationError, match="pending"):
+        migrate.verify_migrations(conn)
+    assert [migration.label for migration in upgrade(empty_database.owner_url)] == ["core/0003_add_notes"]
+    with get_connection(empty_database.app_url) as conn:
+        migrate.verify_migrations(conn)
+
+
+def test_failing_migration_is_rolled_back(
+    empty_database: ThrowAwayDatabase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = _copy_core(tmp_path, monkeypatch)
+    upgrade(empty_database.owner_url)
+    (directory / "0003_broken.sql").write_text("CREATE TABLE half_done (id INT);\nSELECT 1/0;")
+
+    with pytest.raises(psycopg.errors.DivisionByZero):
+        upgrade(empty_database.owner_url)
+    with get_connection(empty_database.owner_url) as conn:
+        assert conn.execute("SELECT to_regclass('half_done') AS reg").fetchone()["reg"] is None
+    assert _states(empty_database.owner_url)["core/0003_broken"] == "pending"
+
+
+def test_concurrent_runners_apply_each_migration_once(empty_database: ThrowAwayDatabase) -> None:
+    results: list[list[str]] = []
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(3)
+
+    def _run() -> None:
+        try:
+            barrier.wait()
+            results.append([migration.label for migration in upgrade(empty_database.owner_url)])
+        except BaseException as exc:  # noqa: BLE001 - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_run) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+
+    assert errors == []
+    assert sorted(label for labels in results for label in labels) == sorted(CORE_LABELS)
+    with get_connection(empty_database.owner_url) as conn:
+        assert conn.execute("SELECT count(*) AS n FROM schema_migrations").fetchone()["n"] == len(CORE_LABELS)
+
+
+def test_cli_status_and_upgrade(empty_database: ThrowAwayDatabase, capsys: pytest.CaptureFixture[str]) -> None:
+    assert migrate.main(["status", "--database-url", empty_database.owner_url]) == 1
+    assert "pending  core/0001_baseline" in capsys.readouterr().out
+    assert migrate.main(["upgrade"]) == 0  # settings.DATABASE_MIGRATION_URL points to the owner
+    assert "2 migration(s) applied" in capsys.readouterr().out
+    assert migrate.main(["status", "--database-url", empty_database.app_url]) == 0
+    assert "Database is up to date." in capsys.readouterr().out

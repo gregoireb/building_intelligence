@@ -14,7 +14,6 @@ from backend.db.database import (
     create_file,
     create_project,
     get_connection,
-    init_db,
     list_chunks,
     list_pipeline_runs,
 )
@@ -33,7 +32,6 @@ def _build_text_pdf(path: Path, text: str) -> None:
 
 def test_ingest_file_persists_pdf_chunks_end_to_end(tmp_path: Path, monkeypatch, database_url: str) -> None:
     conn = get_connection(database_url)
-    init_db(conn)
 
     try:
         project_id = create_project(conn, name="Integration Project")
@@ -84,7 +82,6 @@ def test_ingest_file_persists_pdf_chunks_end_to_end(tmp_path: Path, monkeypatch,
 
 def test_ingest_project_address_persists_api_chunks_and_embeddings(tmp_path: Path, monkeypatch, database_url: str) -> None:
     conn = get_connection(database_url)
-    init_db(conn)
 
     try:
         project_id = create_project(conn, name="Integration API Project", address="12 rue de la Gare Luxembourg")
@@ -152,7 +149,6 @@ def test_ingest_project_address_persists_api_chunks_and_embeddings(tmp_path: Pat
 
 def test_ingest_project_address_can_defer_embeddings(tmp_path: Path, monkeypatch, database_url: str) -> None:
     conn = get_connection(database_url)
-    init_db(conn)
 
     try:
         project_id = create_project(conn, name="Deferred API Project", address="12 rue de la Gare Luxembourg")

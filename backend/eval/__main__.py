@@ -49,7 +49,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--limit", type=int, help="Evaluate only the first N (selected) questions.")
     run.add_argument("--output-dir", type=Path, default=settings.EVAL_OUTPUT_DIR)
     run.add_argument("--name", help="Report file stem (default: timestamped).")
-    run.add_argument("--database-url", help="Server used for the throw-away eval DB (default: DATABASE_URL).")
+    run.add_argument("--database-url", help="Server used for the throw-away eval DB (default: EVAL_DATABASE_URL, DATABASE_MIGRATION_URL, then DATABASE_URL; needs CREATEDB).")
     return parser
 
 
@@ -80,7 +80,8 @@ def _cmd_build_corpus(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    from backend.db.database import get_connection, init_db
+    from backend.db.database import get_connection
+    from backend.db.migrate import upgrade
     from backend.eval.dataset import load_dataset, validate_dataset
     from backend.eval.report import build_report, render_markdown, write_report
     from backend.eval.runner import run_evaluation, temporary_database, use_embedding_model
@@ -102,9 +103,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     for model_name in args.embedding_models or [settings.EMBEDDING_MODEL]:
         print(f"[eval] {model_name}: ingesting {len(corpus.documents)} documents, {len(items)} questions")
         with use_embedding_model(model_name), temporary_database(args.database_url) as url:
+            upgrade(url)
             conn = get_connection(url)
             try:
-                init_db(conn)
                 with tempfile.TemporaryDirectory(prefix="bi_eval_") as workdir:
                     runs.append(
                         run_evaluation(

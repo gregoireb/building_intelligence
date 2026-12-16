@@ -14,7 +14,7 @@ def _client(tmp_path: Path, monkeypatch) -> TestClient:  # noqa: ANN001
     files_root = tmp_path / "projects"
     files_root.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr("backend.core.paths.PROJECT_FILES_DIR", files_root)
-    monkeypatch.setattr("backend.db.database.PROJECT_FILES_DIR", files_root)
+    monkeypatch.setattr("backend.db.bootstrap.PROJECT_FILES_DIR", files_root)
     monkeypatch.setattr("backend.core.storage.PROJECT_FILES_DIR", files_root)
     monkeypatch.setattr(
         "backend.api.routes.chat.run_chat_graph",

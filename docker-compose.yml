@@ -28,6 +28,9 @@ services:
       - .env
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-building}:${POSTGRES_PASSWORD:-building}@db:5432/${POSTGRES_DB:-building_intelligence}
+      # Local stack: apply pending migrations at startup. Production: run
+      # `python -m backend.db.migrate upgrade` as a deploy step and keep "verify".
+      DB_MIGRATE_ON_STARTUP: ${DB_MIGRATE_ON_STARTUP:-apply}
     depends_on:
       db:
         condition: service_healthy

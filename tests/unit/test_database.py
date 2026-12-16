@@ -7,7 +7,6 @@ import pytest
 from backend.core.config import settings
 from backend.core.embedding_constants import embedding_dimension_for_model
 from backend.db.database import (
-    init_db,
     TABLE_NAMES,
     create_carbon_report,
     create_chat_message,
@@ -28,8 +27,8 @@ from backend.db.database import (
 )
 
 
-def test_init_db_creates_all_tables(connection) -> None:
-    """Ensure init_db creates every required table."""
+def test_migrations_create_all_tables(connection) -> None:
+    """Ensure the migrations create every required table."""
     rows = connection.execute(
         "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()"
     ).fetchall()
@@ -138,12 +137,6 @@ def test_embedding_dimension_validation(connection) -> None:
 
     with pytest.raises(ValueError):
         upsert_chunk_embedding(connection, chunk_id, [0.1, 0.2, 0.3])
-
-
-def test_init_db_is_idempotent(connection) -> None:
-    """Running init_db twice must not fail or duplicate schema objects."""
-    init_db(connection)
-    init_db(connection)
 
 
 def test_search_similar_chunks_orders_by_cosine_distance(connection) -> None:

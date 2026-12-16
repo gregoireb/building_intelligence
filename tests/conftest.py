@@ -1,8 +1,9 @@
 """Shared pytest fixtures.
 
 Database tests run against a real PostgreSQL + pgvector server. Each test gets its own
-throw-away database, created on the server pointed to by `TEST_DATABASE_URL`
-(defaults to `DATABASE_URL`). Tests needing a database are skipped when no server is reachable.
+throw-away database, created on the server pointed to by `TEST_DATABASE_URL` (environment
+variable or `.env`; defaults to `DATABASE_URL`) and migrated with `backend.db.migrate`.
+Tests needing a database are skipped when no server is reachable.
 
 Start one locally with:  docker compose up -d db
 """
@@ -14,13 +15,15 @@ import os
 import time
 import uuid
 from collections.abc import Iterator
+from dataclasses import dataclass
 
 import psycopg
 import pytest
 from psycopg import sql
-from psycopg.conninfo import conninfo_to_dict, make_conninfo
+from psycopg.conninfo import make_conninfo
 
 from backend.core.config import settings
+from backend.core.paths import REPO_ROOT
 
 # A small model keeps the test suite fast; production defaults to BAAI/bge-m3.
 TEST_EMBEDDING_MODEL = os.getenv("TEST_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
@@ -48,6 +51,7 @@ def _test_settings() -> Iterator[None]:
         "LLM_MODEL": settings.LLM_MODEL,
         "MISTRAL_API_KEY": settings.MISTRAL_API_KEY,
         "AUTH_ENABLED": settings.AUTH_ENABLED,
+        "DB_MIGRATE_ON_STARTUP": settings.DB_MIGRATE_ON_STARTUP,
     }
     settings.EMBEDDING_MODEL = TEST_EMBEDDING_MODEL
     settings.LLM_PROVIDER = "mistral"
@@ -55,6 +59,8 @@ def _test_settings() -> Iterator[None]:
     settings.MISTRAL_API_KEY = settings.MISTRAL_API_KEY or "test-key"
     # Auth tests enable it explicitly; everything else runs as the fixed dev user.
     settings.AUTH_ENABLED = False
+    # Database fixtures migrate explicitly; the app must only verify, as in production.
+    settings.DB_MIGRATE_ON_STARTUP = "verify"
     load_model.cache_clear()
     get_chat_model.cache_clear()
     try:
@@ -67,13 +73,30 @@ def _test_settings() -> Iterator[None]:
 
 
 def _admin_conninfo() -> str:
-    base = os.getenv("TEST_DATABASE_URL") or settings.DATABASE_URL
+    base = os.getenv("TEST_DATABASE_URL")
+    if not base:
+        from dotenv import dotenv_values
+
+        base = dotenv_values(REPO_ROOT / ".env").get("TEST_DATABASE_URL") or settings.DATABASE_URL
     return make_conninfo(base, dbname="postgres")
 
 
+@dataclass(frozen=True)
+class ThrowAwayDatabase:
+    """A throw-away database with its owner (migrations) and app (runtime) connection strings."""
+
+    name: str
+    admin_url: str  # connected to this database as the TEST_DATABASE_URL user
+    owner_url: str
+    app_url: str
+
+
 @pytest.fixture()
-def database_url(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
-    """Create an isolated database for one test and point settings.DATABASE_URL to it."""
+def empty_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[ThrowAwayDatabase]:
+    """Create an isolated database with no migrations applied.
+
+    `settings.DATABASE_URL` and `settings.DATABASE_MIGRATION_URL` point to it.
+    """
     admin_conninfo = _admin_conninfo()
     db_name = f"bi_test_{uuid.uuid4().hex[:12]}"
     try:
@@ -84,12 +107,12 @@ def database_url(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     with admin:
         admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
 
-    params = conninfo_to_dict(admin_conninfo)
-    params["dbname"] = db_name
-    url = make_conninfo(**params)
-    monkeypatch.setattr(settings, "DATABASE_URL", url)
     try:
-        yield url
+        url = make_conninfo(admin_conninfo, dbname=db_name)
+        database = ThrowAwayDatabase(name=db_name, admin_url=url, owner_url=url, app_url=url)
+        monkeypatch.setattr(settings, "DATABASE_URL", database.app_url)
+        monkeypatch.setattr(settings, "DATABASE_MIGRATION_URL", database.owner_url)
+        yield database
     finally:
         with psycopg.connect(admin_conninfo, autocommit=True) as admin:
             admin.execute(
@@ -98,12 +121,20 @@ def database_url(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
 
 
 @pytest.fixture()
+def database_url(empty_database: ThrowAwayDatabase) -> str:
+    """Isolated, migrated database; returns its URL (also `settings.DATABASE_URL`)."""
+    from backend.db.migrate import upgrade
+
+    upgrade(empty_database.owner_url)
+    return empty_database.app_url
+
+
+@pytest.fixture()
 def connection(database_url: str) -> Iterator[psycopg.Connection]:
-    """Provide a connection to an isolated, initialized database."""
-    from backend.db.database import get_connection, init_db
+    """Provide a connection to an isolated, migrated database."""
+    from backend.db.database import get_connection
 
     conn = get_connection(database_url)
-    init_db(conn)
     try:
         yield conn
     finally:
