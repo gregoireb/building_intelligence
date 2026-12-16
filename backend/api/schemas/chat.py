@@ -28,6 +28,26 @@ class SourceChunk(BaseModel):
     )
 
 
+class GeneratedBy(BaseModel):
+    """AI model that produced a piece of content."""
+
+    provider: str = Field(description="LLM provider, e.g. `mistral` or `anthropic`.")
+    model: str = Field(description="LLM model identifier, e.g. `mistral-large-latest`.")
+
+
+class AIProvenance(BaseModel):
+    """Machine-readable marker of AI-generated content (EU AI Act Art. 50(2))."""
+
+    ai_generated: bool = Field(default=True, description="Always true for assistant answers.")
+    generated_by: GeneratedBy | None = Field(
+        default=None,
+        description="Provider and model that generated the content (null for legacy messages).",
+    )
+    generated_at: str | None = Field(default=None, description="ISO-8601 generation timestamp.")
+    system: str = Field(description="Name of the AI system that produced the content.")
+    system_version: str | None = Field(default=None, description="Version of the AI system.")
+
+
 class ChatResponse(BaseModel):
     """Answer returned by the chat system with route and source citations."""
 
@@ -39,6 +59,7 @@ class ChatResponse(BaseModel):
     sources: list[SourceChunk]
     route_used: str = Field(description="Tool/route selected by the chat orchestration layer.")
     created_at: datetime
+    provenance: AIProvenance = Field(description="AI-generation metadata of the answer.")
 
 
 class ChatMessage(BaseModel):
@@ -53,6 +74,10 @@ class ChatMessage(BaseModel):
     content: str
     sources: list[SourceChunk]
     created_at: datetime
+    provenance: AIProvenance | None = Field(
+        default=None,
+        description="AI-generation metadata; set on assistant messages, null for user messages.",
+    )
 
     @field_validator("sources", mode="before")
     @classmethod
@@ -68,3 +93,21 @@ class ChatMessage(BaseModel):
                 raise ValueError(msg)
             return loaded
         return value
+
+
+class ChatExportMetadata(BaseModel):
+    """Top-level marker of an export that contains AI-generated content."""
+
+    contains_ai_generated_content: bool = True
+    disclosure: str
+    exported_at: str
+    system: str
+    system_version: str
+
+
+class ChatExport(BaseModel):
+    """Downloadable JSON export of a project conversation."""
+
+    export_metadata: ChatExportMetadata
+    project_id: int
+    messages: list[ChatMessage]

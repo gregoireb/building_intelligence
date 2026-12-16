@@ -55,6 +55,7 @@ building-intelligence/
 ```
 
 See [docs/architecture.md](docs/architecture.md) for the agent loop and ingestion flows.
+See [docs/compliance/ai-act-article-50.md](docs/compliance/ai-act-article-50.md) for EU AI Act Art. 50 transparency (AI disclosure and provenance markers).
 
 ### Agent loop
 
@@ -188,6 +189,7 @@ DELETE /api/v1/projects/{id}/files/{file_id}
 
 POST   /api/v1/projects/{id}/chat
 GET    /api/v1/projects/{id}/chat
+GET    /api/v1/projects/{id}/chat/export
 DELETE /api/v1/projects/{id}/chat
 
 GET    /api/v1/projects/{id}/carbon

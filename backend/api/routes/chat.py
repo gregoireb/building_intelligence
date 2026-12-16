@@ -7,14 +7,24 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Response, status
 
-from backend.api.schemas import ChatMessage, ChatRequest, ChatResponse, SourceChunk
+from backend.api.schemas import (
+    AIProvenance,
+    ChatExport,
+    ChatExportMetadata,
+    ChatMessage,
+    ChatRequest,
+    ChatResponse,
+    SourceChunk,
+)
+from backend.core.provenance import build_ai_provenance, build_export_metadata, legacy_ai_provenance
 from backend.db.database import (
     create_chat_message,
     get_db_connection,
     get_project,
     iso_timestamp,
+    json_value,
     list_chat_messages,
 )
 from backend.rag.chain import run_chat_graph
@@ -70,18 +80,22 @@ async def ask_project_chat(project_id: int, payload: ChatRequest) -> ChatRespons
         answer = str(result.get("response") or "")
         raw_sources = result.get("sources", [])
         sources = [_to_source_chunk(item) for item in raw_sources if isinstance(item, dict)]
+        generated_at = datetime.now(tz=timezone.utc)
+        provenance = build_ai_provenance(generated_at)
         create_chat_message(
             conn,
             project_id=project_id,
             role="assistant",
             content=answer,
             sources=[source.model_dump() for source in sources],
+            provenance=provenance,
         )
         return ChatResponse(
             answer=answer,
             sources=sources,
             route_used=_public_route_name(result.get("route")),
-            created_at=datetime.now(tz=timezone.utc),
+            created_at=generated_at,
+            provenance=AIProvenance.model_validate(provenance),
         )
     finally:
         conn.close()
@@ -94,24 +108,58 @@ def get_chat_history(project_id: int) -> list[ChatMessage]:
     try:
         if get_project(conn, project_id) is None:
             raise HTTPException(status_code=404, detail="Project not found.")
-        rows = list_chat_messages(conn, project_id)
-        history: list[ChatMessage] = []
-        for row in rows:
-            sources = row.get("sources", [])
-            if isinstance(sources, str):
-                sources = json.loads(sources) if sources.strip() else []
-            history.append(
-                ChatMessage(
-                    id=int(row["id"]),
-                    role=str(row["role"]),
-                    content=str(row["content"]),
-                    sources=sources,
-                    created_at=iso_timestamp(row["created_at"]),
-                )
-            )
-        return history
+        return _load_history(conn, project_id)
     finally:
         conn.close()
+
+
+@router.get("/export", response_model=ChatExport)
+def export_chat_history(project_id: int, response: Response) -> ChatExport:
+    """Download the project conversation as JSON, marked as containing AI-generated content."""
+    conn = get_db_connection()
+    try:
+        if get_project(conn, project_id) is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        messages = _load_history(conn, project_id)
+    finally:
+        conn.close()
+    response.headers["Content-Disposition"] = f'attachment; filename="project-{project_id}-chat.json"'
+    return ChatExport(
+        export_metadata=ChatExportMetadata.model_validate(build_export_metadata()),
+        project_id=project_id,
+        messages=messages,
+    )
+
+
+def _row_provenance(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Return stored provenance; assistant rows predating provenance are still marked AI-generated."""
+    provenance = json_value(row.get("provenance"), None)
+    if isinstance(provenance, dict):
+        return provenance
+    if str(row.get("role")) == "assistant":
+        return legacy_ai_provenance(row.get("created_at"))
+    return None
+
+
+def _load_history(conn: Any, project_id: int) -> list[ChatMessage]:
+    """Read persisted chat messages for one project as API models, oldest first."""
+    history: list[ChatMessage] = []
+    for row in list_chat_messages(conn, project_id):
+        sources = row.get("sources", [])
+        if isinstance(sources, str):
+            sources = json.loads(sources) if sources.strip() else []
+        provenance = _row_provenance(row)
+        history.append(
+            ChatMessage(
+                id=int(row["id"]),
+                role=str(row["role"]),
+                content=str(row["content"]),
+                sources=sources,
+                created_at=iso_timestamp(row["created_at"]),
+                provenance=AIProvenance.model_validate(provenance) if provenance else None,
+            )
+        )
+    return history
 
 
 @router.delete("", status_code=status.HTTP_204_NO_CONTENT)

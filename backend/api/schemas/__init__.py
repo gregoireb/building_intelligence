@@ -2,21 +2,34 @@
 
 from backend.api.schemas.cadastre import CadastreCoordinates, CadastreGeometry, CadastreSummary
 from backend.api.schemas.carbon import CARBON_DISCLAIMER, CarbonRow, CarbonSummary
-from backend.api.schemas.chat import ChatMessage, ChatRequest, ChatResponse, SourceChunk
+from backend.api.schemas.chat import (
+    AIProvenance,
+    ChatExport,
+    ChatExportMetadata,
+    ChatMessage,
+    ChatRequest,
+    ChatResponse,
+    GeneratedBy,
+    SourceChunk,
+)
 from backend.api.schemas.file import FileResponse, PipelineStatus
 from backend.api.schemas.project import ProjectCreate, ProjectResponse
 
 __all__ = [
+    "AIProvenance",
     "CadastreCoordinates",
     "CadastreGeometry",
     "CadastreSummary",
     "CARBON_DISCLAIMER",
     "CarbonRow",
     "CarbonSummary",
+    "ChatExport",
+    "ChatExportMetadata",
     "ChatMessage",
     "ChatRequest",
     "ChatResponse",
     "FileResponse",
+    "GeneratedBy",
     "PipelineStatus",
     "ProjectCreate",
     "ProjectResponse",

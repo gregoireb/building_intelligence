@@ -172,6 +172,9 @@ def init_db(connection: Connection | None = None) -> None:
                 run_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
 
+            -- Additive migration: AI provenance metadata (EU AI Act Art. 50).
+            ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS provenance JSONB;
+
             CREATE INDEX IF NOT EXISTS idx_files_project_id ON files(project_id);
             CREATE INDEX IF NOT EXISTS idx_chunks_project_id ON chunks(project_id);
             CREATE INDEX IF NOT EXISTS idx_chunks_file_id ON chunks(file_id);
@@ -380,15 +383,25 @@ def create_chat_message(
     role: str,
     content: str,
     sources: list[dict[str, Any]] | None = None,
+    provenance: dict[str, Any] | None = None,
 ) -> int:
-    """Insert one chat message and return its id."""
+    """Insert one chat message and return its id.
+
+    `provenance` carries the AI-generation metadata of assistant messages (None for user input).
+    """
     return _insert_returning_id(
         connection,
         """
-        INSERT INTO chat_messages (project_id, role, content, sources)
-        VALUES (%s, %s, %s, %s)
+        INSERT INTO chat_messages (project_id, role, content, sources, provenance)
+        VALUES (%s, %s, %s, %s, %s)
         """,
-        (project_id, role, content, Jsonb(sources or [])),
+        (
+            project_id,
+            role,
+            content,
+            Jsonb(sources or []),
+            Jsonb(provenance) if provenance is not None else None,
+        ),
     )
 
 
@@ -396,7 +409,7 @@ def list_chat_messages(connection: Connection, project_id: int) -> list[dict[str
     """Read chat messages for a project, oldest to newest."""
     return connection.execute(
         """
-        SELECT id, project_id, role, content, sources, created_at
+        SELECT id, project_id, role, content, sources, provenance, created_at
         FROM chat_messages
         WHERE project_id = %s
         ORDER BY id ASC
