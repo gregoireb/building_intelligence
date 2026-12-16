@@ -16,7 +16,7 @@ embeddings derived from them, chat histories, LLM provider API keys, database cr
 | Actor | Can reach | Main concerns |
 |-------|-----------|---------------|
 | Anonymous internet client | `/health`, the SPA, any `/api/v1` route (401 without a token) | Credential stuffing is out of scope (the IdP handles login); DoS through large bodies or expensive chat calls; probing for stack traces. |
-| Authenticated user | Every `/api/v1` route | Uploading malicious files (path traversal, polyglots, oversized files); burning LLM budget; reading other tenants' data (prevented by tenancy + RLS); any action inside their own tenant (no RBAC yet). |
+| Authenticated user | Every `/api/v1` route | Uploading malicious files (path traversal, polyglots, oversized files); burning LLM budget; reading other tenants' data (prevented by tenancy + RLS); acting beyond their role inside their tenant (prevented by RBAC, ADR 0002). |
 | Malicious document content | The LLM agent through retrieved chunks | Prompt injection steering agent tools (owned by the tenancy work, ADR 0001). |
 | Browser-side attacker (XSS, clickjacking, malicious site) | The SPA and the API from another origin | Token theft from `sessionStorage`, framing, cross-origin calls. |
 
@@ -28,11 +28,11 @@ OWASP API Security Top 10 (2023) status:
 
 | Risk | Status |
 |------|--------|
-| API1 Broken object level authorization | **Across tenants: mitigated** (tenant resolved from the token, PostgreSQL RLS forced on every tenant table, tenant-scoped storage, cross-tenant API test suite; see [Tenant isolation](#tenant-isolation)). **Within a tenant: open**: any user of a tenant can read/delete any of its projects until project roles (ADR 0002). |
+| API1 Broken object level authorization | **Across tenants: mitigated** (tenant resolved from the token, PostgreSQL RLS forced on every tenant table, tenant-scoped storage, cross-tenant API test suite; see [Tenant isolation](#tenant-isolation)). **Within a tenant: mitigated** (project roles: users only see projects they are members of, `404` otherwise; `:own` checks on file deletion; per-user chat threads; see [Role-based access control](#role-based-access-control)). Project membership is enforced in the API layer, not yet by RLS (ADR 0002 "Optional hardening"). |
 | API2 Broken authentication | OIDC JWT validation (signature, `iss`, `aud`, `exp`); startup guard refuses `AUTH_ENABLED=false` in staging/prod. |
 | API3 Broken object property level authorization | Response models are explicit Pydantic schemas; raw token claims are never serialised. |
 | API4 Unrestricted resource consumption | Body size caps, upload size cap, chat timeout, input length limits, per-user rate limits on chat and uploads. List endpoints are not paginated yet. |
-| API5 Broken function level authorization | **Open** until RBAC (ADR 0002): every authenticated user can delete projects, files and chat history. |
+| API5 Broken function level authorization | **Mitigated**: every `/api/v1` route declares one permission from the matrix in `backend/core/rbac.py`; a test fails on any unguarded route and a role x endpoint test checks every route for the seven roles; `AUTH_ENFORCEMENT=enforce` is required in staging/prod. Denials and writes are recorded in an append-only audit log. |
 | API6 Unrestricted access to sensitive business flows | Chat (LLM cost) and uploads are rate limited. |
 | API7 SSRF | No user-controlled URLs: Geoportail and OIDC endpoints come from settings. |
 | API8 Security misconfiguration | Security headers, strict CORS, API docs off in prod, generic errors, startup guard, no `Server` header. |
@@ -134,6 +134,38 @@ is rejected at settings load in every environment. Only `GET, POST, DELETE, OPTI
   appears, B's data intact; agent tools and the grounded fallback with B's project id),
   `tests/integration/test_tenant_resolution.py`, `tests/integration/test_vector_search_recall.py`.
 
+### Role-based access control
+
+[ADR 0002](adr/0002-role-based-access-control.md); roles, IdP mappings and the bootstrap of the
+first admin in [authentication.md](authentication.md#roles-and-permissions).
+
+- **Matrix as code**: `backend/core/rbac.py` (tenant roles `tenant_admin`, `auditor`, `member`;
+  project roles `project_manager`, `inspector`, `reviewer`, `viewer`; `<module>.<action>`
+  permissions, `:own` grants). The same matrix drives enforcement, the agent tool filter,
+  `GET /api/v1/me/access` and the tests.
+- **Enforcement** (`backend/api/authorization.py`): each route depends on exactly one of
+  `require_identity` (`/me` only), `require_tenant_member`, `require_permission(...)`,
+  `require_project_permission(...)`. `404` when the project is missing or not visible to the
+  caller (no existence leak), `403` when visible but not permitted, `403` for a disabled member.
+  `AUTH_ENFORCEMENT`: `enforce` (default; required in staging/prod by the startup guard), `log`
+  (denials logged and audited but allowed: rollout aid), `off` (no permission checks; tenant
+  isolation unaffected).
+- **Agent tools** are filtered by the caller's permissions (`chat.ask`, `carbon.read`).
+- **Separation of duties**: `verification.approve` / `verification.reject` come only from the
+  `reviewer` project role (never from `tenant_admin`), and `ProjectAccess.require_sign_off`
+  refuses sign-off on work the reviewer authored, in every enforcement mode. The verification
+  module must call it.
+- **Last admin guard**: demoting, disabling or removing the last active tenant admin answers `409`.
+- **Audit log** (`audit_events`, migration `core/0007`): writes (projects, files, members, roles,
+  role mappings, chat clear/export) in the same transaction as the write, and every denial.
+  Append-only: the runtime role has `INSERT`/`SELECT` only (checked at startup) and a trigger
+  refuses `UPDATE`/`DELETE`/`TRUNCATE` for every role. Read with
+  `GET /api/v1/admin/audit-events` (`audit.read`: tenant admins, auditors).
+- **Tests**: `tests/unit/test_rbac.py` (matrix snapshot of the ADR table, invariants, sign-off),
+  `tests/integration/test_rbac_api.py` (no unguarded route, role x endpoint matrix, membership
+  filtering, per-user chat, admin API, audit), `tests/integration/test_rbac_auth_context.py`
+  (IdP mappings, dev roles, disabled members, enforcement modes, CLI bootstrap).
+
 ### Rate limiting (`backend/core/rate_limit.py`, `backend/api/dependencies.py`)
 
 In-process token bucket, applied **after** authentication:
@@ -186,7 +218,9 @@ as blobs, never through plain links.
 
 ### Production checklist
 
-1. `ENVIRONMENT=prod`, `AUTH_ENABLED=true` with `OIDC_*` set, `VITE_AUTH_ENABLED=true`.
+1. `ENVIRONMENT=prod`, `AUTH_ENABLED=true` with `OIDC_*` set, `VITE_AUTH_ENABLED=true`,
+   `AUTH_ENFORCEMENT=enforce` (the default); bootstrap the first tenant admin with
+   `python -m backend.tenants add-member` or an IdP role mapping.
 2. Random `POSTGRES_PASSWORD` (12+ characters) in both `POSTGRES_PASSWORD` and `DATABASE_URL`; do
    not publish the database port.
 3. `CORS_ORIGINS` = the exact SPA origin(s); `CSP_API_ORIGIN` / `CSP_OIDC_ORIGIN` set.
@@ -199,8 +233,8 @@ as blobs, never through plain links.
 | Item | Reference |
 |------|-----------|
 | Hardening of tenant isolation: RLS (or `SECURITY DEFINER` lookups) on the tenant registry, break-glass `bi_ops` role | [ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md) |
-| Role-based access control (tenant and project roles, permission matrix, separation of duties) | [ADR 0002](adr/0002-role-based-access-control.md) |
-| Audit log of security-relevant actions (uploads, deletions, exports, role changes) | ADR 0002 |
+| Project-membership RLS policies (defence in depth behind the API checks); verification module using the sign-off hook; local password accounts | [ADR 0002](adr/0002-role-based-access-control.md) |
+| Audit log retention policy and export | ADR 0002 |
 | Per-module enablement so disabled features are unreachable | [ADR 0003](adr/0003-module-registry.md) |
 | Shared rate-limit store (Redis) for multi-instance deployments; pagination on list endpoints | - |
 | Non-root containers, malware scanning of uploads, sandboxed parsing of untrusted files | - |
