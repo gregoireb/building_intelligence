@@ -114,7 +114,7 @@ All settings are documented in [.env.example](.env.example) and defined in [back
 docker compose up -d db
 ```
 
-This starts PostgreSQL 17 with the pgvector extension on `localhost:5432` (change it with `POSTGRES_PORT`). The schema is created automatically when the backend starts.
+This starts PostgreSQL 17 with the pgvector extension on `localhost:5432` (change it with `POSTGRES_PORT`) and, on first start, creates the `bi_owner` (schema owner, migrations) and `bi_app` (runtime, `NOSUPERUSER NOBYPASSRLS`) roles. With `DB_MIGRATE_ON_STARTUP=apply` (as in `.env.example`) the backend applies pending SQL migrations at startup; otherwise run `PYTHONPATH=.. uv run python -m backend.db.migrate upgrade` from `backend/`. The backend refuses to start as a superuser. **Upgrading an existing database** created before the role split: see [docs/database.md](docs/database.md#existing-setups-database-created-as-building-by-init_db).
 
 ### Backend
 
@@ -213,7 +213,7 @@ uv sync --extra dev
 uv run pytest ../tests
 ```
 
-Set `TEST_DATABASE_URL` to use another server. Tests use the small `all-MiniLM-L6-v2` model (override with `TEST_EMBEDDING_MODEL`) and never call a real LLM.
+Set `TEST_DATABASE_URL` (environment or `.env`) to use another server; it must be a superuser, the suite creates throw-away databases and `bi_test_*` roles and runs as a non-superuser app role. Tests use the small `all-MiniLM-L6-v2` model (override with `TEST_EMBEDDING_MODEL`) and never call a real LLM.
 
 The citation-grounded QA evaluation harness (retrieval recall@k/MRR, opt-in answer, citation and abstention metrics on a FR/DE/NL/EN synthetic corpus) is documented in [docs/eval.md](docs/eval.md).
 
@@ -221,7 +221,9 @@ The citation-grounded QA evaluation harness (retrieval recall@k/MRR, opt-in answ
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `DATABASE_URL` | `postgresql://building:building@localhost:5432/building_intelligence` | PostgreSQL connection string |
+| `DATABASE_URL` | `postgresql://bi_app:bi_app@localhost:5432/building_intelligence` | Runtime connection (`bi_app`, never a superuser) |
+| `DATABASE_MIGRATION_URL` | — (falls back to `DATABASE_URL`) | Schema owner (`bi_owner`) used by migrations |
+| `DB_MIGRATE_ON_STARTUP` | `verify` | `apply` runs pending migrations at startup (dev); `verify` refuses to start while some are pending |
 | `LLM_PROVIDER` | `mistral` | `mistral` or `anthropic` |
 | `LLM_MODEL` | `mistral-large-latest` | Model name for the chosen provider |
 | `MISTRAL_API_KEY` / `ANTHROPIC_API_KEY` | — | Key for the chosen provider |

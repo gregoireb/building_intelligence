@@ -40,6 +40,7 @@ building-intelligence/
 - **Framework:** FastAPI with Pydantic v2 schemas
 - **Config:** all settings via `backend/core/config.py` using `pydantic-settings`. No hardcoded values anywhere else.
 - **Database:** PostgreSQL 17 + pgvector, via `psycopg` 3 (`backend/db/database.py`). Plain SQL with `%s` placeholders, dict rows, autocommit. JSON columns are JSONB.
+- **Schema changes:** add a new migration file `backend/db/migrations/core/NNNN_name.sql` (never edit an applied one: checksums are verified). The API runs as `bi_app` (`DATABASE_URL`, no superuser), migrations as `bi_owner` (`DATABASE_MIGRATION_URL`). See `docs/database.md`.
 - **Embeddings:** `sentence-transformers` — default model `BAAI/bge-m3` (1024 dims, multilingual). Tests use `all-MiniLM-L6-v2`.
 - **LLM:** provider-agnostic factory in `backend/rag/llm.py` (LangChain chat models). Default Mistral `mistral-large-latest`; Anthropic Claude supported via `LLM_PROVIDER=anthropic`.
 - **Agent orchestration:** LangGraph `create_react_agent` with tool-calling (`vector_search`, `sql_query`, `carbon_summary`).

@@ -98,7 +98,7 @@ Persistence:
 - Uploaded files on host: `data/projects/`
 - Embedding model cache: `hf-cache` Docker volume
 
-Database initialization is performed at backend startup (`init_db()` in the FastAPI lifespan). It is idempotent: it creates the `vector` extension, tables and indexes when absent.
+The schema is managed by ordered SQL migrations (`backend/db/migrations/<module>/NNNN_*.sql`, runner `backend/db/migrate.py`, history in `schema_migrations`). At startup the backend applies them (`DB_MIGRATE_ON_STARTUP=apply`, local stack) or only verifies them (default), and refuses to run as a superuser/BYPASSRLS role. See [database.md](database.md).
 
 ---
 
