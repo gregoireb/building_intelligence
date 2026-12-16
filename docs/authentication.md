@@ -23,6 +23,11 @@ Browser (SPA)                         Identity provider                Backend (
   flow with PKCE, tokens kept in `sessionStorage`, automatic silent renewal with the refresh
   token. `frontend/src/services/api.ts` adds the bearer token to every request; on `401` it renews
   the token once and replays the request, otherwise it restarts the login.
+  It also sends `X-Tenant` with the tenant picked in the top bar (kept in `localStorage`; a
+  picker opens on `400 tenant_selection_required`, a stale choice is dropped on `403`). The UI
+  reads `GET /api/v1/me/access` through `can(permission, { projectId, ownerId })`
+  (`services/permissions.ts`) and the `<Can>` component to hide actions the role cannot perform;
+  switching tenant resets the React Query cache. The backend stays authoritative.
 - **Backend** (`backend/core/auth.py`, `backend/api/dependencies.py`): the `get_current_user`
   dependency is applied to every `/api/v1` router. It validates the JWT signature (RS256 by
   default) with the issuer's public keys and checks `iss`, `aud`, `exp` and `sub`.
