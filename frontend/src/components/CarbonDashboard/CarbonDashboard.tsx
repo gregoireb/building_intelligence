@@ -1,7 +1,7 @@
 import { useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 
-import { getCarbonSummary, getFiles } from '../../services/api'
+import { getCarbonSummary, getErrorMessage, getFiles } from '../../services/api'
 import type { CarbonRow } from '../../types'
 import { CarbonChart } from './CarbonChart'
 
@@ -50,16 +50,32 @@ export function CarbonDashboard({ projectId }: CarbonDashboardProps): JSX.Elemen
     return <p className="text-sm text-slate-600">Loading carbon context...</p>
   }
 
+  if (filesQuery.isError) {
+    return (
+      <div role="alert" className="panel p-6 text-sm text-red-700">
+        Unable to load project files. {getErrorMessage(filesQuery.error)}
+      </div>
+    )
+  }
+
   if (!hasIfcFile) {
     return (
       <div className="panel p-6 text-sm text-slate-600">
-        Uploadez un fichier IFC pour voir le bilan carbone.
+        Upload an IFC file in the Files tab to see the embodied carbon summary.
       </div>
     )
   }
 
   if (carbonQuery.isLoading) {
     return <p className="text-sm text-slate-600">Calculating embodied carbon summary...</p>
+  }
+
+  if (carbonQuery.isError) {
+    return (
+      <div role="alert" className="panel p-6 text-sm text-red-700">
+        Unable to compute the carbon summary. {getErrorMessage(carbonQuery.error)}
+      </div>
+    )
   }
 
   return (

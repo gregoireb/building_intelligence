@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
-import { clearChat, getChatExportUrl, getChatHistory, sendMessage } from '../../services/api'
+import { clearChat, getChatExportUrl, getChatHistory, getErrorMessage, sendMessage } from '../../services/api'
 import type { ChatMessage } from '../../types'
 import { AIDisclosureBanner } from './AIDisclosureBanner'
 import { MessageBubble } from './MessageBubble'
@@ -50,12 +50,12 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
     }
   }, [messages, sendMutation.isPending])
 
-  async function handleSend(): Promise<void> {
+  function handleSend(): void {
     const question = input.trim()
     if (!question) {
       return
     }
-    await sendMutation.mutateAsync(question)
+    sendMutation.mutate(question)
   }
 
   return (
@@ -74,7 +74,7 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
             type="button"
             className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 hover:border-red-200 hover:text-red-700"
             onClick={() => {
-              void clearMutation.mutateAsync()
+              clearMutation.mutate()
             }}
             disabled={clearMutation.isPending}
           >
@@ -106,16 +106,32 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
             </div>
           </div>
         )}
-        {!messages.length && !sendMutation.isPending && (
+        {historyQuery.isError && (
+          <p role="alert" className="text-sm font-medium text-red-600">
+            Unable to load the conversation. {getErrorMessage(historyQuery.error)}
+          </p>
+        )}
+        {historyQuery.isSuccess && !messages.length && !sendMutation.isPending && (
           <p className="text-sm text-slate-500">No conversation yet. Start by asking a question.</p>
         )}
       </div>
+
+      {sendMutation.isError && (
+        <p role="alert" className="text-sm font-medium text-red-600">
+          The question could not be answered. {getErrorMessage(sendMutation.error)} Your question is kept below.
+        </p>
+      )}
+      {clearMutation.isError && (
+        <p role="alert" className="text-sm font-medium text-red-600">
+          Unable to clear the history. {getErrorMessage(clearMutation.error)}
+        </p>
+      )}
 
       <form
         className="panel p-3"
         onSubmit={(event) => {
           event.preventDefault()
-          void handleSend()
+          handleSend()
         }}
       >
         <div className="flex gap-2">

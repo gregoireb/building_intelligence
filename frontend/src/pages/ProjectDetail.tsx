@@ -7,7 +7,7 @@ import { Chat } from '../components/Chat/Chat'
 import { CarbonDashboard } from '../components/CarbonDashboard/CarbonDashboard'
 import { FileList } from '../components/FileList/FileList'
 import { FileUpload } from '../components/FileList/FileUpload'
-import { getFileStatus, getFiles, getProject } from '../services/api'
+import { getErrorMessage, getFileStatus, getFiles, getProject, isNotFoundError } from '../services/api'
 import type { PipelineStatus } from '../types'
 
 type DetailTab = 'cadastre' | 'files' | 'chat' | 'carbon'
@@ -22,6 +22,7 @@ export function ProjectDetail(): JSX.Element {
     queryKey: ['project', projectId],
     queryFn: () => getProject(projectId),
     enabled: Number.isFinite(projectId),
+    retry: (failureCount, error) => !isNotFoundError(error) && failureCount < 3,
   })
 
   const filesQuery = useQuery({
@@ -49,8 +50,16 @@ export function ProjectDetail(): JSX.Element {
 
   const statuses = useMemo(() => statusesQuery.data ?? {}, [statusesQuery.data])
 
-  if (!Number.isFinite(projectId)) {
-    return <p className="text-sm text-red-600">Invalid project identifier.</p>
+  if (!Number.isFinite(projectId) || (projectQuery.isError && isNotFoundError(projectQuery.error))) {
+    return (
+      <section className="panel space-y-3 p-6 text-center">
+        <h2 className="text-lg font-semibold text-ink">Project not found</h2>
+        <p className="text-sm text-slate-600">This project does not exist or has been deleted.</p>
+        <Link to="/" className="inline-flex rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-white">
+          Back to projects
+        </Link>
+      </section>
+    )
   }
 
   return (
@@ -60,6 +69,11 @@ export function ProjectDetail(): JSX.Element {
       </Link>
 
       {projectQuery.isLoading && <p className="text-sm text-slate-600">Loading project...</p>}
+      {projectQuery.isError && (
+        <p role="alert" className="text-sm font-medium text-red-600">
+          Unable to load the project. {getErrorMessage(projectQuery.error)}
+        </p>
+      )}
       {projectQuery.data && (
         <header className="space-y-1">
           <h2 className="text-2xl font-semibold text-ink">{projectQuery.data.name}</h2>
@@ -93,6 +107,11 @@ export function ProjectDetail(): JSX.Element {
               void statusesQuery.refetch()
             }}
           />
+          {filesQuery.isError && (
+            <p role="alert" className="text-sm font-medium text-red-600">
+              Unable to load files. {getErrorMessage(filesQuery.error)}
+            </p>
+          )}
           <FileList
             projectId={projectId}
             files={filesQuery.data ?? []}
