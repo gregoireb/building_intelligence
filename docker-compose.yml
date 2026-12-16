@@ -5,10 +5,17 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-building}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-building}
       POSTGRES_DB: ${POSTGRES_DB:-building_intelligence}
+      # Application roles created on first volume initialization (docker/db/initdb.d).
+      BI_OWNER_USER: ${BI_OWNER_USER:-bi_owner}
+      BI_OWNER_PASSWORD: ${BI_OWNER_PASSWORD:-bi_owner}
+      BI_APP_USER: ${BI_APP_USER:-bi_app}
+      BI_APP_PASSWORD: ${BI_APP_PASSWORD:-bi_app}
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./docker/db/initdb.d:/docker-entrypoint-initdb.d:ro
+      - ./backend/db/roles.sql:/opt/bi-db/roles.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -27,7 +34,10 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-building}:${POSTGRES_PASSWORD:-building}@db:5432/${POSTGRES_DB:-building_intelligence}
+      # Runtime role (RLS applies) and schema owner (migrations). Passwords must be URL-safe
+      # or percent-encoded.
+      DATABASE_URL: postgresql://${BI_APP_USER:-bi_app}:${BI_APP_PASSWORD:-bi_app}@db:5432/${POSTGRES_DB:-building_intelligence}
+      DATABASE_MIGRATION_URL: postgresql://${BI_OWNER_USER:-bi_owner}:${BI_OWNER_PASSWORD:-bi_owner}@db:5432/${POSTGRES_DB:-building_intelligence}
       # Local stack: apply pending migrations at startup. Production: run
       # `python -m backend.db.migrate upgrade` as a deploy step and keep "verify".
       DB_MIGRATE_ON_STARTUP: ${DB_MIGRATE_ON_STARTUP:-apply}

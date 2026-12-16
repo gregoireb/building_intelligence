@@ -1,12 +1,12 @@
-"""Tests for the startup database checks."""
+"""Tests for the startup database checks (migrations + runtime-role guard)."""
 
 from __future__ import annotations
 
 import pytest
 
 from backend.core.config import settings
-from backend.db.bootstrap import prepare_database
-from backend.db.migrate import MigrationError
+from backend.db.bootstrap import UnsafeDatabaseRoleError, prepare_database
+from backend.db.migrate import MigrationError, upgrade
 from tests.conftest import ThrowAwayDatabase
 
 
@@ -26,4 +26,20 @@ def test_apply_mode_migrates_then_verifies(
 
 
 def test_verify_mode_accepts_migrated_database(database_url: str) -> None:
+    prepare_database()
+
+
+@pytest.mark.parametrize(
+    ("runtime", "reason"),
+    [("admin_url", "superuser"), ("owner_url", "owns application tables")],
+)
+def test_guard_rejects_privileged_runtime_role(
+    empty_database: ThrowAwayDatabase, monkeypatch: pytest.MonkeyPatch, runtime: str, reason: str
+) -> None:
+    upgrade(empty_database.owner_url)
+    monkeypatch.setattr(settings, "DATABASE_URL", getattr(empty_database, runtime))
+    with pytest.raises(UnsafeDatabaseRoleError, match=reason):
+        prepare_database()
+
+    monkeypatch.setattr(settings, "DB_ALLOW_PRIVILEGED_RUNTIME_ROLE", True)
     prepare_database()

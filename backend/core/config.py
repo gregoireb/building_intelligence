@@ -27,15 +27,17 @@ class Settings(BaseSettings):
     APP_NAME: str = "Building Intelligence"
     APP_VERSION: str = "0.1.0"
 
-    DATABASE_URL: str = (
-        "postgresql://building:building@localhost:5432/building_intelligence"
-    )
-    # Schema owner used by `python -m backend.db.migrate` and, when
+    # Runtime connection (API, workers): the `bi_app` role, NOSUPERUSER NOBYPASSRLS, DML only.
+    DATABASE_URL: str = "postgresql://bi_app:bi_app@localhost:5432/building_intelligence"
+    # Schema owner (`bi_owner`) used by `python -m backend.db.migrate` and, when
     # DB_MIGRATE_ON_STARTUP=apply, by the API at startup. Empty: falls back to DATABASE_URL.
     DATABASE_MIGRATION_URL: str = ""
     # "verify" (default): refuse to start while migrations are pending or were edited.
     # "apply": apply pending migrations at startup first (local development, docker compose).
     DB_MIGRATE_ON_STARTUP: Literal["verify", "apply"] = "verify"
+    # Escape hatch for the runtime-role guard (superuser, BYPASSRLS or schema owner). Row-level
+    # security does not apply to such roles, so never enable it outside throw-away setups.
+    DB_ALLOW_PRIVILEGED_RUNTIME_ROLE: bool = False
 
     # LLM provider: "mistral" (default) or "anthropic".
     LLM_PROVIDER: str = "mistral"

@@ -2,8 +2,12 @@
 
 Database tests run against a real PostgreSQL + pgvector server. Each test gets its own
 throw-away database, created on the server pointed to by `TEST_DATABASE_URL` (environment
-variable or `.env`; defaults to `DATABASE_URL`) and migrated with `backend.db.migrate`.
-Tests needing a database are skipped when no server is reachable.
+variable or `.env`; defaults to `DATABASE_URL`). That URL must be a superuser: the fixtures
+create one owner role and one NOSUPERUSER NOBYPASSRLS app role per test session
+(`bi_test_<random>_owner` / `_app`, dropped at the end of the session), provision them in each
+test database with `backend/db/roles.sql`, run the migrations as the owner and point
+`settings.DATABASE_URL` to the app role, as in production. Tests needing a database are
+skipped when no server is reachable.
 
 Start one locally with:  docker compose up -d db
 """
@@ -14,16 +18,18 @@ import json
 import os
 import time
 import uuid
+import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
 
 import psycopg
 import pytest
 from psycopg import sql
-from psycopg.conninfo import make_conninfo
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from backend.core.config import settings
 from backend.core.paths import REPO_ROOT
+from backend.db.roles import RoleCredentials, provision_roles
 
 # A small model keeps the test suite fast; production defaults to BAAI/bge-m3.
 TEST_EMBEDDING_MODEL = os.getenv("TEST_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
@@ -52,6 +58,7 @@ def _test_settings() -> Iterator[None]:
         "MISTRAL_API_KEY": settings.MISTRAL_API_KEY,
         "AUTH_ENABLED": settings.AUTH_ENABLED,
         "DB_MIGRATE_ON_STARTUP": settings.DB_MIGRATE_ON_STARTUP,
+        "DB_ALLOW_PRIVILEGED_RUNTIME_ROLE": settings.DB_ALLOW_PRIVILEGED_RUNTIME_ROLE,
     }
     settings.EMBEDDING_MODEL = TEST_EMBEDDING_MODEL
     settings.LLM_PROVIDER = "mistral"
@@ -61,6 +68,7 @@ def _test_settings() -> Iterator[None]:
     settings.AUTH_ENABLED = False
     # Database fixtures migrate explicitly; the app must only verify, as in production.
     settings.DB_MIGRATE_ON_STARTUP = "verify"
+    settings.DB_ALLOW_PRIVILEGED_RUNTIME_ROLE = False
     load_model.cache_clear()
     get_chat_model.cache_clear()
     try:
@@ -86,16 +94,45 @@ class ThrowAwayDatabase:
     """A throw-away database with its owner (migrations) and app (runtime) connection strings."""
 
     name: str
-    admin_url: str  # connected to this database as the TEST_DATABASE_URL user
+    admin_url: str  # superuser, connected to this database
     owner_url: str
     app_url: str
 
 
-@pytest.fixture()
-def empty_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[ThrowAwayDatabase]:
-    """Create an isolated database with no migrations applied.
+@pytest.fixture(scope="session")
+def db_test_roles() -> Iterator[tuple[RoleCredentials, RoleCredentials]]:
+    """Owner and app login roles unique to this test session; dropped at session end.
 
-    `settings.DATABASE_URL` and `settings.DATABASE_MIGRATION_URL` point to it.
+    Roles are cluster-wide, hence the random prefix. They are created by `provision_roles`
+    on first use and own nothing outside the per-test databases, which are dropped first.
+    """
+    prefix = f"bi_test_{uuid.uuid4().hex[:8]}"
+    owner = RoleCredentials(f"{prefix}_owner", uuid.uuid4().hex)
+    app = RoleCredentials(f"{prefix}_app", uuid.uuid4().hex)
+    try:
+        yield owner, app
+    finally:
+        try:
+            with psycopg.connect(_admin_conninfo(), autocommit=True, connect_timeout=3) as admin:
+                for role in (app, owner):
+                    admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role.name)))
+        except psycopg.Error as exc:  # pragma: no cover - only when the server went away
+            warnings.warn(f"Could not drop test roles {owner.name}, {app.name}: {exc}", stacklevel=1)
+
+
+def _role_url(admin_conninfo: str, db_name: str, role: RoleCredentials) -> str:
+    params = conninfo_to_dict(admin_conninfo)
+    params.update(dbname=db_name, user=role.name, password=role.password)
+    return make_conninfo(**params)
+
+
+@pytest.fixture()
+def empty_database(
+    monkeypatch: pytest.MonkeyPatch, db_test_roles: tuple[RoleCredentials, RoleCredentials]
+) -> Iterator[ThrowAwayDatabase]:
+    """Create an isolated database with provisioned roles but no migrations applied.
+
+    `settings.DATABASE_URL` points to the app role, `settings.DATABASE_MIGRATION_URL` to the owner.
     """
     admin_conninfo = _admin_conninfo()
     db_name = f"bi_test_{uuid.uuid4().hex[:12]}"
@@ -105,11 +142,20 @@ def empty_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[ThrowAwayDatabas
         pytest.skip(f"PostgreSQL not reachable for tests ({exc.__class__.__name__}).")
 
     with admin:
+        if not admin.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user").fetchone()[0]:
+            pytest.fail("TEST_DATABASE_URL (or DATABASE_URL) must use a superuser to create test databases and roles.")
         admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
 
+    owner, app = db_test_roles
     try:
-        url = make_conninfo(admin_conninfo, dbname=db_name)
-        database = ThrowAwayDatabase(name=db_name, admin_url=url, owner_url=url, app_url=url)
+        with psycopg.connect(make_conninfo(admin_conninfo, dbname=db_name), autocommit=True) as db_admin:
+            provision_roles(db_admin, owner, app)
+        database = ThrowAwayDatabase(
+            name=db_name,
+            admin_url=make_conninfo(admin_conninfo, dbname=db_name),
+            owner_url=_role_url(admin_conninfo, db_name, owner),
+            app_url=_role_url(admin_conninfo, db_name, app),
+        )
         monkeypatch.setattr(settings, "DATABASE_URL", database.app_url)
         monkeypatch.setattr(settings, "DATABASE_MIGRATION_URL", database.owner_url)
         yield database
@@ -122,7 +168,7 @@ def empty_database(monkeypatch: pytest.MonkeyPatch) -> Iterator[ThrowAwayDatabas
 
 @pytest.fixture()
 def database_url(empty_database: ThrowAwayDatabase) -> str:
-    """Isolated, migrated database; returns its URL (also `settings.DATABASE_URL`)."""
+    """Isolated, migrated database; returns the app-role URL (also `settings.DATABASE_URL`)."""
     from backend.db.migrate import upgrade
 
     upgrade(empty_database.owner_url)
@@ -131,7 +177,7 @@ def database_url(empty_database: ThrowAwayDatabase) -> str:
 
 @pytest.fixture()
 def connection(database_url: str) -> Iterator[psycopg.Connection]:
-    """Provide a connection to an isolated, migrated database."""
+    """Provide an app-role connection to an isolated, migrated database."""
     from backend.db.database import get_connection
 
     conn = get_connection(database_url)

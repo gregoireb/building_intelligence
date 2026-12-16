@@ -13,6 +13,7 @@ from psycopg.rows import dict_row
 from backend.db import migrate
 from backend.db.database import TABLE_NAMES, create_project, get_connection, list_projects
 from backend.db.migrate import MigrationError, MigrationSource, discover_migrations, migration_status, upgrade
+from backend.db.roles import RoleCredentials, provision_roles
 from tests.conftest import ThrowAwayDatabase
 
 CORE_LABELS = ["core/0001_baseline", "core/0002_chat_messages_provenance"]
@@ -65,13 +66,20 @@ def test_upgrade_fresh_database_is_idempotent(empty_database: ThrowAwayDatabase)
     assert column["data_type"] == "jsonb"
 
 
-def test_baseline_adopts_legacy_database(empty_database: ThrowAwayDatabase) -> None:
-    """A database built by the former init_db() (no history) is adopted without data loss."""
+def test_baseline_adopts_legacy_database(empty_database: ThrowAwayDatabase, db_test_roles) -> None:  # noqa: ANN001
+    """A database built by the former init_db() (as superuser) is adopted without data loss."""
+    owner, app = db_test_roles
     with psycopg.connect(empty_database.admin_url, autocommit=True, row_factory=dict_row) as admin:
         for migration in discover_migrations():  # same DDL init_db() used to run, no history
             admin.execute(migration.render())
         admin.execute("INSERT INTO projects (name) VALUES ('legacy')")
         assert admin.execute("SELECT to_regclass('schema_migrations') AS reg").fetchone()["reg"] is None
+        provision_roles(admin, owner, app)  # documented adoption step: transfer ownership
+        owners = admin.execute(
+            "SELECT DISTINCT pg_get_userbyid(relowner) AS owner FROM pg_class "
+            "WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'S', 'i')"
+        ).fetchall()
+    assert {row["owner"] for row in owners} == {owner.name}
 
     assert [migration.label for migration in upgrade(empty_database.owner_url)] == CORE_LABELS
     with get_connection(empty_database.app_url) as conn:
@@ -104,8 +112,12 @@ def test_pending_migration_fails_verify_then_applies(
     with get_connection(empty_database.app_url) as conn, pytest.raises(MigrationError, match="pending"):
         migrate.verify_migrations(conn)
     assert [migration.label for migration in upgrade(empty_database.owner_url)] == ["core/0003_add_notes"]
+
+    # Default privileges: a table created by the owner is usable by the app role, BIGSERIAL included.
     with get_connection(empty_database.app_url) as conn:
         migrate.verify_migrations(conn)
+        conn.execute("INSERT INTO notes (body) VALUES ('ok')")
+        assert conn.execute("SELECT count(*) AS n FROM notes").fetchone()["n"] == 1
 
 
 def test_failing_migration_is_rolled_back(
@@ -144,6 +156,30 @@ def test_concurrent_runners_apply_each_migration_once(empty_database: ThrowAwayD
     assert sorted(label for labels in results for label in labels) == sorted(CORE_LABELS)
     with get_connection(empty_database.owner_url) as conn:
         assert conn.execute("SELECT count(*) AS n FROM schema_migrations").fetchone()["n"] == len(CORE_LABELS)
+
+
+def test_app_role_privileges_are_dml_only(database_url: str) -> None:
+    with get_connection(database_url) as conn:
+        role = conn.execute(
+            "SELECT rolsuper, rolbypassrls, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = current_user"
+        ).fetchone()
+        assert not any(role.values())
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("CREATE TABLE app_created (id INT)")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("INSERT INTO schema_migrations (module_key, version, name, checksum) VALUES ('x', 1, 'x', 'x')")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("DROP TABLE projects")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("TRUNCATE projects CASCADE")
+
+
+def test_provision_roles_refuses_superuser_role(empty_database: ThrowAwayDatabase, db_test_roles) -> None:  # noqa: ANN001
+    _owner, app = db_test_roles
+    with psycopg.connect(empty_database.admin_url, autocommit=True) as admin:
+        admin_user = admin.info.user
+        with pytest.raises(psycopg.errors.RaiseException, match="superuser"):
+            provision_roles(admin, RoleCredentials(admin_user, "x"), app)
 
 
 def test_cli_status_and_upgrade(empty_database: ThrowAwayDatabase, capsys: pytest.CaptureFixture[str]) -> None:
