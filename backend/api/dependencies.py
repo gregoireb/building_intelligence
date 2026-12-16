@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+import math
+from collections.abc import Callable
 from typing import Annotated
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from backend.core.auth import (
@@ -17,6 +19,7 @@ from backend.core.auth import (
     user_from_claims,
 )
 from backend.core.config import settings
+from backend.core.rate_limit import get_limiter
 
 logger = logging.getLogger(__name__)
 
@@ -62,3 +65,39 @@ def get_current_user(
 
 
 CurrentUserDep = Annotated[CurrentUser, Depends(get_current_user)]
+
+
+def _rate_limit_key(request: Request, user: CurrentUser) -> str:
+    """Authenticated callers are limited per identity; anonymous (auth off) per client IP."""
+    if settings.AUTH_ENABLED:
+        return f"user:{user.sub}"
+    client_host = request.client.host if request.client else "unknown"
+    return f"ip:{client_host}"
+
+
+def rate_limit(scope: str, per_minute_setting: str) -> Callable[[Request, CurrentUser], None]:
+    """Build a dependency enforcing `settings.<per_minute_setting>` requests per minute.
+
+    Runs after authentication (router dependency), so unauthenticated requests get 401, not 429.
+    """
+
+    def _enforce(request: Request, user: CurrentUserDep) -> None:
+        if not settings.RATE_LIMIT_ENABLED:
+            return
+        per_minute = int(getattr(settings, per_minute_setting))
+        if per_minute <= 0:
+            return
+        retry_after = get_limiter(scope, per_minute).acquire(_rate_limit_key(request, user))
+        if retry_after > 0:
+            logger.warning("Rate limit exceeded for scope %s.", scope)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many requests. Please wait before retrying.",
+                headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+            )
+
+    return _enforce
+
+
+chat_rate_limit = rate_limit("chat", "RATE_LIMIT_CHAT_PER_MINUTE")
+upload_rate_limit = rate_limit("upload", "RATE_LIMIT_UPLOAD_PER_MINUTE")

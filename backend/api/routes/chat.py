@@ -7,7 +7,9 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+
+from backend.api.dependencies import chat_rate_limit
 
 from backend.api.schemas import (
     AIProvenance,
@@ -18,6 +20,7 @@ from backend.api.schemas import (
     ChatResponse,
     SourceChunk,
 )
+from backend.core.config import settings
 from backend.core.provenance import build_ai_provenance, build_export_metadata, legacy_ai_provenance
 from backend.db.database import (
     create_chat_message,
@@ -67,7 +70,7 @@ def _run_chat_graph_with_dedicated_connection(project_id: int, question: str) ->
         conn.close()
 
 
-@router.post("", response_model=ChatResponse)
+@router.post("", response_model=ChatResponse, dependencies=[Depends(chat_rate_limit)])
 async def ask_project_chat(project_id: int, payload: ChatRequest) -> ChatResponse:
     """Run RAG chat for one project and persist user/assistant messages."""
     conn = get_db_connection()
@@ -76,7 +79,16 @@ async def ask_project_chat(project_id: int, payload: ChatRequest) -> ChatRespons
             raise HTTPException(status_code=404, detail="Project not found.")
 
         create_chat_message(conn, project_id=project_id, role="user", content=payload.question, sources=[])
-        result = await asyncio.to_thread(_run_chat_graph_with_dedicated_connection, project_id, payload.question)
+        try:
+            result = await asyncio.wait_for(
+                asyncio.to_thread(_run_chat_graph_with_dedicated_connection, project_id, payload.question),
+                timeout=settings.CHAT_TIMEOUT_SECONDS,
+            )
+        except TimeoutError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="The assistant took too long to answer. Please retry.",
+            ) from exc
         answer = str(result.get("response") or "")
         raw_sources = result.get("sources", [])
         sources = [_to_source_chunk(item) for item in raw_sources if isinstance(item, dict)]
