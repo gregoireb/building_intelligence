@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     MISTRAL_API_KEY: str = ""
     ANTHROPIC_API_KEY: str = ""
     AGENT_RECURSION_LIMIT: int = 25
+    # Hard limits for agent tool queries (read-only transaction, per-statement timeout, row cap).
+    AGENT_TOOL_STATEMENT_TIMEOUT_MS: int = 5000
+    AGENT_TOOL_MAX_ROWS: int = 5000
     EMBEDDING_MODEL: str = DEFAULT_EMBEDDING_MODEL
     EMBEDDING_BATCH_SIZE: int = 32
     PIPELINE_TIMEOUT_SECONDS: int = 60

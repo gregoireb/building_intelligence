@@ -99,7 +99,7 @@ def test_sql_query_tool_returns_real_metrics(connection) -> None:
 
     tools = chain_module._build_tools(connection, project_id)
     sql_tool = next(tool for tool in tools if tool.name == "sql_query")
-    payload = json.loads(sql_tool.invoke({"project_id": project_id, "query": "total floor area"}))
+    payload = json.loads(sql_tool.invoke({"query": "total floor area"}))
     metrics = payload["metrics"]
     assert metrics["total_floor_area_m2"] >= 150.0
     assert metrics["total_volume_m3"] == 10.0
