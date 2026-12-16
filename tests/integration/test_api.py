@@ -61,16 +61,16 @@ def test_projects_first_load_persists_and_supports_crud(tmp_path: Path, monkeypa
 
         upload_resp = client.post(
             f"/api/v1/projects/{project_id}/files",
-            files={"uploaded_file": ("sample.txt", b"simple text file", "text/plain")},
+            files={"uploaded_file": ("sample.pdf", b"%PDF-1.4\n% minimal test file\n", "application/pdf")},
         )
         assert upload_resp.status_code == 201
         file_payload = upload_resp.json()
         assert int(file_payload["project_id"]) == project_id
-        assert file_payload["filename"] == "sample.txt"
+        assert file_payload["filename"] == "sample.pdf"
 
         files_resp = client.get(f"/api/v1/projects/{project_id}/files")
         assert files_resp.status_code == 200
-        assert any(item["filename"] == "sample.txt" for item in files_resp.json())
+        assert any(item["filename"] == "sample.pdf" for item in files_resp.json())
 
     # Simulate service restart: project should still be visible from the same db file.
     with TestClient(app) as restarted_client:

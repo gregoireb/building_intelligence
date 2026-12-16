@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
 
+from backend.api.dependencies import upload_rate_limit
 from backend.api.schemas import FileResponse, PipelineStatus
+from backend.core.config import settings
+from backend.core.storage import UploadRejectedError, save_upload
 from backend.core.storage import delete_file as delete_file_from_disk
-from backend.core.storage import save_file
 from backend.db.database import (
     create_file,
     get_db_connection,
@@ -41,30 +43,55 @@ async def _run_ingestion_task(project_id: int, file_id: int, file_path: str) -> 
         conn.close()
 
 
-@router.post("", response_model=FileResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=FileResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(upload_rate_limit)],
+)
 async def upload_file(
     project_id: int,
     background_tasks: BackgroundTasks,
     uploaded_file: UploadFile = File(...),
 ) -> FileResponse:
-    """Upload one file and trigger async ingestion pipeline for that file."""
+    """Upload one PDF/IFC file and trigger async ingestion pipeline for that file.
+
+    The name is sanitized (and de-duplicated), the size capped by MAX_UPLOAD_SIZE_MB, the
+    extension checked against ALLOWED_UPLOAD_EXTENSIONS and the content against its magic bytes.
+    """
     conn = get_db_connection()
     try:
         project = get_project(conn, project_id)
         if project is None:
             raise HTTPException(status_code=404, detail="Project not found.")
 
-        filename = uploaded_file.filename or "uploaded.bin"
-        content = await uploaded_file.read()
-        file_path = save_file(project_id=project_id, filename=filename, content=content)
-        file_id = create_file(
-            connection=conn,
-            project_id=project_id,
-            filename=filename,
-            file_type=file_path.suffix.lower().lstrip(".") or "unknown",
-            file_path=str(file_path),
-            status="pending",
-        )
+        try:
+            file_path, _detected = await save_upload(
+                project_id,
+                uploaded_file.filename or "",
+                uploaded_file.read,
+                max_bytes=settings.max_upload_size_bytes,
+                allowed_extensions=settings.ALLOWED_UPLOAD_EXTENSIONS,
+                chunk_size=settings.UPLOAD_CHUNK_SIZE_BYTES,
+                max_filename_length=settings.MAX_FILENAME_LENGTH,
+            )
+        except UploadRejectedError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        finally:
+            await uploaded_file.close()
+
+        try:
+            file_id = create_file(
+                connection=conn,
+                project_id=project_id,
+                filename=file_path.name,
+                file_type=file_path.suffix.lower().lstrip(".") or "unknown",
+                file_path=str(file_path),
+                status="pending",
+            )
+        except Exception:
+            file_path.unlink(missing_ok=True)
+            raise
         created_row = conn.execute(
             """
             SELECT id, project_id, filename, file_type, status, created_at
