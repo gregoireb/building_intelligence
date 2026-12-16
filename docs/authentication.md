@@ -49,18 +49,20 @@ Browser (SPA)                         Identity provider                Backend (
 | `issuer` | `iss` |
 
 The raw validated claims are also available server-side as `CurrentUser.claims` (never serialized
-in API responses). Tenant isolation is enforced (below); authorization within a tenant (RBAC,
-[ADR 0002](adr/0002-role-based-access-control.md)) is not yet: every user of a tenant can do
-everything in it.
+in API responses). Tenant isolation is enforced ([Tenants](#tenants)), and so is authorization
+within a tenant ([Roles and permissions](#roles-and-permissions)).
 
-Use it in a route:
+Routes never take `CurrentUser` directly: they declare one RBAC requirement, which resolves the
+user, the tenant and the role (`backend/api/authorization.py`):
 
 ```python
-from backend.api.dependencies import CurrentUserDep
+from typing import Annotated
+from fastapi import Depends
+from backend.api.authorization import ProjectAccess, require_project_permission
 
-@router.get("/something")
-def handler(user: CurrentUserDep) -> ...:
-    ...
+@router.get("/api/v1/projects/{project_id}/something")
+def handler(access: Annotated[ProjectAccess, Depends(require_project_permission("files.read"))]) -> ...:
+    ...  # access.tenant, access.user_id, access.project_role, access.permissions
 ```
 
 ## Tenants
@@ -91,8 +93,71 @@ external id is the directory `tid`; for Keycloak the organization alias (or id) 
 
 **Development mode** (`AUTH_ENABLED=false`, only accepted with `ENVIRONMENT=dev` or `test`; the
 API refuses requests with `503` otherwise): every request runs as the dev user in the tenant
-`AUTH_DEV_TENANT` (default `default`, created by the migrations) with roles `AUTH_DEV_ROLES` (used
-by RBAC later). `X-Tenant` may only repeat that slug. The frontend needs no change in this mode.
+`AUTH_DEV_TENANT` (default `default`, created by the migrations) with roles `AUTH_DEV_ROLES`
+(below). `X-Tenant` may only repeat that slug. The frontend needs no change in this mode.
+
+## Roles and permissions
+
+[ADR 0002](adr/0002-role-based-access-control.md); the matrix is code in `backend/core/rbac.py`.
+
+| Role | Scope | Rights |
+|------|-------|--------|
+| `tenant_admin` | tenant | Everything on every project of the tenant, user/role/mapping administration, audit log. Not verification sign-off. |
+| `auditor` | tenant | Read-only on every project (files, all chat threads, carbon incl. export, cadastre), audit log. Cannot ask the assistant. |
+| `member` | tenant | Nothing by itself (default for every signed-in user); `can_create_projects` allows creating projects. |
+| `project_manager` | project | Edit/delete the project, manage its members, upload/delete any file, ask, read all threads, carbon export. |
+| `inspector` | project | Upload files, delete **own** files, ask, read own thread. |
+| `reviewer` | project | Read everything, ask, read all threads, carbon export, approve/reject verification (never own work). |
+| `viewer` | project | Read project data, ask, read own thread. |
+
+The project creator becomes its `project_manager`. Projects where the user has no role are
+invisible (`404`) unless the user is `tenant_admin` or `auditor`; a visible project with a
+missing permission answers `403`. Chat history is per user: `GET .../chat` returns the caller's
+thread, `?scope=all` every thread (`chat.read_all`; messages stored before per-user threads have
+no author and only appear there). `DELETE .../chat` clears the caller's thread only.
+
+**Where tenant roles come from.** Each signed-in user gets a `tenant_memberships` row on their
+first request (`member`). On every request the role is re-derived:
+
+1. Development mode: the strongest tenant role named in `AUTH_DEV_ROLES` (default
+   `tenant_admin`; anything else means `member`). The dev user may create projects unless auditor.
+2. A `tenant_role_mappings` row whose `idp_value` equals one of the token's `roles` or `groups`
+   entries sets the role (strongest wins) and the create flag: the IdP is authoritative
+   (`managed_by = idp`). When the token stops carrying the value, the user falls back to `member`.
+3. Otherwise the role set by a tenant admin (API or CLI, `managed_by = app`) is kept.
+
+A disabled member (`status = disabled`) gets `403` on every request whatever the token says.
+
+**Bootstrap the first tenant admin** (owner role, like the other tenant commands):
+
+```bash
+# before the person ever signed in: their token "sub" (and issuer, default OIDC_ISSUER_URL)
+python -m backend.tenants add-member acme --sub 3f1c...e9 --role tenant_admin
+# or after a first sign-in, by email
+python -m backend.tenants add-member acme --email ada@example.com --role tenant_admin
+# or let the IdP decide: map a group / app role to the tenant role
+python -m backend.tenants map-role acme --idp-value bi-admins --role tenant_admin
+python -m backend.tenants members acme
+```
+
+Then manage everything through the API (tenant admins):
+
+| Endpoint | Permission |
+|----------|------------|
+| `GET /api/v1/me/access` | any member: tenant role, tenant permissions, per-project permissions (for a frontend `can()` helper) |
+| `GET/POST /api/v1/projects/{id}/members`, `PATCH/DELETE .../members/{user_id}` | `projects.read` (list) / `projects.manage_members` |
+| `GET /api/v1/admin/users[/{user_id}]`, `DELETE /api/v1/admin/users/{user_id}` | `tenant.manage_users` |
+| `PATCH /api/v1/admin/users/{user_id}` (`tenant_role`, `can_create_projects`, `status`) | `tenant.manage_roles` |
+| `GET/POST/DELETE /api/v1/admin/role-mappings` (`?idp_value=` on delete) | `tenant.manage_roles` |
+| `GET /api/v1/admin/audit-events` | `audit.read` (tenant admins, auditors) |
+
+The last active tenant admin cannot be demoted, disabled or removed (`409`). Users are shared
+across tenants but only listed through the tenant's memberships. Removing a member who still
+signs in with a token for the tenant brings them back as a plain `member`: disable them instead.
+
+`AUTH_ENFORCEMENT` (default `enforce`): `log` computes every decision and logs/audits denials
+but lets requests through (rollout aid), `off` skips permission checks (tenant isolation still
+applies). Staging and prod refuse to start with anything but `enforce`.
 
 ## Settings
 
@@ -112,7 +177,8 @@ Backend (`backend/core/config.py`, set in `.env`):
 | `OIDC_ROLES_CLAIM`, `OIDC_GROUPS_CLAIM`, `OIDC_TENANT_CLAIM` | see above | Dotted claim paths |
 | `AUTH_DEV_USER_SUB`, `AUTH_DEV_USER_EMAIL`, `AUTH_DEV_USER_NAME` | `dev-user`, ... | Identity used when auth is disabled |
 | `AUTH_DEV_TENANT` | `default` | Tenant slug used when auth is disabled |
-| `AUTH_DEV_ROLES` | `tenant_admin` | Roles of the dev user (comma-separated; for RBAC) |
+| `AUTH_DEV_ROLES` | `tenant_admin` | Roles of the dev user (comma-separated): the strongest tenant role among them is its tenant role |
+| `AUTH_ENFORCEMENT` | `enforce` | RBAC mode: `enforce`, `log` or `off` (`enforce` required in staging/prod) |
 
 Frontend (Vite, build time; read from the repository-root `.env` or passed as Docker build args):
 

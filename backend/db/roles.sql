@@ -121,5 +121,10 @@ BEGIN
             EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.%I FROM %I', read_only_tbl, app_role);
         END IF;
     END LOOP;
+
+    -- The audit log is append-only for the runtime role (INSERT and SELECT only).
+    IF to_regclass('public.audit_events') IS NOT NULL THEN
+        EXECUTE format('REVOKE UPDATE, DELETE, TRUNCATE ON public.audit_events FROM %I', app_role);
+    END IF;
 END
 $roles$;

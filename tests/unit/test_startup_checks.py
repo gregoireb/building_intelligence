@@ -46,6 +46,8 @@ def test_secure_production_settings_pass() -> None:
         ({"CORS_ORIGINS": "*"}, "explicit origins"),
         ({"CORS_ORIGINS": "http://localhost:5173"}, "localhost"),
         ({"OIDC_ISSUER_URL": "http://sso.example.com/realms/building"}, "https"),
+        ({"AUTH_ENFORCEMENT": "log"}, "AUTH_ENFORCEMENT"),
+        ({"AUTH_ENFORCEMENT": "OFF"}, "AUTH_ENFORCEMENT"),
     ],
 )
 def test_insecure_settings_stop_production_startup(overrides: dict, fragment: str) -> None:

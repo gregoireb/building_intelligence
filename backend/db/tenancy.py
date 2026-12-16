@@ -154,6 +154,23 @@ def provision_user(
         return user_id
 
 
+def find_users_by_email(conn: Connection, email: str) -> list[dict[str, Any]]:
+    """Users whose email matches (case-insensitive), with their identities. Owner/CLI use only:
+    the API never looks users up outside a tenant's memberships."""
+    return conn.execute(
+        """
+        SELECT u.id, u.email, u.display_name,
+               COALESCE(array_agg(i.issuer || ' ' || i.subject) FILTER (WHERE i.issuer IS NOT NULL), '{}') AS identities
+        FROM users u
+        LEFT JOIN user_identities i ON i.user_id = u.id
+        WHERE lower(u.email) = lower(%s)
+        GROUP BY u.id
+        ORDER BY u.created_at
+        """,
+        (email.strip(),),
+    ).fetchall()
+
+
 def _touch_user(
     conn: Connection, issuer: str, subject: str, email: str | None, display_name: str | None
 ) -> UUID | None:

@@ -22,6 +22,14 @@ class ProjectCreate(BaseModel):
     )
 
 
+class ProjectUpdate(BaseModel):
+    """Partial update of a project (fields left out are unchanged)."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=PROJECT_NAME_MAX_LENGTH)
+    description: str | None = Field(default=None, max_length=PROJECT_DESCRIPTION_MAX_LENGTH)
+    address: str | None = Field(default=None, max_length=PROJECT_ADDRESS_MAX_LENGTH)
+
+
 class ProjectResponse(BaseModel):
     """Project object returned by project listing/detail endpoints."""
 

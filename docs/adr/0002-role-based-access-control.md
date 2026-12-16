@@ -1,6 +1,7 @@
 # ADR 0002: Role-based access control (RBAC)
 
-- Status: Proposed
+- Status: Accepted (implementation plan steps 10-12 and 18 implemented; see the
+  [README](README.md) for deviations)
 - Date: 2026-12-13
 - Tickets: #3 (Role-based access control)
 - Depends on: [ADR 0001 Multi-tenancy](0001-multi-tenancy-and-data-isolation.md), OIDC authentication

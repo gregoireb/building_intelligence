@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import html
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Response
 
-from backend.api.dependencies import RequestConnection, TenantDep
+from backend.api.authorization import ProjectAccess, require_project_permission
+from backend.api.dependencies import RequestConnection
 from backend.api.schemas import CadastreCoordinates, CadastreGeometry, CadastreSummary
 from backend.db.database import Connection, get_project, iso_timestamp, json_value
 from backend.db.tenancy import tenant_tx
 
 router = APIRouter(prefix="/api/v1/projects/{project_id}/cadastre", tags=["cadastre"])
+CadastreRead = Annotated[ProjectAccess, Depends(require_project_permission("cadastre.read"))]
 
 
 def _safe_str(value: Any) -> str | None:
@@ -237,9 +239,10 @@ def _load_cadastre_state(
 
 
 @router.get("", response_model=CadastreSummary)
-def get_project_cadastre(project_id: int, conn: RequestConnection, tenant: TenantDep) -> CadastreSummary:
+def get_project_cadastre(conn: RequestConnection, access: CadastreRead) -> CadastreSummary:
     """Return the latest Geoportail-derived cadastre summary for one project."""
-    with tenant_tx(conn, tenant):
+    project_id = access.project_id
+    with tenant_tx(conn, access.tenant):
         project, metadata, created_at, run_row = _load_cadastre_state(conn, project_id)
 
     if metadata is not None:
@@ -278,9 +281,10 @@ def get_project_cadastre(project_id: int, conn: RequestConnection, tenant: Tenan
 
 
 @router.get("/kml")
-def download_project_cadastre_kml(project_id: int, conn: RequestConnection, tenant: TenantDep) -> Response:
+def download_project_cadastre_kml(conn: RequestConnection, access: CadastreRead) -> Response:
     """Return the latest parcel geometry as a Google Earth KML document."""
-    with tenant_tx(conn, tenant):
+    project_id = access.project_id
+    with tenant_tx(conn, access.tenant):
         project, metadata, _created_at, _run = _load_cadastre_state(conn, project_id)
     if metadata is None:
         raise HTTPException(status_code=404, detail="No cadastre enrichment found for this project.")

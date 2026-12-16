@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Annotated
 
 import psycopg
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
 
-from backend.api.dependencies import RequestConnection, TenantDep, upload_rate_limit
+from backend.api.authorization import ProjectAccess, project_resource, require_project_permission
+from backend.api.dependencies import RequestConnection, upload_rate_limit
 from backend.api.schemas import FileResponse, PipelineStatus
 from backend.core.config import settings
+from backend.db.audit import record_event
 from backend.core.storage import (
     UploadRejectedError,
     commit_upload,
@@ -20,12 +23,10 @@ from backend.core.storage import (
     save_upload,
 )
 from backend.db.database import (
-    Connection,
     allocate_file_id,
     create_file,
     get_db_connection,
     get_file,
-    get_project,
     iso_timestamp,
     list_files,
     list_pipeline_runs,
@@ -45,6 +46,7 @@ def _to_file_response(row: dict) -> FileResponse:
         file_type=str(row["file_type"]),
         status=str(row["status"]),
         created_at=iso_timestamp(row["created_at"]),
+        uploaded_by=str(row["uploaded_by"]) if row.get("uploaded_by") else None,
     )
 
 
@@ -59,10 +61,7 @@ async def _run_ingestion_task(tenant: TenantContext, project_id: int, file_id: i
         conn.close()
 
 
-def _require_project(conn: Connection, tenant: TenantContext, project_id: int) -> None:
-    with tenant_tx(conn, tenant):
-        if get_project(conn, project_id) is None:
-            raise HTTPException(status_code=404, detail="Project not found.")
+FilesRead = Annotated[ProjectAccess, Depends(require_project_permission("files.read"))]
 
 
 @router.post(
@@ -72,10 +71,9 @@ def _require_project(conn: Connection, tenant: TenantContext, project_id: int) -
     dependencies=[Depends(upload_rate_limit)],
 )
 async def upload_file(
-    project_id: int,
     background_tasks: BackgroundTasks,
     conn: RequestConnection,
-    tenant: TenantDep,
+    access: Annotated[ProjectAccess, Depends(require_project_permission("files.upload"))],
     uploaded_file: UploadFile = File(...),
 ) -> FileResponse:
     """Upload one PDF/IFC file and trigger async ingestion pipeline for that file.
@@ -84,7 +82,7 @@ async def upload_file(
     ALLOWED_UPLOAD_EXTENSIONS and the content against its magic bytes. The file is stored under
     `tenants/<tenant>/projects/<project>/files/<file id>_<name>`.
     """
-    _require_project(conn, tenant, project_id)
+    tenant, project_id = access.tenant, access.project_id
 
     # Streaming the body can be slow: no transaction is open meanwhile.
     try:
@@ -118,6 +116,12 @@ async def upload_file(
                 file_id=file_id,
             )
             created_row = get_file(conn, project_id, file_id)
+            record_event(
+                conn,
+                "files.upload",
+                project_resource(project_id, f"file:{file_id}"),
+                details={"filename": staged.filename},
+            )
     except psycopg.errors.ForeignKeyViolation as exc:  # project deleted meanwhile
         discard_upload(staged, storage_key)
         raise HTTPException(status_code=404, detail="Project not found.") from exc
@@ -132,21 +136,18 @@ async def upload_file(
 
 
 @router.get("", response_model=list[FileResponse])
-def get_project_files(project_id: int, conn: RequestConnection, tenant: TenantDep) -> list[FileResponse]:
+def get_project_files(conn: RequestConnection, access: FilesRead) -> list[FileResponse]:
     """List all files linked to one project."""
-    with tenant_tx(conn, tenant):
-        if get_project(conn, project_id) is None:
-            raise HTTPException(status_code=404, detail="Project not found.")
-        rows = list_files(conn, project_id)
+    with tenant_tx(conn, access.tenant):
+        rows = list_files(conn, access.project_id)
     return [_to_file_response(row) for row in rows]
 
 
 @router.get("/{file_id}/status", response_model=PipelineStatus)
-def get_pipeline_status(
-    project_id: int, file_id: int, conn: RequestConnection, tenant: TenantDep
-) -> PipelineStatus:
+def get_pipeline_status(file_id: int, conn: RequestConnection, access: FilesRead) -> PipelineStatus:
     """Return latest pipeline status for one project file."""
-    with tenant_tx(conn, tenant):
+    project_id = access.project_id
+    with tenant_tx(conn, access.tenant):
         if get_file(conn, project_id, file_id) is None:
             raise HTTPException(status_code=404, detail="File not found.")
         runs = list_pipeline_runs(conn, project_id=project_id, file_id=file_id)
@@ -169,14 +170,33 @@ def get_pipeline_status(
 
 
 @router.delete("/{file_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_project_file(project_id: int, file_id: int, conn: RequestConnection, tenant: TenantDep) -> None:
-    """Delete one file metadata row, then the stored file."""
-    with tenant_tx(conn, tenant):
+def delete_project_file(
+    file_id: int,
+    conn: RequestConnection,
+    access: Annotated[ProjectAccess, Depends(require_project_permission("files.delete"))],
+) -> None:
+    """Delete one file metadata row, then the stored file.
+
+    Project managers and tenant admins delete any file; inspectors only the files they uploaded.
+    """
+    project_id = access.project_id
+    with tenant_tx(conn, access.tenant):
         row = get_file(conn, project_id, file_id)
-        if row is None:
+    if row is None:
+        raise HTTPException(status_code=404, detail="File not found.")
+    access.require(
+        conn, "files.delete", owner_id=row["uploaded_by"], resource=project_resource(project_id, f"file:{file_id}")
+    )
+    with tenant_tx(conn, access.tenant):
+        if not conn.execute("DELETE FROM files WHERE id = %s AND project_id = %s", (file_id, project_id)).rowcount:
             raise HTTPException(status_code=404, detail="File not found.")
-        conn.execute("DELETE FROM files WHERE id = %s", (file_id,))
+        record_event(
+            conn,
+            "files.delete",
+            project_resource(project_id, f"file:{file_id}"),
+            details={"filename": row["filename"], "uploaded_by": str(row["uploaded_by"]) if row["uploaded_by"] else None},
+        )
     if row["storage_key"]:
-        delete_file(tenant.tenant_id, str(row["storage_key"]))
+        delete_file(access.tenant.tenant_id, str(row["storage_key"]))
     elif row["file_path"]:  # stored before tenant-scoped storage (not relocated yet)
         delete_legacy_file(project_id, str(row["file_path"]))

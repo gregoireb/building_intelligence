@@ -98,6 +98,8 @@ Shared schema, `tenant_id` on every tenant-owned row, PostgreSQL row-level secur
 | `tenant_identities` | shared, read-only for `bi_app` | `(issuer, external_id) -> tenant_id`: maps the token tenant claim of an issuer (Entra `tid`, Keycloak organization, ...) to a tenant. |
 | `users`, `user_identities` | shared, no tenant data | JIT-provisioned on the first request: `(issuer, subject) -> user`. A local password account (later) is one more identity under the application's own issuer plus a credentials table. |
 | `projects`, `files`, `chunks`, `chunk_embeddings`, `chat_messages`, `carbon_reports`, `pipeline_runs` | tenant-owned, RLS forced | `tenant_id uuid NOT NULL DEFAULT app_current_tenant()`; `projects.created_by`, `files.uploaded_by`, `chat_messages.user_id` default to `app_current_user()`. |
+| `tenant_memberships`, `project_memberships`, `tenant_role_mappings` | tenant-owned, RLS forced | RBAC (ADR 0002, migration `0006`): `(tenant, user) -> tenant_role, can_create_projects, managed_by app/idp, status`; `(tenant, project, user) -> project_role` with composite FKs to `projects` and `tenant_memberships`; `(tenant, idp_value) -> tenant_role`. `0006` makes existing project creators project managers. See [authentication.md](authentication.md#roles-and-permissions). |
+| `audit_events` | tenant-owned, RLS forced, **append-only** | Migration `0007`. `bi_app` has `INSERT`/`SELECT` only (startup check); a trigger refuses `UPDATE`/`DELETE`/`TRUNCATE` for every role, the owner included. |
 
 Children reference their project with composite foreign keys `(tenant_id, project_id) ->
 projects(tenant_id, id)` (and `(tenant_id, file_id)`, `(tenant_id, project_id, chunk_id)` for
@@ -146,6 +148,23 @@ uv run --project backend python -m backend.tenants create acme --name "Acme Insp
 uv run --project backend python -m backend.tenants add-identity acme --issuer <iss> --external-id <id>
 uv run --project backend python -m backend.tenants list
 uv run --project backend python -m backend.tenants suspend acme    # or: activate acme
+# first tenant admin (RBAC): by token sub, or by email after a first sign-in
+uv run --project backend python -m backend.tenants add-member acme --sub <sub> --role tenant_admin
+uv run --project backend python -m backend.tenants map-role acme --idp-value <group> --role tenant_admin
+```
+
+### Audit log retention
+
+`audit_events` cannot be modified by the application. A retention purge is a deliberate owner
+operation, in one transaction (the owner is subject to RLS too, so set the tenant):
+
+```sql
+BEGIN;
+ALTER TABLE audit_events DISABLE TRIGGER audit_events_append_only;
+SELECT set_config('app.tenant_id', '<tenant uuid>', true);
+DELETE FROM audit_events WHERE at < now() - interval '<retention>';
+ALTER TABLE audit_events ENABLE TRIGGER audit_events_append_only;
+COMMIT;
 ```
 
 ### File storage
@@ -176,6 +195,11 @@ reports missing or invalid rows (exit code 1 if any row is invalid).
 5. Dev mode (`AUTH_ENABLED=false`) uses `AUTH_DEV_TENANT=default`: nothing else to do. With
    authentication on, map your IdP tenant to it:
    `python -m backend.tenants add-identity default --issuer <OIDC_ISSUER_URL> --external-id <tenant claim>`.
+6. RBAC (`0006`, `0007`): with authentication on, every user is a plain `member` until given a
+   role. Grant the first tenant admin (`python -m backend.tenants add-member ... --role
+   tenant_admin`) or map an IdP group (`map-role`); creators of existing projects already are
+   their project managers. Re-running `python -m backend.db.roles` keeps `audit_events`
+   append-only.
 
 ## Fresh setup (Docker Compose)
 

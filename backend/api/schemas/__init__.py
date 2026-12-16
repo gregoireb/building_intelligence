@@ -13,7 +13,7 @@ from backend.api.schemas.chat import (
     SourceChunk,
 )
 from backend.api.schemas.file import FileResponse, PipelineStatus
-from backend.api.schemas.project import ProjectCreate, ProjectResponse
+from backend.api.schemas.project import ProjectCreate, ProjectResponse, ProjectUpdate
 
 __all__ = [
     "AIProvenance",
@@ -33,5 +33,6 @@ __all__ = [
     "PipelineStatus",
     "ProjectCreate",
     "ProjectResponse",
+    "ProjectUpdate",
     "SourceChunk",
 ]

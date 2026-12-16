@@ -13,7 +13,7 @@ from backend.db.database import get_connection
 from backend.db.tenancy import set_tenant_status
 from backend.main import app
 from backend.tenants import main as tenants_cli
-from tests.conftest import TEST_OIDC_ISSUER, FakeOIDCProvider, SeededTenants, ThrowAwayDatabase
+from tests.conftest import ADMIN_ROLE, CREATOR_ROLE, TEST_OIDC_ISSUER, FakeOIDCProvider, SeededTenants, ThrowAwayDatabase
 
 
 @pytest.fixture()
@@ -23,6 +23,8 @@ def client(database_url: str, two_tenants: SeededTenants, oidc_provider: FakeOID
 
 
 def _auth(provider: FakeOIDCProvider, **claims) -> dict[str, str]:  # noqa: ANN003
+    # Members allowed to create projects (and who see the projects they create).
+    claims.setdefault("roles", [CREATOR_ROLE])
     return {"Authorization": f"Bearer {provider.token(**claims)}"}
 
 
@@ -44,7 +46,8 @@ def test_token_tenant_claim_selects_the_mapped_tenant(client: TestClient, oidc_p
 
 
 def test_several_asserted_tenants_require_a_selection(client: TestClient, oidc_provider: FakeOIDCProvider) -> None:
-    both = {"sub": "carol", "organization": {"org-a": {}, "org-b": {}}}
+    # Tenant admin: sees every project of the selected tenant.
+    both = {"sub": "carol", "organization": {"org-a": {}, "org-b": {}}, "roles": [ADMIN_ROLE]}
 
     response = client.get("/api/v1/projects", headers=_auth(oidc_provider, **both))
     assert response.status_code == 400

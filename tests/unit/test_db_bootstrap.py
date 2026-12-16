@@ -43,3 +43,23 @@ def test_guard_rejects_privileged_runtime_role(
 
     monkeypatch.setattr(settings, "DB_ALLOW_PRIVILEGED_RUNTIME_ROLE", True)
     prepare_database()
+
+
+def test_startup_refuses_an_app_role_that_can_rewrite_the_audit_log(
+    empty_database: ThrowAwayDatabase, db_test_roles, database_url: str  # noqa: ANN001
+) -> None:
+    import psycopg
+    from psycopg import sql
+
+    _owner, app = db_test_roles
+    with psycopg.connect(empty_database.owner_url, autocommit=True) as owner:
+        owner.execute(sql.SQL("GRANT UPDATE, DELETE ON audit_events TO {}").format(sql.Identifier(app.name)))
+    with pytest.raises(UnsafeDatabaseRoleError, match="append-only"):
+        prepare_database()
+
+    # Re-provisioning the roles (python -m backend.db.roles) restores the append-only grants.
+    from backend.db.roles import provision_roles
+
+    with psycopg.connect(empty_database.admin_url, autocommit=True) as admin:
+        provision_roles(admin, *db_test_roles)
+    prepare_database()
