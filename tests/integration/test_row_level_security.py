@@ -5,6 +5,7 @@ Runs as the NOSUPERUSER NOBYPASSRLS app role of the test session, like productio
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import psycopg
@@ -15,6 +16,7 @@ from backend.core.embedding_constants import embedding_dimension_for_model
 from backend.db.audit import record_event
 from backend.db.database import (
     APPEND_ONLY_TABLE_NAMES,
+    PRIVATE_TABLE_NAMES,
     SHARED_TABLE_NAMES,
     TENANT_TABLE_NAMES,
     create_carbon_report,
@@ -59,6 +61,11 @@ def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
         )
         record_event(conn, "projects.create", f"project:{project}")
         audit = conn.execute("SELECT max(id) AS id FROM audit_events").fetchone()["id"]
+        invitation = conn.execute(
+            "INSERT INTO tenant_invitations (email, tenant_role, token_hash, expires_at) "
+            "VALUES (%s, 'member', %s, now() + interval '1 day') RETURNING id",
+            (f"invitee@{tenant.slug}.test", os.urandom(32)),
+        ).fetchone()["id"]
     return {
         "projects": project,
         "files": file_id,
@@ -72,6 +79,7 @@ def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
         "project_memberships": user,
         "tenant_role_mappings": mapping,
         "audit_events": audit,
+        "tenant_invitations": invitation,
     }
 
 
@@ -124,6 +132,11 @@ def _foreign_insert(table: str, other: dict[str, int], tenant_id: Any) -> tuple[
             "INSERT INTO audit_events (tenant_id, action, resource, outcome) VALUES (%s, 'x', 'forged', 'allowed')",
             (tenant_id,),
         ),
+        "tenant_invitations": (
+            "INSERT INTO tenant_invitations (tenant_id, email, tenant_role, token_hash, expires_at) "
+            "VALUES (%s, 'smuggled@x.test', 'tenant_admin', %s, now() + interval '1 day')",
+            (tenant_id, os.urandom(32)),
+        ),
     }
     return statements[table]
 
@@ -138,7 +151,7 @@ def _id_column(table: str) -> str:
 
 
 # Tables whose parents are shared (users) or that have none: no cross-tenant parent to point at.
-NO_TENANT_PARENT = {"projects", "tenant_memberships", "tenant_role_mappings", "audit_events"}
+NO_TENANT_PARENT = {"projects", "tenant_memberships", "tenant_role_mappings", "audit_events", "tenant_invitations"}
 # Tables the app role cannot UPDATE or DELETE at all (audit log).
 REWRITABLE_TENANT_TABLES = [t for t in TENANT_TABLE_NAMES if t not in APPEND_ONLY_TABLE_NAMES]
 
@@ -330,6 +343,30 @@ def test_reprovisioning_roles_keeps_registry_read_only_and_rls(
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
         connection.execute("UPDATE tenants SET status = 'suspended'")
     assert connection.execute("SELECT count(*) AS n FROM chunks").fetchone()["n"] == 0
+    _assert_credentials_private(connection)
+
+
+def _assert_credentials_private(connection: psycopg.Connection) -> None:
+    for table in PRIVATE_TABLE_NAMES:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            connection.execute(f"SELECT count(*) FROM {table}")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            connection.execute(f"DELETE FROM {table}")
+    functions = connection.execute(
+        "SELECT p.oid::regprocedure::text AS name, p.prosecdef, "
+        "has_function_privilege(current_user, p.oid, 'EXECUTE') AS can_execute, "
+        "has_function_privilege('public', p.oid, 'EXECUTE') AS public_can_execute "
+        "FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND p.proname LIKE 'local\\_auth\\_%'"
+    ).fetchall()
+    assert len(functions) >= 10
+    for function in functions:
+        assert function["prosecdef"] and function["can_execute"], function
+        assert not function["public_can_execute"], function
+
+
+def test_app_role_cannot_read_credential_tables(connection: psycopg.Connection) -> None:
+    """Password hashes and token hashes are only reachable through the local_auth_* functions."""
+    _assert_credentials_private(connection)
 
 
 # --- append-only audit log --------------------------------------------------------------------

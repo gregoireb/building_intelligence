@@ -32,7 +32,9 @@ from backend.db.tenancy import tenant_tx
 def test_migrations_create_all_tables(connection) -> None:
     """Ensure the migrations create every required table."""
     rows = connection.execute(
-        "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()"
+        # pg_class: information_schema hides the credential tables the app role cannot access.
+        "SELECT relname AS table_name FROM pg_class "
+        "WHERE relnamespace = to_regnamespace(current_schema()) AND relkind IN ('r', 'p')"
     ).fetchall()
     names = {row["table_name"] for row in rows}
 
