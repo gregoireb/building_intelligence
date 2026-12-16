@@ -68,6 +68,10 @@ function currentLocation(): string {
   return `${window.location.pathname}${window.location.search}${window.location.hash}`
 }
 
+// TODO(local-accounts): the local password sign-in (local accounts API, branch feat/local-accounts)
+// plugs in here: expose `loginWithPassword(email, password)` storing the session token, make
+// `getAccessToken()` / `renewToken()` read it, and let `login()` route to the local sign-in page
+// when no OIDC provider is configured. RequireAuth and api.ts only use the functions below.
 /** Redirect to the identity provider; the user comes back to `returnTo` after sign-in. */
 export async function login(returnTo: string = currentLocation()): Promise<void> {
   const target = returnTo.startsWith(AUTH_CALLBACK_PATH) ? '/' : returnTo

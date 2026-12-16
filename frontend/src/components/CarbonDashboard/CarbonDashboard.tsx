@@ -2,6 +2,8 @@ import { useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 
 import { getCarbonSummary, getErrorMessage, getFiles } from '../../services/api'
+import { carbonSummaryToCsv, downloadBlob } from '../../services/export'
+import { Can } from '../auth/Can'
 import type { CarbonRow } from '../../types'
 import { CarbonChart } from './CarbonChart'
 
@@ -100,6 +102,23 @@ export function CarbonDashboard({ projectId }: CarbonDashboardProps): JSX.Elemen
       </div>
 
       <CarbonChart rows={materialRows} />
+
+      {carbonQuery.data && (
+        <Can permission="carbon.export" projectId={projectId}>
+          <div className="flex justify-end">
+            <button
+              type="button"
+              className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 hover:border-slate-300 hover:text-ink"
+              onClick={() => {
+                const csv = carbonSummaryToCsv(carbonQuery.data)
+                downloadBlob(new Blob([csv], { type: 'text/csv' }), `project-${projectId}-carbon.csv`)
+              }}
+            >
+              Export (CSV)
+            </button>
+          </div>
+        </Can>
+      )}
 
       {/* Mandatory transparency note: carbon estimates are indicative and not certifiable without EPDs. */}
       <div className="panel border-l-4 border-amber-400 bg-amber-50 p-4 text-sm text-amber-900">

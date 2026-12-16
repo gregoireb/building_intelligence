@@ -23,6 +23,11 @@ Browser (SPA)                         Identity provider                Backend (
   flow with PKCE, tokens kept in `sessionStorage`, automatic silent renewal with the refresh
   token. `frontend/src/services/api.ts` adds the bearer token to every request; on `401` it renews
   the token once and replays the request, otherwise it restarts the login.
+  It also sends `X-Tenant` with the tenant picked in the top bar (kept in `localStorage`; a
+  picker opens on `400 tenant_selection_required`, a stale choice is dropped on `403`). The UI
+  reads `GET /api/v1/me/access` through `can(permission, { projectId, ownerId })`
+  (`services/permissions.ts`) and the `<Can>` component to hide actions the role cannot perform;
+  switching tenant resets the React Query cache. The backend stays authoritative.
 - **Backend** (`backend/core/auth.py`, `backend/api/dependencies.py`): the `get_current_user`
   dependency is applied to every `/api/v1` router. It validates the JWT signature (RS256 by
   default) with the issuer's public keys and checks `iss`, `aud`, `exp` and `sub`.
@@ -145,7 +150,7 @@ Then manage everything through the API (tenant admins):
 | Endpoint | Permission |
 |----------|------------|
 | `GET /api/v1/me/access` | any member: tenant role, tenant permissions, per-project permissions (for a frontend `can()` helper) |
-| `GET/POST /api/v1/projects/{id}/members`, `PATCH/DELETE .../members/{user_id}` | `projects.read` (list) / `projects.manage_members` |
+| `GET/POST /api/v1/projects/{id}/members`, `PATCH/DELETE .../members/{user_id}` | `projects.read` (list) / `projects.manage_members` (POST takes `user_id` or the member's `email`) |
 | `GET /api/v1/admin/users[/{user_id}]`, `DELETE /api/v1/admin/users/{user_id}` | `tenant.manage_users` |
 | `PATCH /api/v1/admin/users/{user_id}` (`tenant_role`, `can_create_projects`, `status`) | `tenant.manage_roles` |
 | `GET/POST/DELETE /api/v1/admin/role-mappings` (`?idp_value=` on delete) | `tenant.manage_roles` |

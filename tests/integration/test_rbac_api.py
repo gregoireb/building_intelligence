@@ -415,6 +415,25 @@ def test_project_managers_manage_project_members(world: World, oidc_provider: Fa
     assert client.delete(f"{base}/{world.spare_id}", headers=world.pam).status_code == 404
 
 
+def test_project_members_can_be_added_by_email(world: World, oidc_provider: FakeOIDCProvider) -> None:
+    client, base = world.client, f"/api/v1/projects/{world.project}/members"
+    carla_id = world.user_id(
+        {"Authorization": f"Bearer {oidc_provider.token(sub='carla', tid='org-a', email='Carla@Example.com')}"}
+    )
+    world.user_id({"Authorization": f"Bearer {oidc_provider.token(sub='bob', tid='org-b', email='bob@example.com')}"})
+
+    added = client.post(base, json={"email": "carla@example.com", "project_role": "viewer"}, headers=world.pam)
+    assert added.status_code == 201, added.text
+    assert added.json()["user_id"] == carla_id and added.json()["project_role"] == "viewer"
+    # Members of another tenant are not found by email either.
+    assert client.post(base, json={"email": "bob@example.com", "project_role": "viewer"}, headers=world.pam).status_code == 404
+    assert client.post(base, json={"email": "nobody@example.com", "project_role": "viewer"}, headers=world.pam).status_code == 404
+    # Exactly one identifier.
+    both = {"email": "carla@example.com", "user_id": carla_id, "project_role": "viewer"}
+    assert client.post(base, json=both, headers=world.pam).status_code == 422
+    assert client.post(base, json={"project_role": "viewer"}, headers=world.pam).status_code == 422
+
+
 def test_tenant_admins_only_see_their_tenants_users(world: World, oidc_provider: FakeOIDCProvider) -> None:
     both = {"Authorization": f"Bearer {oidc_provider.token(sub='pam', organization={'org-a': {}, 'org-b': {}})}"}
     world.client.get("/api/v1/me/access", headers={**both, "X-Tenant": "tenant-b"})  # pam joins tenant-b too

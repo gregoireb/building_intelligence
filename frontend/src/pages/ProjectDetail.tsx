@@ -2,27 +2,43 @@ import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useParams } from 'react-router-dom'
 
+import { Can } from '../components/auth/Can'
+import { Forbidden, NotFound } from '../components/layout/StatusPage'
+import { ProjectMembers } from '../components/Members/ProjectMembers'
+
 import { CadastrePanel } from '../components/Cadastre/CadastrePanel'
 import { Chat } from '../components/Chat/Chat'
 import { CarbonDashboard } from '../components/CarbonDashboard/CarbonDashboard'
 import { FileList } from '../components/FileList/FileList'
 import { FileUpload } from '../components/FileList/FileUpload'
-import { getErrorMessage, getFileStatus, getFiles, getProject, isNotFoundError } from '../services/api'
+import { useAccess } from '../hooks/useAccess'
+import { getErrorMessage, getFileStatus, getFiles, getProject, isForbiddenError, isNotFoundError } from '../services/api'
+import { projectRoleLabel, projectRoleOf, tenantRoleLabel } from '../services/permissions'
 import type { PipelineStatus } from '../types'
 
-type DetailTab = 'cadastre' | 'files' | 'chat' | 'carbon'
+type DetailTab = 'cadastre' | 'files' | 'chat' | 'carbon' | 'members'
+
+const TAB_LABELS: Record<DetailTab, string> = {
+  cadastre: 'Cadastre',
+  files: 'Files',
+  chat: 'Chat',
+  carbon: 'Carbon',
+  members: 'Members',
+}
 
 export function ProjectDetail(): JSX.Element {
   const params = useParams<{ projectId: string }>()
   const projectId = Number(params.projectId)
   const [activeTab, setActiveTab] = useState<DetailTab>('cadastre')
   const [refreshTick, setRefreshTick] = useState(0)
+  const access = useAccess().data
+  const projectRole = projectRoleOf(access, projectId)
 
   const projectQuery = useQuery({
     queryKey: ['project', projectId],
     queryFn: () => getProject(projectId),
     enabled: Number.isFinite(projectId),
-    retry: (failureCount, error) => !isNotFoundError(error) && failureCount < 3,
+    retry: (failureCount, error) => !isNotFoundError(error) && !isForbiddenError(error) && failureCount < 3,
   })
 
   const filesQuery = useQuery({
@@ -51,15 +67,10 @@ export function ProjectDetail(): JSX.Element {
   const statuses = useMemo(() => statusesQuery.data ?? {}, [statusesQuery.data])
 
   if (!Number.isFinite(projectId) || (projectQuery.isError && isNotFoundError(projectQuery.error))) {
-    return (
-      <section className="panel space-y-3 p-6 text-center">
-        <h2 className="text-lg font-semibold text-ink">Project not found</h2>
-        <p className="text-sm text-slate-600">This project does not exist or has been deleted.</p>
-        <Link to="/" className="inline-flex rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-white">
-          Back to projects
-        </Link>
-      </section>
-    )
+    return <NotFound what="project" />
+  }
+  if (projectQuery.isError && isForbiddenError(projectQuery.error)) {
+    return <Forbidden message={getErrorMessage(projectQuery.error)} />
   }
 
   return (
@@ -76,37 +87,47 @@ export function ProjectDetail(): JSX.Element {
       )}
       {projectQuery.data && (
         <header className="space-y-1">
-          <h2 className="text-2xl font-semibold text-ink">{projectQuery.data.name}</h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-2xl font-semibold text-ink">{projectQuery.data.name}</h2>
+            {access && (
+              <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-700" title="Your role on this project">
+                {projectRole ? projectRoleLabel(projectRole) : `${tenantRoleLabel(access.tenant_role)} (all projects)`}
+              </span>
+            )}
+          </div>
           <p className="text-sm text-slate-600">{projectQuery.data.description || 'No description.'}</p>
           <p className="text-xs text-slate-500">{projectQuery.data.address || 'No address'}</p>
         </header>
       )}
 
-      <nav className="flex flex-wrap gap-2">
-        {(['cadastre', 'files', 'chat', 'carbon'] as const).map((tab) => (
+      <nav aria-label="Project sections" className="flex flex-wrap gap-2">
+        {(Object.keys(TAB_LABELS) as DetailTab[]).map((tab) => (
           <button
             key={tab}
             type="button"
+            aria-pressed={activeTab === tab}
             onClick={() => setActiveTab(tab)}
             className={`rounded-xl px-4 py-2 text-sm font-semibold ${
               activeTab === tab ? 'bg-accent text-white' : 'bg-slate-100 text-slate-700'
             }`}
           >
-            {tab === 'files' ? 'Files' : tab === 'chat' ? 'Chat' : tab === 'cadastre' ? 'Cadastre' : 'Carbon'}
+            {TAB_LABELS[tab]}
           </button>
         ))}
       </nav>
 
       {activeTab === 'files' && (
         <div className="space-y-4">
-          <FileUpload
-            projectId={projectId}
-            onUploaded={() => {
-              setRefreshTick((value) => value + 1)
-              void filesQuery.refetch()
-              void statusesQuery.refetch()
-            }}
-          />
+          <Can permission="files.upload" projectId={projectId}>
+            <FileUpload
+              projectId={projectId}
+              onUploaded={() => {
+                setRefreshTick((value) => value + 1)
+                void filesQuery.refetch()
+                void statusesQuery.refetch()
+              }}
+            />
+          </Can>
           {filesQuery.isError && (
             <p role="alert" className="text-sm font-medium text-red-600">
               Unable to load files. {getErrorMessage(filesQuery.error)}
@@ -134,6 +155,7 @@ export function ProjectDetail(): JSX.Element {
       {activeTab === 'carbon' && (
         <CarbonDashboard projectId={projectId} />
       )}
+      {activeTab === 'members' && <ProjectMembers projectId={projectId} />}
     </section>
   )
 }

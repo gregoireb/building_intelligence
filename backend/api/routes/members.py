@@ -12,7 +12,7 @@ from backend.api.dependencies import RequestConnection
 from backend.api.schemas.access import ProjectMember, ProjectMemberCreate, ProjectMemberUpdate
 from backend.core.rbac import ProjectRole
 from backend.db.audit import record_event
-from backend.db.database import iso_timestamp
+from backend.db.database import Connection, iso_timestamp
 from backend.db.memberships import (
     AlreadyAProjectMemberError,
     NotATenantMemberError,
@@ -48,6 +48,20 @@ def _parse_user_id(value: str) -> UUID:
         raise HTTPException(status_code=404, detail="User not found.") from exc
 
 
+def _member_id_by_email(conn: Connection, email: str) -> UUID:
+    """The tenant member with this email (case-insensitive); RLS limits the lookup to the tenant."""
+    rows = conn.execute(
+        "SELECT m.user_id FROM tenant_memberships m JOIN users u ON u.id = m.user_id "
+        "WHERE lower(u.email) = lower(%s) LIMIT 2",
+        (email.strip(),),
+    ).fetchall()
+    if not rows:
+        raise HTTPException(status_code=404, detail="No member of this tenant has this email.")
+    if len(rows) > 1:
+        raise HTTPException(status_code=409, detail="Several members of this tenant share this email: use the user id.")
+    return UUID(str(rows[0]["user_id"]))
+
+
 @router.get("", response_model=list[ProjectMember])
 def get_project_members(
     conn: RequestConnection, access: Annotated[ProjectAccess, Depends(require_project_permission("projects.read"))]
@@ -60,10 +74,16 @@ def get_project_members(
 
 @router.post("", response_model=ProjectMember, status_code=status.HTTP_201_CREATED)
 def post_project_member(payload: ProjectMemberCreate, conn: RequestConnection, access: ManageMembers) -> ProjectMember:
-    """Give a member of the tenant a role on the project (404 for users outside the tenant)."""
-    user_id = _parse_user_id(payload.user_id)
+    """Give a member of the tenant a role on the project, by user id or email.
+
+    404 for users outside the tenant (or an email no member has), 409 when the user already has a
+    role on the project or when several members share the email.
+    """
+    user_id = _parse_user_id(payload.user_id) if payload.user_id is not None else None
     try:
         with tenant_tx(conn, access.tenant):
+            if user_id is None:
+                user_id = _member_id_by_email(conn, str(payload.email))
             add_project_member(conn, access.project_id, user_id, ProjectRole(payload.project_role))
             row = get_project_member(conn, access.project_id, user_id)
             record_event(
