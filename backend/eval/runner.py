@@ -77,7 +77,8 @@ def temporary_database(base_url: str | None = None) -> Iterator[str]:
     A fresh database per run keeps evaluations isolated from real projects and lets each
     embedding model create a `chunk_embeddings` table with its own vector dimension.
     """
-    admin_conninfo = make_conninfo(base_url or settings.DATABASE_URL, dbname="postgres")
+    server_url = base_url or settings.EVAL_DATABASE_URL or settings.migration_database_url
+    admin_conninfo = make_conninfo(server_url, dbname="postgres")
     db_name = f"bi_eval_{uuid.uuid4().hex[:12]}"
     with psycopg.connect(admin_conninfo, autocommit=True, connect_timeout=5) as admin:
         admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
@@ -398,7 +399,7 @@ def run_evaluation(
 
     The embedding model is whatever `settings.EMBEDDING_MODEL` points to (see
     `use_embedding_model`). The connection's database must already be initialized
-    with `init_db` for that model.
+    with `backend.db.migrate.upgrade` for that model.
     """
     k = int(k or settings.EVAL_TOP_K)
     threshold = float(settings.EVAL_QUOTE_MATCH_THRESHOLD)

@@ -14,7 +14,7 @@ def test_projects_first_load_persists_and_supports_crud(tmp_path: Path, monkeypa
     files_root.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setattr("backend.core.paths.PROJECT_FILES_DIR", files_root)
-    monkeypatch.setattr("backend.db.database.PROJECT_FILES_DIR", files_root)
+    monkeypatch.setattr("backend.db.bootstrap.PROJECT_FILES_DIR", files_root)
     monkeypatch.setattr("backend.core.storage.PROJECT_FILES_DIR", files_root)
     from backend.main import app
     enrichment_calls: list[tuple[int, str, bool]] = []
@@ -91,7 +91,7 @@ def test_cadastre_endpoint_returns_latest_geoportail_summary(tmp_path: Path, mon
     files_root.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setattr("backend.core.paths.PROJECT_FILES_DIR", files_root)
-    monkeypatch.setattr("backend.db.database.PROJECT_FILES_DIR", files_root)
+    monkeypatch.setattr("backend.db.bootstrap.PROJECT_FILES_DIR", files_root)
     monkeypatch.setattr("backend.core.storage.PROJECT_FILES_DIR", files_root)
     from backend.main import app
 

@@ -37,8 +37,10 @@ pytest only exercises it.
 ## Running
 
 All commands from `backend/` with the database up (`docker compose up -d db`). Each `run`
-creates a throw-away database `bi_eval_<random>` on the `DATABASE_URL` server (the user needs
-`CREATEDB`) and drops it at the end, so it never touches real projects.
+creates a throw-away database `bi_eval_<random>` on the `EVAL_DATABASE_URL` server (falling back
+to `DATABASE_MIGRATION_URL`, then `DATABASE_URL`; the user needs `CREATEDB` and must be able to
+create the `vector` extension, i.e. the superuser locally), migrates it and drops it at the end, so
+it never touches real projects.
 
 ```bash
 cd backend
