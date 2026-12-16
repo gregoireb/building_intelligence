@@ -7,10 +7,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from backend.api.authorization import ProjectAccess, require_project_permission
+from backend.api.authorization import ProjectAccess, project_resource, require_project_permission
 from backend.api.dependencies import RequestConnection
 from backend.api.schemas.access import ProjectMember, ProjectMemberCreate, ProjectMemberUpdate
 from backend.core.rbac import ProjectRole
+from backend.db.audit import record_event
 from backend.db.database import iso_timestamp
 from backend.db.memberships import (
     AlreadyAProjectMemberError,
@@ -65,6 +66,12 @@ def post_project_member(payload: ProjectMemberCreate, conn: RequestConnection, a
         with tenant_tx(conn, access.tenant):
             add_project_member(conn, access.project_id, user_id, ProjectRole(payload.project_role))
             row = get_project_member(conn, access.project_id, user_id)
+            record_event(
+                conn,
+                "projects.manage_members",
+                project_resource(access.project_id, f"member:{user_id}"),
+                details={"change": "add", "project_role": payload.project_role},
+            )
     except NotATenantMemberError as exc:
         raise HTTPException(status_code=404, detail="User not found.") from exc
     except AlreadyAProjectMemberError as exc:
@@ -79,9 +86,16 @@ def patch_project_member(
     """Change a member's project role."""
     member_id = _parse_user_id(user_id)
     with tenant_tx(conn, access.tenant):
-        if not set_project_role(conn, access.project_id, member_id, ProjectRole(payload.project_role)):
+        before = get_project_member(conn, access.project_id, member_id)
+        if before is None or not set_project_role(conn, access.project_id, member_id, ProjectRole(payload.project_role)):
             raise HTTPException(status_code=404, detail="Project member not found.")
         row = get_project_member(conn, access.project_id, member_id)
+        record_event(
+            conn,
+            "projects.manage_members",
+            project_resource(access.project_id, f"member:{member_id}"),
+            details={"change": "update", "from": before["project_role"], "project_role": payload.project_role},
+        )
     return _to_member(row)
 
 
@@ -92,3 +106,9 @@ def delete_project_member(user_id: str, conn: RequestConnection, access: ManageM
     with tenant_tx(conn, access.tenant):
         if not remove_project_member(conn, access.project_id, member_id):
             raise HTTPException(status_code=404, detail="Project member not found.")
+        record_event(
+            conn,
+            "projects.manage_members",
+            project_resource(access.project_id, f"member:{member_id}"),
+            details={"change": "remove"},
+        )

@@ -6,7 +6,8 @@
    BYPASSRLS (directly or through a role it belongs to), or own application tables, because
    row-level security does not apply to such roles.
 3. The runtime role must be able to read and write every application table.
-   It must only *read* the tenant registry (`tenants`, `tenant_identities`).
+   It must only *read* the tenant registry (`tenants`, `tenant_identities`) and only insert into
+   and read the audit log (`audit_events`).
 4. Every migration on disk is applied unchanged (`backend.db.migrate.verify_migrations`).
 5. The stored embedding dimension matches `EMBEDDING_MODEL`.
 6. Development mode (AUTH_ENABLED=false): the AUTH_DEV_TENANT tenant exists (created with the
@@ -22,6 +23,7 @@ import psycopg
 from backend.core.config import settings
 from backend.db import migrate
 from backend.db.database import (
+    APPEND_ONLY_TABLE_NAMES,
     READ_ONLY_TABLE_NAMES,
     TABLE_NAMES,
     Connection,
@@ -97,8 +99,9 @@ def check_runtime_role(conn: Connection) -> None:
 
 def check_table_privileges(conn: Connection) -> None:
     """Fail fast when the runtime role lacks DML on an application table, or can write the
-    read-only tenant registry."""
-    writable = [name for name in TABLE_NAMES if name not in READ_ONLY_TABLE_NAMES]
+    read-only tenant registry, or rewrite the append-only audit log."""
+    restricted = {*READ_ONLY_TABLE_NAMES, *APPEND_ONLY_TABLE_NAMES}
+    writable = [name for name in TABLE_NAMES if name not in restricted]
     rows = conn.execute(
         """
         SELECT t AS name FROM unnest(%s::text[]) AS t
@@ -107,8 +110,11 @@ def check_table_privileges(conn: Connection) -> None:
         UNION ALL
         SELECT t FROM unnest(%s::text[]) AS t
         WHERE to_regclass(t) IS NULL OR NOT has_table_privilege(current_user, to_regclass(t), 'SELECT')
+        UNION ALL
+        SELECT t FROM unnest(%s::text[]) AS t
+        WHERE to_regclass(t) IS NULL OR NOT has_table_privilege(current_user, to_regclass(t), 'SELECT, INSERT')
         """,
-        (writable, list(READ_ONLY_TABLE_NAMES)),
+        (writable, list(READ_ONLY_TABLE_NAMES), list(APPEND_ONLY_TABLE_NAMES)),
     ).fetchall()
     if rows:
         names = ", ".join(row["name"] for row in rows)
@@ -129,6 +135,20 @@ def check_table_privileges(conn: Connection) -> None:
         msg = (
             f"DATABASE_URL role can write the tenant registry ({names}); it must be read-only for "
             "the app role. Re-run python -m backend.db.roles (see docs/database.md)."
+        )
+        raise UnsafeDatabaseRoleError(msg)
+    rewrites = conn.execute(
+        """
+        SELECT t AS name FROM unnest(%s::text[]) AS t
+        WHERE has_table_privilege(current_user, to_regclass(t), 'UPDATE, DELETE, TRUNCATE')
+        """,
+        (list(APPEND_ONLY_TABLE_NAMES),),
+    ).fetchall()
+    if rewrites and not settings.DB_ALLOW_PRIVILEGED_RUNTIME_ROLE:
+        names = ", ".join(row["name"] for row in rewrites)
+        msg = (
+            f"DATABASE_URL role can update or delete the append-only table(s) {names}. Re-run "
+            "python -m backend.db.roles (see docs/database.md)."
         )
         raise UnsafeDatabaseRoleError(msg)
 

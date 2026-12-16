@@ -13,6 +13,7 @@ from backend.api.authorization import ProjectAccess, project_resource, require_p
 from backend.api.dependencies import RequestConnection, upload_rate_limit
 from backend.api.schemas import FileResponse, PipelineStatus
 from backend.core.config import settings
+from backend.db.audit import record_event
 from backend.core.storage import (
     UploadRejectedError,
     commit_upload,
@@ -115,6 +116,12 @@ async def upload_file(
                 file_id=file_id,
             )
             created_row = get_file(conn, project_id, file_id)
+            record_event(
+                conn,
+                "files.upload",
+                project_resource(project_id, f"file:{file_id}"),
+                details={"filename": staged.filename},
+            )
     except psycopg.errors.ForeignKeyViolation as exc:  # project deleted meanwhile
         discard_upload(staged, storage_key)
         raise HTTPException(status_code=404, detail="Project not found.") from exc
@@ -183,6 +190,12 @@ def delete_project_file(
     with tenant_tx(conn, access.tenant):
         if not conn.execute("DELETE FROM files WHERE id = %s AND project_id = %s", (file_id, project_id)).rowcount:
             raise HTTPException(status_code=404, detail="File not found.")
+        record_event(
+            conn,
+            "files.delete",
+            project_resource(project_id, f"file:{file_id}"),
+            details={"filename": row["filename"], "uploaded_by": str(row["uploaded_by"]) if row["uploaded_by"] else None},
+        )
     if row["storage_key"]:
         delete_file(access.tenant.tenant_id, str(row["storage_key"]))
     elif row["file_path"]:  # stored before tenant-scoped storage (not relocated yet)

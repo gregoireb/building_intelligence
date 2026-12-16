@@ -478,3 +478,60 @@ def test_idp_role_mappings_api(world: World) -> None:
     assert client.get("/api/v1/me/access", headers=grouped).json()["tenant_role"] == "member"
     assert client.post(base, json={"idp_value": "x", "tenant_role": "root"}, headers=world.admin).status_code == 422
     assert client.get(base, headers=world.pam).status_code == 403
+
+
+# --------------------------------------------------------------------------- audit log (step 18)
+
+
+def test_writes_and_denials_are_audited(world: World, oidc_provider: FakeOIDCProvider, monkeypatch) -> None:  # noqa: ANN001
+    client, events = world.client, "/api/v1/admin/audit-events"
+    viewer, viewer_id = world.subject("viewer")
+    auditor, _ = world.subject("auditor")
+    files = f"/api/v1/projects/{world.project}/files"
+
+    assert client.delete(f"{files}/{world.pam_file}", headers=viewer).status_code == 403
+    assert client.delete(f"{files}/{world.pam_file}", headers=world.pam).status_code == 204
+    client.post(f"/api/v1/projects/{world.project}/members", headers=world.admin,
+                json={"user_id": world.spare_id, "project_role": "reviewer"})
+    client.patch(f"/api/v1/admin/users/{world.spare_id}", json={"tenant_role": "auditor"}, headers=world.admin)
+    client.get(f"/api/v1/projects/{world.project}/chat/export", headers=world.pam)
+    monkeypatch.setattr(settings, "AUTH_ENFORCEMENT", "log")
+    assert client.get("/api/v1/admin/users", headers=viewer).status_code == 200  # logged, not enforced
+    monkeypatch.setattr(settings, "AUTH_ENFORCEMENT", "enforce")
+
+    log = client.get(events, headers=auditor).json()
+    by_action = {(e["action"], e["outcome"]): e for e in log}
+    assert by_action[("projects.create", "allowed")]["user_id"] == world.admin_id
+    assert by_action[("files.upload", "allowed")]["user_id"] == world.pam_id
+    deleted = by_action[("files.delete", "allowed")]
+    assert deleted["resource"] == f"project:{world.project}/file:{world.pam_file}"
+    assert deleted["details"]["filename"] == "report.pdf" and deleted["request_id"]
+    denied = by_action[("files.delete", "denied")]
+    assert denied["user_id"] == viewer_id and denied["details"] == {"status": 403, "enforced": True, "tenant_role": "member"}
+    assert by_action[("projects.manage_members", "allowed")]["details"]["project_role"] == "reviewer"
+    role_change = by_action[("tenant.manage_roles", "allowed")]
+    assert role_change["details"]["changes"] == {"tenant_role": "auditor"}
+    assert role_change["details"]["before"]["tenant_role"] == "member"
+    assert ("chat.export", "allowed") in by_action
+    assert by_action[("tenant.manage_users", "denied")]["details"]["enforced"] is False
+
+    # Filters and paging.
+    only_denied = client.get(events, params={"outcome": "denied"}, headers=world.admin).json()
+    assert {e["outcome"] for e in only_denied} == {"denied"}
+    mine = client.get(events, params={"user_id": viewer_id}, headers=world.admin).json()
+    assert {e["user_id"] for e in mine} == {viewer_id}
+    first = client.get(events, params={"limit": 2}, headers=world.admin).json()
+    second = client.get(events, params={"limit": 2, "before_id": first[-1]["id"]}, headers=world.admin).json()
+    assert len(first) == 2 and second and second[0]["id"] < first[-1]["id"]
+
+    # Only tenant admins and auditors read it; another tenant sees none of it.
+    assert client.get(events, headers=world.pam).status_code == 403
+    b_admin = {"Authorization": f"Bearer {oidc_provider.token(sub='boss', tid='org-b', roles=[ADMIN_ROLE])}"}
+    assert client.get(events, headers=b_admin).json() == []
+
+
+def test_hidden_project_probes_are_audited_as_denied(world: World) -> None:
+    member, member_id = world.subject("member")
+    assert world.client.get(f"/api/v1/projects/{world.project}", headers=member).status_code == 404
+    log = world.client.get("/api/v1/admin/audit-events", params={"user_id": member_id}, headers=world.admin).json()
+    assert [(e["action"], e["outcome"], e["details"]["status"]) for e in log] == [("projects.read", "denied", 404)]

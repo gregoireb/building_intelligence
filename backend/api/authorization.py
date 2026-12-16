@@ -35,6 +35,7 @@ from backend.core import rbac
 from backend.core.auth import CurrentUser
 from backend.core.config import settings
 from backend.core.rbac import ProjectRole, TenantRole
+from backend.db.audit import record_event
 from backend.db.database import Connection
 from backend.db.memberships import get_project_role, sync_tenant_membership
 from backend.db.tenancy import TenantContext, tenant_tx
@@ -152,6 +153,22 @@ def add_denial_listener(listener: DenialListener) -> None:
         _denial_listeners.append(listener)
 
 
+def _audit_denial(
+    conn: Connection | None, auth: AuthContext, permission: str, resource: str, status_code: int, enforced: bool
+) -> None:
+    """Append a `denied` audit event in its own tenant transaction (the request is failing)."""
+    if conn is None:
+        return
+    with tenant_tx(conn, auth.tenant):
+        record_event(
+            conn,
+            permission,
+            resource,
+            outcome="denied",
+            details={"status": status_code, "enforced": enforced, "tenant_role": auth.tenant_role.value},
+        )
+
+
 def deny(
     conn: Connection,
     auth: AuthContext,
@@ -165,6 +182,7 @@ def deny(
     """Record a denied decision, then raise unless AUTH_ENFORCEMENT is `log` (or `off`).
 
     `always=True` raises in every mode (disabled membership, separation of duties).
+    Call it outside any transaction on `conn`: the denial is audited in its own `tenant_tx`.
     """
     enforced = always or settings.AUTH_ENFORCEMENT == "enforce"
     logger.warning(
@@ -176,7 +194,7 @@ def deny(
         permission,
         resource,
     )
-    for listener in _denial_listeners:
+    for listener in (_audit_denial, *_denial_listeners):
         try:
             listener(conn, auth, permission, resource, status_code, enforced)
         except Exception:  # noqa: BLE001 - recording a denial must never turn it into a 500

@@ -28,6 +28,7 @@ from backend.db.database import (
     list_projects,
     update_project,
 )
+from backend.db.audit import record_event
 from backend.db.memberships import add_project_member
 from backend.db.tenancy import TenantContext, tenant_tx
 from backend.pipeline.orchestrator import embed_project_chunks, ingest_project_address
@@ -94,6 +95,7 @@ def post_project(
             address=payload.address,
         )
         add_project_member(conn, project_id, auth.user_id, ProjectRole.PROJECT_MANAGER)
+        record_event(conn, "projects.create", f"project:{project_id}", details={"name": payload.name})
     if payload.address and payload.address.strip():
         try:
             # Calls Geoportail outside any transaction; persists in its own tenant transaction.
@@ -140,6 +142,7 @@ def patch_project(
     with tenant_tx(conn, access.tenant):
         if not update_project(conn, access.project_id, changes):
             raise HTTPException(status_code=404, detail="Project not found.")
+        record_event(conn, "projects.update", f"project:{access.project_id}", details={"fields": sorted(changes)})
         with_count = get_project_with_file_count(conn, access.project_id)
     return _project_with_file_count(with_count)
 
@@ -150,6 +153,8 @@ def delete_project_by_id(
 ) -> None:
     """Delete one project (rows cascade, memberships included) and then its stored files."""
     with tenant_tx(conn, access.tenant):
-        if not conn.execute("DELETE FROM projects WHERE id = %s", (access.project_id,)).rowcount:
+        project = conn.execute("DELETE FROM projects WHERE id = %s RETURNING name", (access.project_id,)).fetchone()
+        if project is None:
             raise HTTPException(status_code=404, detail="Project not found.")
+        record_event(conn, "projects.delete", f"project:{access.project_id}", details={"name": project["name"]})
     delete_project_files(access.tenant.tenant_id, access.project_id)

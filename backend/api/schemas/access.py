@@ -94,3 +94,15 @@ class RoleMapping(BaseModel):
 class RoleMappingResponse(RoleMapping):
     created_by: str | None = None
     created_at: str = ""
+
+
+class AuditEvent(BaseModel):
+    id: int
+    user_id: str | None = None
+    email: str | None = Field(default=None, description="Set while the user is a member of the tenant.")
+    action: str = Field(description="Permission or event name, e.g. files.delete, chat.export.")
+    resource: str = Field(description="e.g. project:12/file:40, user:<id>, role_mapping:<value>.")
+    outcome: Literal["allowed", "denied"]
+    at: str
+    request_id: str | None = None
+    details: dict = Field(default_factory=dict)

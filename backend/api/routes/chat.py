@@ -22,6 +22,7 @@ from backend.api.schemas import (
     SourceChunk,
 )
 from backend.core.config import settings
+from backend.db.audit import record_event
 from backend.core.provenance import build_ai_provenance, build_export_metadata, legacy_ai_provenance
 from backend.db.database import (
     Connection,
@@ -164,6 +165,12 @@ def export_chat_history(
     owner = _thread_owner(conn, access, scope)
     with tenant_tx(conn, access.tenant):
         messages = _load_history(conn, project_id, owner)
+        record_event(
+            conn,
+            "chat.export",
+            project_resource(project_id, "chat:own" if owner else "chat:all"),
+            details={"messages": len(messages)},
+        )
     response.headers["Content-Disposition"] = f'attachment; filename="project-{project_id}-chat.json"'
     return ChatExport(
         export_metadata=ChatExportMetadata.model_validate(build_export_metadata()),
@@ -213,6 +220,7 @@ def clear_chat_history(
     """Delete the caller's own thread. Other users' history is never deleted through the API
     (retention is a policy job, ADR 0002)."""
     with tenant_tx(conn, access.tenant):
-        conn.execute(
+        deleted = conn.execute(
             "DELETE FROM chat_messages WHERE project_id = %s AND user_id = %s", (access.project_id, access.user_id)
-        )
+        ).rowcount
+        record_event(conn, "chat.clear_own", project_resource(access.project_id, "chat:own"), details={"messages": deleted})

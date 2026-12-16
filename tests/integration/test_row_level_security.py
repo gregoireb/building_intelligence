@@ -12,7 +12,9 @@ import pytest
 
 from backend.core.config import settings
 from backend.core.embedding_constants import embedding_dimension_for_model
+from backend.db.audit import record_event
 from backend.db.database import (
+    APPEND_ONLY_TABLE_NAMES,
     SHARED_TABLE_NAMES,
     TENANT_TABLE_NAMES,
     create_carbon_report,
@@ -55,6 +57,8 @@ def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
         conn.execute(
             "INSERT INTO tenant_role_mappings (idp_value, tenant_role) VALUES (%s, 'member')", (mapping,)
         )
+        record_event(conn, "projects.create", f"project:{project}")
+        audit = conn.execute("SELECT max(id) AS id FROM audit_events").fetchone()["id"]
     return {
         "projects": project,
         "files": file_id,
@@ -67,6 +71,7 @@ def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
         "tenant_memberships": user,
         "project_memberships": user,
         "tenant_role_mappings": mapping,
+        "audit_events": audit,
     }
 
 
@@ -115,6 +120,10 @@ def _foreign_insert(table: str, other: dict[str, int], tenant_id: Any) -> tuple[
             "INSERT INTO tenant_role_mappings (tenant_id, idp_value, tenant_role) VALUES (%s, 'smuggled', 'tenant_admin')",
             (tenant_id,),
         ),
+        "audit_events": (
+            "INSERT INTO audit_events (tenant_id, action, resource, outcome) VALUES (%s, 'x', 'forged', 'allowed')",
+            (tenant_id,),
+        ),
     }
     return statements[table]
 
@@ -129,7 +138,9 @@ def _id_column(table: str) -> str:
 
 
 # Tables whose parents are shared (users) or that have none: no cross-tenant parent to point at.
-NO_TENANT_PARENT = {"projects", "tenant_memberships", "tenant_role_mappings"}
+NO_TENANT_PARENT = {"projects", "tenant_memberships", "tenant_role_mappings", "audit_events"}
+# Tables the app role cannot UPDATE or DELETE at all (audit log).
+REWRITABLE_TENANT_TABLES = [t for t in TENANT_TABLE_NAMES if t not in APPEND_ONLY_TABLE_NAMES]
 
 
 @pytest.fixture()
@@ -191,7 +202,7 @@ def test_no_tenant_set_sees_zero_rows(connection: psycopg.Connection, seeded) ->
 def test_no_tenant_set_cannot_write(connection: psycopg.Connection, seeded) -> None:  # noqa: ANN001
     with pytest.raises((psycopg.errors.InsufficientPrivilege, psycopg.errors.NotNullViolation)):
         create_project(connection, name="orphan")
-    for table in TENANT_TABLE_NAMES:
+    for table in REWRITABLE_TENANT_TABLES:
         assert connection.execute(f"UPDATE {table} SET tenant_id = tenant_id").rowcount == 0, table
         assert connection.execute(f"DELETE FROM {table}").rowcount == 0, table
 
@@ -244,7 +255,7 @@ def test_own_tenant_row_cannot_point_at_another_tenants_parent(
             connection.execute(query, params)
 
 
-@pytest.mark.parametrize("table", TENANT_TABLE_NAMES)
+@pytest.mark.parametrize("table", REWRITABLE_TENANT_TABLES)
 def test_cross_tenant_update_is_rejected(
     connection: psycopg.Connection, two_tenants: SeededTenants, seeded, table: str  # noqa: ANN001
 ) -> None:
@@ -319,3 +330,30 @@ def test_reprovisioning_roles_keeps_registry_read_only_and_rls(
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
         connection.execute("UPDATE tenants SET status = 'suspended'")
     assert connection.execute("SELECT count(*) AS n FROM chunks").fetchone()["n"] == 0
+
+
+# --- append-only audit log --------------------------------------------------------------------
+
+
+def test_audit_log_is_append_only(
+    empty_database: ThrowAwayDatabase, connection: psycopg.Connection, two_tenants: SeededTenants, seeded  # noqa: ANN001
+) -> None:
+    ids_a, _ids_b = seeded
+    statements = (
+        "UPDATE audit_events SET outcome = 'denied'",
+        "DELETE FROM audit_events",
+        "TRUNCATE audit_events",
+    )
+    for statement in statements:  # the app role has no UPDATE/DELETE/TRUNCATE privilege
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            with tenant_tx(connection, two_tenants.a):
+                connection.execute(statement)
+    with get_connection(empty_database.owner_url) as owner:  # the owner is stopped by the trigger
+        for statement in statements:
+            with pytest.raises(psycopg.errors.InsufficientPrivilege, match="append-only"):
+                with tenant_tx(owner, two_tenants.a):
+                    owner.execute(statement)
+    with tenant_tx(connection, two_tenants.a):
+        assert connection.execute(
+            "SELECT outcome FROM audit_events WHERE id = %s", (ids_a["audit_events"],)
+        ).fetchone()["outcome"] == "allowed"
