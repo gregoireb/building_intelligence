@@ -12,6 +12,17 @@ From the repository root (or `backend/` with `PYTHONPATH=..`):
     python -m backend.tenants suspend acme      # every request of the tenant gets 403
     python -m backend.tenants activate acme
 
+Role-based access control (ADR 0002): bootstrap the first tenant admin, map IdP groups/roles.
+
+    python -m backend.tenants add-member acme --sub <token sub> --role tenant_admin
+    python -m backend.tenants add-member acme --email ada@example.com --role tenant_admin
+    python -m backend.tenants map-role acme --idp-value bi-admins --role tenant_admin
+    python -m backend.tenants members acme
+
+`add-member --sub` creates the user if they never signed in (issuer: `--issuer`, default
+OIDC_ISSUER_URL); `--email` needs a user who signed in once. A role set here is kept until a
+tenant admin changes it, unless a `map-role` mapping matches the user's token (the IdP wins).
+
 `--issuer` is the exact token `iss` (OIDC_ISSUER_URL); `--external-id` is the value of the tenant
 claim (Entra `tid`, Keycloak organization alias, `OIDC_TENANT_CLAIM`, ...). A user reaches a
 tenant only when the token's (issuer, tenant claim value) pair is mapped here.
@@ -25,14 +36,22 @@ import sys
 import psycopg
 
 from backend.core.config import settings
-from backend.db.database import get_connection
+from backend.core.rbac import TenantRole
+from backend.db.database import Connection, get_connection
+from backend.db.memberships import list_tenant_members, upsert_role_mapping, upsert_tenant_membership
 from backend.db.tenancy import (
     TenantNotFoundError,
     add_tenant_identity,
     create_tenant,
+    find_users_by_email,
     list_tenants,
+    provision_user,
     set_tenant_status,
+    tenant_context_for_slug,
+    tenant_tx,
 )
+
+_TENANT_ROLES = [role.value for role in TenantRole]
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -58,7 +77,66 @@ def _parser() -> argparse.ArgumentParser:
     for name, help_text in (("suspend", "Suspend a tenant (403 on every request)."), ("activate", "Re-activate a tenant.")):
         command = sub.add_parser(name, help=help_text)
         command.add_argument("slug")
+
+    member = sub.add_parser("add-member", help="Grant a tenant role to a user (bootstrap the first tenant admin).")
+    member.add_argument("slug")
+    who = member.add_mutually_exclusive_group(required=True)
+    who.add_argument("--sub", help="Token `sub` of the user (created if they never signed in).")
+    who.add_argument("--email", help="Email of a user who signed in at least once.")
+    member.add_argument("--issuer", help="Token issuer for --sub (default: OIDC_ISSUER_URL).")
+    member.add_argument("--role", required=True, choices=_TENANT_ROLES)
+    member.add_argument("--can-create-projects", action="store_true", help="Let a member create projects.")
+
+    mapping = sub.add_parser("map-role", help="Map an IdP group/role claim value to a tenant role.")
+    mapping.add_argument("slug")
+    mapping.add_argument("--idp-value", required=True, help="An entry of the token's groups or roles claim.")
+    mapping.add_argument("--role", required=True, choices=_TENANT_ROLES)
+    mapping.add_argument("--can-create-projects", action="store_true")
+
+    members = sub.add_parser("members", help="List a tenant's members and their roles.")
+    members.add_argument("slug")
     return parser
+
+
+def _resolve_user(conn: Connection, args: argparse.Namespace) -> object:
+    if args.sub:
+        issuer = (args.issuer or settings.OIDC_ISSUER_URL).strip()
+        if not issuer:
+            raise ValueError("--issuer is required when OIDC_ISSUER_URL is not set.")
+        return provision_user(conn, issuer=issuer, subject=args.sub.strip())
+    users = find_users_by_email(conn, args.email)
+    if not users:
+        raise ValueError(f"No user with email '{args.email}': they must sign in once, or use --sub.")
+    if len(users) > 1:
+        identities = "; ".join(", ".join(row["identities"]) for row in users)
+        raise ValueError(f"Several users have email '{args.email}' ({identities}): use --sub and --issuer.")
+    return users[0]["id"]
+
+
+def _membership_command(conn: Connection, args: argparse.Namespace) -> int:
+    tenant = tenant_context_for_slug(conn, args.slug)
+    if args.command == "add-member":
+        user_id = _resolve_user(conn, args)
+        with tenant_tx(conn, tenant):
+            row = upsert_tenant_membership(
+                conn, user_id, TenantRole(args.role), can_create_projects=args.can_create_projects
+            )
+        print(f"User {row['user_id']} ({row['email'] or '-'}) is {row['tenant_role']} of tenant '{args.slug}'.")
+        return 0
+    if args.command == "map-role":
+        with tenant_tx(conn, tenant):
+            upsert_role_mapping(conn, args.idp_value, args.role, can_create_projects=args.can_create_projects)
+        print(f"IdP value '{args.idp_value}' maps to {args.role} in tenant '{args.slug}'.")
+        return 0
+    with tenant_tx(conn, tenant, read_only=True):
+        rows = list_tenant_members(conn)
+    for row in rows:
+        flag = " +create" if row["can_create_projects"] else ""
+        print(
+            f"{row['user_id']}  {row['tenant_role'] + flag:<20}{row['status']:<9}{row['managed_by']:<5}"
+            f"{row['email'] or '-'}  ({len(row['project_roles'])} project role(s))"
+        )
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -80,6 +158,8 @@ def main(argv: list[str] | None = None) -> int:
                         add_tenant_identity(conn, args.slug, args.issuer, args.external_id)
                 print(f"Created tenant '{tenant['slug']}' ({tenant['id']}).")
                 return 0
+            if args.command in {"add-member", "map-role", "members"}:
+                return _membership_command(conn, args)
             if args.command == "add-identity":
                 add_tenant_identity(conn, args.slug, args.issuer, args.external_id)
                 print(f"Mapped ({args.issuer}, {args.external_id}) to tenant '{args.slug}'.")

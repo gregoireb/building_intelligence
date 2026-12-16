@@ -319,9 +319,20 @@ def oidc_provider(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeOIDCProvider]
         clear_token_validator_cache()
 
 
+# IdP role values mapped to tenant roles in both seeded tenants (tenant_role_mappings, ADR 0002).
+# Tokens carry them in their `roles` claim, e.g. `oidc_provider.token(roles=[ADMIN_ROLE])`.
+ADMIN_ROLE = "bi-admin"
+AUDITOR_ROLE = "bi-auditor"
+CREATOR_ROLE = "bi-creator"  # member allowed to create projects
+
+
 @dataclass(frozen=True)
 class SeededTenants:
-    """Two tenants created with the owner role, mapped to the fake issuer's `tid` claims."""
+    """Two tenants created with the owner role, mapped to the fake issuer's `tid` claims.
+
+    Each maps the IdP roles ADMIN_ROLE, AUDITOR_ROLE and CREATOR_ROLE to tenant roles; a token
+    without them makes a plain `member` (no project, cannot create projects).
+    """
 
     a: object  # TenantContext of tenant-a, external id "org-a"
     b: object  # TenantContext of tenant-b, external id "org-b"
@@ -331,12 +342,17 @@ class SeededTenants:
 def two_tenants(empty_database: ThrowAwayDatabase, database_url: str) -> SeededTenants:
     """Create `tenant-a` (org-a) and `tenant-b` (org-b) for TEST_OIDC_ISSUER as the owner role."""
     from backend.db.database import get_connection
-    from backend.db.tenancy import add_tenant_identity, create_tenant, tenant_context_for_slug
+    from backend.db.memberships import upsert_role_mapping
+    from backend.db.tenancy import add_tenant_identity, create_tenant, tenant_context_for_slug, tenant_tx
 
     with get_connection(empty_database.owner_url) as owner:
         for slug in ("tenant-a", "tenant-b"):
             create_tenant(owner, slug, slug.replace("-", " ").title())
             add_tenant_identity(owner, slug, TEST_OIDC_ISSUER, slug.replace("tenant-", "org-"))
+            with tenant_tx(owner, tenant_context_for_slug(owner, slug)):
+                upsert_role_mapping(owner, ADMIN_ROLE, "tenant_admin")
+                upsert_role_mapping(owner, AUDITOR_ROLE, "auditor")
+                upsert_role_mapping(owner, CREATOR_ROLE, "member", can_create_projects=True)
     with get_connection(database_url) as conn:
         return SeededTenants(
             a=tenant_context_for_slug(conn, "tenant-a"),

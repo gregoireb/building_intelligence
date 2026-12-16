@@ -177,15 +177,24 @@ class Settings(BaseSettings):
     # slug is created at startup when DB_MIGRATE_ON_STARTUP=apply, otherwise it must exist
     # (`python -m backend.tenants create`).
     AUTH_DEV_TENANT: str = "default"
-    # Roles of the development user (its `roles` claim). Consumed by RBAC (ADR 0002, step 10).
+    # Roles of the development user (its `roles` claim). The strongest tenant role among them
+    # (`tenant_admin` > `auditor` > `member`) becomes the dev user's tenant role on every request;
+    # anything else (or nothing) means `member`. The dev user may always create projects (except
+    # as auditor). Development mode only: real tokens get tenant roles from tenant_role_mappings.
     AUTH_DEV_ROLES: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["tenant_admin"])
+
+    # Role-based access control (ADR 0002). `enforce`: denied requests get 403 (404 for projects
+    # the user cannot see). `log`: decisions are computed and denials logged/audited, but the
+    # request proceeds (rollout aid). `off`: no permission checks (tenant isolation still
+    # applies). Staging and prod refuse to start with anything but `enforce`.
+    AUTH_ENFORCEMENT: Literal["off", "log", "enforce"] = "enforce"
 
     @property
     def migration_database_url(self) -> str:
         """Connection string used to run migrations (owner role)."""
         return self.DATABASE_MIGRATION_URL or self.DATABASE_URL
 
-    @field_validator("DB_MIGRATE_ON_STARTUP", mode="before")
+    @field_validator("DB_MIGRATE_ON_STARTUP", "AUTH_ENFORCEMENT", mode="before")
     @classmethod
     def _normalize_migrate_mode(cls, value: object) -> object:
         return value.strip().lower() if isinstance(value, str) else value
