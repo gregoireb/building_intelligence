@@ -4,19 +4,31 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, status
+from typing import Annotated
 
-from backend.api.dependencies import RequestConnection, TenantDep
-from backend.api.schemas import ProjectCreate, ProjectResponse
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+
+from backend.api.authorization import (
+    AuthContext,
+    ProjectAccess,
+    require_permission,
+    require_project_permission,
+    require_tenant_member,
+)
+from backend.api.dependencies import RequestConnection
+from backend.api.schemas import ProjectCreate, ProjectResponse, ProjectUpdate
+from backend.core.config import settings
+from backend.core.rbac import ProjectRole
 from backend.core.storage import delete_project as delete_project_files
 from backend.db.database import (
     create_project,
     get_db_connection,
-    get_project,
     get_project_with_file_count,
     iso_timestamp,
     list_projects,
+    update_project,
 )
+from backend.db.memberships import add_project_member
 from backend.db.tenancy import TenantContext, tenant_tx
 from backend.pipeline.orchestrator import embed_project_chunks, ingest_project_address
 
@@ -51,10 +63,17 @@ def _embed_project_address_chunks(tenant: TenantContext, project_id: int) -> Non
 
 
 @router.get("", response_model=list[ProjectResponse])
-def get_projects(conn: RequestConnection, tenant: TenantDep) -> list[ProjectResponse]:
-    """List the tenant's projects with a computed file count."""
-    with tenant_tx(conn, tenant):
-        rows = list_projects(conn)
+def get_projects(
+    conn: RequestConnection, auth: Annotated[AuthContext, Depends(require_tenant_member())]
+) -> list[ProjectResponse]:
+    """List the projects visible to the caller, with a computed file count.
+
+    Tenant admins and auditors see every project of the tenant; other users the projects where
+    they hold a project role (all projects when AUTH_ENFORCEMENT is not `enforce`).
+    """
+    member_id = None if auth.sees_all_projects or settings.AUTH_ENFORCEMENT != "enforce" else auth.user_id
+    with tenant_tx(conn, auth.tenant):
+        rows = list_projects(conn, member_id=member_id)
     return [_project_with_file_count(row) for row in rows]
 
 
@@ -63,9 +82,10 @@ def post_project(
     payload: ProjectCreate,
     background_tasks: BackgroundTasks,
     conn: RequestConnection,
-    tenant: TenantDep,
+    auth: Annotated[AuthContext, Depends(require_permission("projects.create"))],
 ) -> ProjectResponse:
-    """Create a new project from name/description/address payload."""
+    """Create a new project; the creator becomes its project manager."""
+    tenant = auth.tenant
     with tenant_tx(conn, tenant):
         project_id = create_project(
             connection=conn,
@@ -73,6 +93,7 @@ def post_project(
             description=payload.description,
             address=payload.address,
         )
+        add_project_member(conn, project_id, auth.user_id, ProjectRole.PROJECT_MANAGER)
     if payload.address and payload.address.strip():
         try:
             # Calls Geoportail outside any transaction; persists in its own tenant transaction.
@@ -95,20 +116,40 @@ def post_project(
 
 
 @router.get("/{project_id}", response_model=ProjectResponse)
-def get_project_by_id(project_id: int, conn: RequestConnection, tenant: TenantDep) -> ProjectResponse:
-    """Return one project by id (404 for projects of other tenants)."""
-    with tenant_tx(conn, tenant):
-        with_count = get_project_with_file_count(conn, project_id)
+def get_project_by_id(
+    conn: RequestConnection, access: Annotated[ProjectAccess, Depends(require_project_permission("projects.read"))]
+) -> ProjectResponse:
+    """Return one project by id (404 for projects of other tenants or not visible to the caller)."""
+    with tenant_tx(conn, access.tenant):
+        with_count = get_project_with_file_count(conn, access.project_id)
     if with_count is None:
         raise HTTPException(status_code=404, detail="Project not found.")
     return _project_with_file_count(with_count)
 
 
-@router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_project_by_id(project_id: int, conn: RequestConnection, tenant: TenantDep) -> None:
-    """Delete one project (rows cascade) and then its stored files."""
-    with tenant_tx(conn, tenant):
-        if get_project(conn, project_id) is None:
+@router.patch("/{project_id}", response_model=ProjectResponse)
+def patch_project(
+    payload: ProjectUpdate,
+    conn: RequestConnection,
+    access: Annotated[ProjectAccess, Depends(require_project_permission("projects.update"))],
+) -> ProjectResponse:
+    """Update a project's name, description or address (no re-enrichment)."""
+    changes = payload.model_dump(exclude_unset=True)
+    if "name" in changes and changes["name"] is None:
+        raise HTTPException(status_code=422, detail="name cannot be null.")
+    with tenant_tx(conn, access.tenant):
+        if not update_project(conn, access.project_id, changes):
             raise HTTPException(status_code=404, detail="Project not found.")
-        conn.execute("DELETE FROM projects WHERE id = %s", (project_id,))
-    delete_project_files(tenant.tenant_id, project_id)
+        with_count = get_project_with_file_count(conn, access.project_id)
+    return _project_with_file_count(with_count)
+
+
+@router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_project_by_id(
+    conn: RequestConnection, access: Annotated[ProjectAccess, Depends(require_project_permission("projects.delete"))]
+) -> None:
+    """Delete one project (rows cascade, memberships included) and then its stored files."""
+    with tenant_tx(conn, access.tenant):
+        if not conn.execute("DELETE FROM projects WHERE id = %s", (access.project_id,)).rowcount:
+            raise HTTPException(status_code=404, detail="Project not found.")
+    delete_project_files(access.tenant.tenant_id, access.project_id)

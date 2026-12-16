@@ -70,7 +70,9 @@ def test_legacy_assistant_messages_are_marked_ai_generated(
         finally:
             conn.close()
 
-        (legacy,) = client.get(f"/api/v1/projects/{project_id}/chat").json()
+        # Messages stored before per-user threads have no author: only `scope=all` shows them.
+        assert client.get(f"/api/v1/projects/{project_id}/chat").json() == []
+        (legacy,) = client.get(f"/api/v1/projects/{project_id}/chat", params={"scope": "all"}).json()
         assert legacy["provenance"]["ai_generated"] is True
         assert legacy["provenance"]["generated_by"] is None
 

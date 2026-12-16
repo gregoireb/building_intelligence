@@ -79,7 +79,7 @@ class Settings(BaseSettings):
     )
     CORS_ALLOW_CREDENTIALS: bool = False
     CORS_ALLOW_METHODS: Annotated[list[str], NoDecode] = Field(
-        default_factory=lambda: ["GET", "POST", "DELETE", "OPTIONS"]
+        default_factory=lambda: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"]
     )
     CORS_ALLOW_HEADERS: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["Authorization", "Content-Type", "X-Request-ID", "X-Tenant"]

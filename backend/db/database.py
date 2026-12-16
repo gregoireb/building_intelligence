@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from typing import Any, Sequence
+from uuid import UUID
 
 import psycopg
 from psycopg.pq import TransactionStatus
@@ -168,17 +169,41 @@ def get_project_with_file_count(connection: Connection, project_id: int) -> dict
     ).fetchone()
 
 
-def list_projects(connection: Connection) -> list[dict[str, Any]]:
-    """Read all projects with file counts, newest first."""
+def list_projects(connection: Connection, member_id: UUID | None = None) -> list[dict[str, Any]]:
+    """Read the tenant's projects with file counts, newest first.
+
+    `member_id`: only projects where that user holds a project role (RBAC visibility).
+    """
+    member_filter = (
+        "WHERE EXISTS (SELECT 1 FROM project_memberships pm "
+        "WHERE pm.tenant_id = p.tenant_id AND pm.project_id = p.id AND pm.user_id = %(member_id)s)"
+        if member_id is not None
+        else ""
+    )
     return connection.execute(
-        """
+        f"""
         SELECT p.id, p.name, p.description, p.address, p.created_at, COUNT(f.id) AS file_count
         FROM projects p
         LEFT JOIN files f ON f.tenant_id = p.tenant_id AND f.project_id = p.id
+        {member_filter}
         GROUP BY p.id
         ORDER BY p.id DESC
-        """
+        """,
+        {"member_id": member_id},
     ).fetchall()
+
+
+def update_project(
+    connection: Connection, project_id: int, changes: dict[str, str | None]
+) -> bool:
+    """Update name/description/address of one project; False when it does not exist."""
+    allowed = {"name", "description", "address"}
+    columns = [column for column in changes if column in allowed]
+    if not columns:
+        return get_project(connection, project_id) is not None
+    assignments = ", ".join(f"{column} = %({column})s" for column in columns)
+    params = {column: changes[column] for column in columns} | {"project_id": project_id}
+    return bool(connection.execute(f"UPDATE projects SET {assignments} WHERE id = %(project_id)s", params).rowcount)
 
 
 def allocate_file_id(connection: Connection) -> int:
@@ -227,7 +252,7 @@ def get_file(connection: Connection, project_id: int, file_id: int) -> dict[str,
     """Read one file of a project, or None when missing."""
     return connection.execute(
         """
-        SELECT id, project_id, filename, file_type, file_path, storage_key, status, created_at
+        SELECT id, project_id, filename, file_type, file_path, storage_key, status, created_at, uploaded_by
         FROM files
         WHERE id = %s AND project_id = %s
         """,
@@ -239,7 +264,7 @@ def list_files(connection: Connection, project_id: int) -> list[dict[str, Any]]:
     """Read file metadata for a project, newest first."""
     return connection.execute(
         """
-        SELECT id, project_id, filename, file_type, file_path, storage_key, status, created_at
+        SELECT id, project_id, filename, file_type, file_path, storage_key, status, created_at, uploaded_by
         FROM files
         WHERE project_id = %s
         ORDER BY id DESC
@@ -410,16 +435,35 @@ def create_chat_message(
     )
 
 
-def list_chat_messages(connection: Connection, project_id: int) -> list[dict[str, Any]]:
-    """Read chat messages for a project, oldest to newest."""
+_ALL_USERS: Any = object()
+
+
+def list_chat_messages(
+    connection: Connection, project_id: int, user_id: UUID | None | Any = _ALL_USERS
+) -> list[dict[str, Any]]:
+    """Read chat messages for a project, oldest to newest.
+
+    `user_id`: only that user's thread (per-user threads, ADR 0002). Omitted: every thread,
+    including messages without an author (stored before per-user threads).
+    """
+    if user_id is _ALL_USERS:
+        return connection.execute(
+            """
+            SELECT id, project_id, user_id, role, content, sources, provenance, created_at
+            FROM chat_messages
+            WHERE project_id = %s
+            ORDER BY id ASC
+            """,
+            (project_id,),
+        ).fetchall()
     return connection.execute(
         """
-        SELECT id, project_id, role, content, sources, provenance, created_at
+        SELECT id, project_id, user_id, role, content, sources, provenance, created_at
         FROM chat_messages
-        WHERE project_id = %s
+        WHERE project_id = %s AND user_id IS NOT DISTINCT FROM %s
         ORDER BY id ASC
         """,
-        (project_id,),
+        (project_id, user_id),
     ).fetchall()
 
 

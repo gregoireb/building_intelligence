@@ -10,10 +10,13 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.api import authorization
+from backend.api.authorization import AuthContext, ProjectAccess, get_auth_context
 from backend.api.dependencies import get_request_connection, get_tenant_context
 from backend.api.middleware import API_CSP, SecurityMiddleware
 from backend.core.config import settings
 from backend.core.rate_limit import reset_limiters
+from backend.core.rbac import TenantRole, tenant_permissions
 from backend.core.startup_checks import InsecureConfigurationError
 from backend.db.tenancy import TenantContext
 from backend.main import app
@@ -24,16 +27,29 @@ PDF_BYTES = b"%PDF-1.4\n% test\n"
 
 
 @pytest.fixture()
-def client():
-    # No lifespan and no database: these tests stop before any query. The tenant dependencies
-    # (resolved before body/path validation) are replaced so the requests never connect.
+def client(monkeypatch: pytest.MonkeyPatch):
+    # No lifespan and no database: these tests stop before any query. The tenant and RBAC
+    # dependencies (resolved before body validation) are replaced so the requests never connect.
+    tenant = TenantContext(tenant_id=uuid.uuid4(), slug="no-db", user_id=uuid.uuid4())
+    admin = AuthContext(
+        tenant=tenant,
+        user_id=tenant.user_id,
+        tenant_role=TenantRole.TENANT_ADMIN,
+        permissions=tenant_permissions(TenantRole.TENANT_ADMIN),
+    )
+    monkeypatch.setattr(
+        authorization,
+        "load_project_access",
+        lambda _conn, auth, project_id: ProjectAccess(auth, project_id, None, auth.project_permissions(None)),
+    )
     app.dependency_overrides[get_request_connection] = lambda: None
-    app.dependency_overrides[get_tenant_context] = lambda: TenantContext(tenant_id=uuid.uuid4(), slug="no-db")
+    app.dependency_overrides[get_tenant_context] = lambda: tenant
+    app.dependency_overrides[get_auth_context] = lambda: admin
     try:
         yield TestClient(app)
     finally:
-        app.dependency_overrides.pop(get_request_connection, None)
-        app.dependency_overrides.pop(get_tenant_context, None)
+        for dependency in (get_request_connection, get_tenant_context, get_auth_context):
+            app.dependency_overrides.pop(dependency, None)
 
 
 @pytest.fixture()

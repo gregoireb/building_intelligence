@@ -80,6 +80,10 @@ class ChatMessage(BaseModel):
         default=None,
         description="AI-generation metadata; set on assistant messages, null for user messages.",
     )
+    user_id: str | None = Field(
+        default=None,
+        description="Owner of the thread the message belongs to (null for messages stored before per-user threads).",
+    )
 
     @field_validator("sources", mode="before")
     @classmethod

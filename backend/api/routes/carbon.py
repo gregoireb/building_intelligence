@@ -2,22 +2,26 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from typing import Annotated
 
-from backend.api.dependencies import RequestConnection, TenantDep
+from fastapi import APIRouter, Depends
+
+from backend.api.authorization import ProjectAccess, require_project_permission
+from backend.api.dependencies import RequestConnection
 from backend.api.schemas import CARBON_DISCLAIMER, CarbonRow, CarbonSummary
-from backend.db.database import get_project, list_carbon_reports
+from backend.db.database import list_carbon_reports
 from backend.db.tenancy import tenant_tx
 
 router = APIRouter(prefix="/api/v1/projects/{project_id}/carbon", tags=["carbon"])
 
 
 @router.get("", response_model=CarbonSummary)
-def get_project_carbon(project_id: int, conn: RequestConnection, tenant: TenantDep) -> CarbonSummary:
+def get_project_carbon(
+    conn: RequestConnection, access: Annotated[ProjectAccess, Depends(require_project_permission("carbon.read"))]
+) -> CarbonSummary:
     """Return CSRD-style embodied carbon summary for one project."""
-    with tenant_tx(conn, tenant):
-        if get_project(conn, project_id) is None:
-            raise HTTPException(status_code=404, detail="Project not found.")
+    project_id = access.project_id
+    with tenant_tx(conn, access.tenant):
         rows = list_carbon_reports(conn, project_id=project_id)
     report_rows = [
         CarbonRow(

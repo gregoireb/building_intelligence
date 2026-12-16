@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import datetime, timezone
-from typing import Any
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
-from backend.api.dependencies import RequestConnection, TenantDep, chat_rate_limit
+from backend.api.authorization import ProjectAccess, project_resource, require_project_permission
+from backend.api.dependencies import RequestConnection, chat_rate_limit
 
 from backend.api.schemas import (
     AIProvenance,
@@ -26,7 +27,6 @@ from backend.db.database import (
     Connection,
     create_chat_message,
     get_db_connection,
-    get_project,
     iso_timestamp,
     json_value,
     list_chat_messages,
@@ -64,36 +64,59 @@ def _to_source_chunk(item: dict[str, Any]) -> SourceChunk:
 
 
 def _run_chat_graph_with_dedicated_connection(
-    tenant: TenantContext, project_id: int, question: str
+    tenant: TenantContext, project_id: int, question: str, permissions: frozenset[str] | None = None
 ) -> dict[str, Any]:
     """Run the chat graph with a thread-local DB connection (tools open their own tenant_tx)."""
     conn = get_db_connection()
     try:
-        return run_chat_graph(conn=conn, project_id=project_id, question=question, tenant=tenant)
+        return run_chat_graph(
+            conn=conn, project_id=project_id, question=question, tenant=tenant, permissions=permissions
+        )
     finally:
         conn.close()
 
 
-def _require_project(conn: Connection, project_id: int) -> None:
-    if get_project(conn, project_id) is None:
-        raise HTTPException(status_code=404, detail="Project not found.")
+ChatScope = Literal["own", "all"]
+ChatRead = Annotated[ProjectAccess, Depends(require_project_permission("chat.read_own", "chat.read_all"))]
+ScopeQuery = Annotated[
+    ChatScope | None,
+    Query(
+        description="`own`: the caller's thread (default when allowed). `all`: every thread of the "
+        "project, legacy messages without an author included (needs chat.read_all; default for auditors)."
+    ),
+]
+
+
+def _thread_owner(conn: Connection, access: ProjectAccess, scope: ChatScope | None) -> Any:
+    """User whose thread to read (None: all threads), after checking chat.read_all for `all`."""
+    if scope is None:
+        scope = "all" if not access.can("chat.read_own") and access.can("chat.read_all") else "own"
+    if scope == "own":
+        return access.user_id
+    access.require(conn, "chat.read_all", resource=project_resource(access.project_id, "chat:all"))
+    return None
 
 
 @router.post("", response_model=ChatResponse, dependencies=[Depends(chat_rate_limit)])
 async def ask_project_chat(
-    project_id: int, payload: ChatRequest, conn: RequestConnection, tenant: TenantDep
+    payload: ChatRequest,
+    conn: RequestConnection,
+    access: Annotated[ProjectAccess, Depends(require_project_permission("chat.ask"))],
 ) -> ChatResponse:
-    """Run RAG chat for one project and persist user/assistant messages.
+    """Run RAG chat for one project and persist user/assistant messages in the caller's thread.
 
     Two short tenant transactions (question, answer) around the agent run: no transaction is
-    open while the LLM works.
+    open while the LLM works. The agent only gets the tools the caller's permissions allow.
     """
+    tenant, project_id = access.tenant, access.project_id
+    tool_permissions = access.permissions if settings.AUTH_ENFORCEMENT == "enforce" else None
     with tenant_tx(conn, tenant):
-        _require_project(conn, project_id)
         create_chat_message(conn, project_id=project_id, role="user", content=payload.question, sources=[])
     try:
         result = await asyncio.wait_for(
-            asyncio.to_thread(_run_chat_graph_with_dedicated_connection, tenant, project_id, payload.question),
+            asyncio.to_thread(
+                _run_chat_graph_with_dedicated_connection, tenant, project_id, payload.question, tool_permissions
+            ),
             timeout=settings.CHAT_TIMEOUT_SECONDS,
         )
     except TimeoutError as exc:
@@ -125,21 +148,22 @@ async def ask_project_chat(
 
 
 @router.get("", response_model=list[ChatMessage])
-def get_chat_history(project_id: int, conn: RequestConnection, tenant: TenantDep) -> list[ChatMessage]:
-    """Return full chat history for one project in chronological order."""
-    with tenant_tx(conn, tenant):
-        _require_project(conn, project_id)
-        return _load_history(conn, project_id)
+def get_chat_history(conn: RequestConnection, access: ChatRead, scope: ScopeQuery = None) -> list[ChatMessage]:
+    """Return the caller's chat thread (or every thread with `scope=all`), oldest first."""
+    owner = _thread_owner(conn, access, scope)
+    with tenant_tx(conn, access.tenant):
+        return _load_history(conn, access.project_id, owner)
 
 
 @router.get("/export", response_model=ChatExport)
 def export_chat_history(
-    project_id: int, response: Response, conn: RequestConnection, tenant: TenantDep
+    response: Response, conn: RequestConnection, access: ChatRead, scope: ScopeQuery = None
 ) -> ChatExport:
-    """Download the project conversation as JSON, marked as containing AI-generated content."""
-    with tenant_tx(conn, tenant):
-        _require_project(conn, project_id)
-        messages = _load_history(conn, project_id)
+    """Download the conversation as JSON, marked as containing AI-generated content."""
+    project_id = access.project_id
+    owner = _thread_owner(conn, access, scope)
+    with tenant_tx(conn, access.tenant):
+        messages = _load_history(conn, project_id, owner)
     response.headers["Content-Disposition"] = f'attachment; filename="project-{project_id}-chat.json"'
     return ChatExport(
         export_metadata=ChatExportMetadata.model_validate(build_export_metadata()),
@@ -158,10 +182,11 @@ def _row_provenance(row: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _load_history(conn: Connection, project_id: int) -> list[ChatMessage]:
-    """Read persisted chat messages for one project as API models, oldest first."""
+def _load_history(conn: Connection, project_id: int, user_id: Any) -> list[ChatMessage]:
+    """Read one user's thread (`user_id` None: every thread) as API models, oldest first."""
     history: list[ChatMessage] = []
-    for row in list_chat_messages(conn, project_id):
+    rows = list_chat_messages(conn, project_id) if user_id is None else list_chat_messages(conn, project_id, user_id)
+    for row in rows:
         sources = row.get("sources", [])
         if isinstance(sources, str):
             sources = json.loads(sources) if sources.strip() else []
@@ -174,14 +199,20 @@ def _load_history(conn: Connection, project_id: int) -> list[ChatMessage]:
                 sources=sources,
                 created_at=iso_timestamp(row["created_at"]),
                 provenance=AIProvenance.model_validate(provenance) if provenance else None,
+                user_id=str(row["user_id"]) if row.get("user_id") else None,
             )
         )
     return history
 
 
 @router.delete("", status_code=status.HTTP_204_NO_CONTENT)
-def clear_chat_history(project_id: int, conn: RequestConnection, tenant: TenantDep) -> None:
-    """Delete all persisted chat messages for one project."""
-    with tenant_tx(conn, tenant):
-        _require_project(conn, project_id)
-        conn.execute("DELETE FROM chat_messages WHERE project_id = %s", (project_id,))
+def clear_chat_history(
+    conn: RequestConnection,
+    access: Annotated[ProjectAccess, Depends(require_project_permission("chat.clear_own"))],
+) -> None:
+    """Delete the caller's own thread. Other users' history is never deleted through the API
+    (retention is a policy job, ADR 0002)."""
+    with tenant_tx(conn, access.tenant):
+        conn.execute(
+            "DELETE FROM chat_messages WHERE project_id = %s AND user_id = %s", (access.project_id, access.user_id)
+        )

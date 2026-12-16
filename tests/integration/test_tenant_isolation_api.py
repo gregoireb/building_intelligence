@@ -29,7 +29,7 @@ from backend.db.database import (
 from backend.db.tenancy import tenant_tx
 from backend.main import app
 from backend.rag import chain as chain_module
-from tests.conftest import FakeOIDCProvider, SeededTenants
+from tests.conftest import ADMIN_ROLE, FakeOIDCProvider, SeededTenants
 
 CANARY = "CANARY-TENANT-B-5c1e9a"
 PDF_BYTES = b"%PDF-1.4\n% isolation test\n"
@@ -68,8 +68,9 @@ def world(
     monkeypatch.setattr("backend.api.routes.chat.run_chat_graph", _fake_chat)
     monkeypatch.setattr("backend.api.routes.files._run_ingestion_task", _no_ingestion)
 
-    alice = {"Authorization": f"Bearer {oidc_provider.token(sub='alice', tid='org-a')}"}
-    bob = {"Authorization": f"Bearer {oidc_provider.token(sub='bob', tid='org-b')}"}
+    # Tenant admins: they see every project of their own tenant, so any 404 comes from isolation.
+    alice = {"Authorization": f"Bearer {oidc_provider.token(sub='alice', tid='org-a', roles=[ADMIN_ROLE])}"}
+    bob = {"Authorization": f"Bearer {oidc_provider.token(sub='bob', tid='org-b', roles=[ADMIN_ROLE])}"}
     with TestClient(app) as client:
         project_a = client.post("/api/v1/projects", json={"name": "A project"}, headers=alice).json()["id"]
         file_a = client.post(

@@ -42,6 +42,12 @@ def find_security_problems(config: Settings) -> list[str]:
             f"in tenant '{config.AUTH_DEV_TENANT}'; only allowed with ENVIRONMENT=dev or test)."
         )
 
+    if config.AUTH_ENFORCEMENT != "enforce":
+        problems.append(
+            f"AUTH_ENFORCEMENT must be 'enforce' (got '{config.AUTH_ENFORCEMENT}': permission denials "
+            "would only be logged or not checked at all)."
+        )
+
     password = _database_password(config.DATABASE_URL)
     if password.lower() in WEAK_PASSWORDS or len(password) < MIN_DB_PASSWORD_LENGTH:
         problems.append(

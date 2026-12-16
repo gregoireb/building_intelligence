@@ -24,15 +24,23 @@ from backend.rag.prompts import AGENT_SYSTEM_PROMPT
 logger = logging.getLogger(__name__)
 
 
-def run_chat_graph(conn: Connection, project_id: int, question: str, tenant: TenantContext) -> dict[str, Any]:
+def run_chat_graph(
+    conn: Connection,
+    project_id: int,
+    question: str,
+    tenant: TenantContext,
+    permissions: frozenset[str] | None = None,
+) -> dict[str, Any]:
     """Run a tool-calling ReAct agent and return response plus sources.
 
     `tenant` and `project_id` come from the authenticated request. No transaction is held while
-    the model runs: each tool call opens its own short read-only `tenant_tx`.
+    the model runs: each tool call opens its own short read-only `tenant_tx`. `permissions` are
+    the caller's effective permissions on the project (ADR 0002): tools whose permission is
+    missing are not offered to the model. None (system jobs, eval harness) offers every tool.
     """
     _validate_connection(conn)
 
-    tools = _build_tools(conn, tenant, project_id)
+    tools = _build_tools(conn, tenant, project_id, permissions)
     agent = create_react_agent(get_chat_model(), tools, prompt=AGENT_SYSTEM_PROMPT)
     # The project scope lives in the tool closures only; it is not exposed to the model.
     agent_input = {"messages": [{"role": "user", "content": question}]}
@@ -313,7 +321,17 @@ _SQL_METRICS_QUERY = """
 """
 
 
-def _build_tools(conn: Connection, tenant: TenantContext, project_id: int) -> list[BaseTool]:
+# Permissions a caller needs for each agent tool (ADR 0002: tools inherit module permissions).
+TOOL_PERMISSIONS: dict[str, tuple[str, ...]] = {
+    "vector_search": ("chat.ask",),
+    "sql_query": ("chat.ask",),
+    "carbon_summary": ("chat.ask", "carbon.read"),
+}
+
+
+def _build_tools(
+    conn: Connection, tenant: TenantContext, project_id: int, permissions: frozenset[str] | None = None
+) -> list[BaseTool]:
     """Build the agent tools for one request, bound to that request's connection, tenant and project.
 
     `tenant` and `project_id` come from the authenticated request only. They are captured by the
@@ -406,4 +424,7 @@ def _build_tools(conn: Connection, tenant: TenantContext, project_id: int) -> li
         }
         return json.dumps(response_payload, ensure_ascii=False)
 
-    return [vector_search, sql_query, carbon_summary]
+    tools: list[BaseTool] = [vector_search, sql_query, carbon_summary]
+    if permissions is None:
+        return tools
+    return [t for t in tools if all(p in permissions for p in TOOL_PERMISSIONS[t.name])]
