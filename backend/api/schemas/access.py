@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 TenantRoleName = Literal["tenant_admin", "auditor", "member"]
 ProjectRoleName = Literal["project_manager", "inspector", "reviewer", "viewer"]
@@ -51,8 +51,23 @@ class ProjectMember(BaseModel):
 
 
 class ProjectMemberCreate(BaseModel):
-    user_id: str = Field(description="Id of a member of the tenant (see GET /api/v1/admin/users).")
+    """Identify the tenant member by `user_id` or by `email` (exactly one of them)."""
+
+    user_id: str | None = Field(default=None, description="Id of a member of the tenant (see GET /api/v1/admin/users).")
+    email: str | None = Field(
+        default=None,
+        min_length=3,
+        max_length=320,
+        description="Email of a member of the tenant (for project managers, who cannot list the tenant's users).",
+    )
     project_role: ProjectRoleName
+
+    @model_validator(mode="after")
+    def _one_identifier(self) -> ProjectMemberCreate:
+        if (self.user_id is None) == (self.email is None):
+            msg = "Give exactly one of user_id or email."
+            raise ValueError(msg)
+        return self
 
 
 class ProjectMemberUpdate(BaseModel):
