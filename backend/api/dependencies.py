@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Annotated
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, Header, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from backend.core.auth import (
@@ -20,6 +20,13 @@ from backend.core.auth import (
 )
 from backend.core.config import settings
 from backend.core.rate_limit import get_limiter
+from backend.core.tenant_resolution import (
+    TenantAccessDeniedError,
+    TenantSelectionRequiredError,
+    resolve_tenant,
+)
+from backend.db.database import Connection, get_db_connection
+from backend.db.tenancy import TenantContext, provision_user
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +51,8 @@ def get_current_user(
     When AUTH_ENABLED is false, a fixed development user is returned.
     """
     if not settings.AUTH_ENABLED:
+        if settings.is_strict_environment:  # refused at startup too; defence in depth
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Authentication is not configured.")
         return dev_user()
     if credentials is None or credentials.scheme.lower() != "bearer" or not credentials.credentials:
         raise HTTPException(
@@ -65,6 +74,57 @@ def get_current_user(
 
 
 CurrentUserDep = Annotated[CurrentUser, Depends(get_current_user)]
+
+
+def get_request_connection() -> Iterator[Connection]:
+    """One database connection per request (autocommit; units of work use `tenant_tx`)."""
+    conn = get_db_connection()
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+RequestConnection = Annotated[Connection, Depends(get_request_connection)]
+
+
+def get_tenant_context(
+    user: CurrentUserDep,
+    conn: RequestConnection,
+    x_tenant: Annotated[
+        str | None,
+        Header(
+            alias="X-Tenant",
+            description="Tenant slug, to select among the tenants asserted by the token.",
+        ),
+    ] = None,
+) -> TenantContext:
+    """Resolve the request's tenant from the token and provision the user on first sight (JIT).
+
+    403 when the token maps to no active tenant (or `X-Tenant` names one it does not assert),
+    400 `tenant_selection_required` when it asserts several and no header selects one.
+    """
+    try:
+        with conn.transaction():
+            tenant = resolve_tenant(conn, user, x_tenant)
+            user_id = provision_user(
+                conn,
+                issuer=str(user.issuer),
+                subject=user.sub,
+                email=user.email,
+                display_name=user.name or user.preferred_username,
+            )
+    except TenantAccessDeniedError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except TenantSelectionRequiredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": "tenant_selection_required", "message": str(exc), "tenants": exc.candidates},
+        ) from exc
+    return TenantContext(tenant_id=tenant["id"], slug=str(tenant["slug"]), user_id=user_id)
+
+
+TenantDep = Annotated[TenantContext, Depends(get_tenant_context)]
 
 
 def _rate_limit_key(request: Request, user: CurrentUser) -> str:

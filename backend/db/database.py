@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any, Sequence
 
 import psycopg
+from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -15,7 +16,8 @@ from backend.core.embedding_constants import embedding_dimension_for_model
 
 Connection = psycopg.Connection
 
-TABLE_NAMES: tuple[str, ...] = (
+# Tenant-owned tables: `tenant_id` column, row-level security forced (migrations 0003, 0004).
+TENANT_TABLE_NAMES: tuple[str, ...] = (
     "projects",
     "files",
     "chunks",
@@ -24,6 +26,11 @@ TABLE_NAMES: tuple[str, ...] = (
     "carbon_reports",
     "pipeline_runs",
 )
+# Shared tables read before the tenant is known (no RLS). The runtime role may only read
+# READ_ONLY_TABLE_NAMES; tenants are managed by the owner role (`python -m backend.tenants`).
+READ_ONLY_TABLE_NAMES: tuple[str, ...] = ("tenants", "tenant_identities")
+SHARED_TABLE_NAMES: tuple[str, ...] = (*READ_ONLY_TABLE_NAMES, "users", "user_identities")
+TABLE_NAMES: tuple[str, ...] = (*TENANT_TABLE_NAMES, *SHARED_TABLE_NAMES)
 
 
 def get_connection(database_url: str | None = None) -> Connection:
@@ -116,6 +123,11 @@ def _insert_returning_id(connection: Connection, query: str, params: Sequence[An
     return int(row["id"])
 
 
+# Every helper below reads or writes tenant-owned tables. Call them inside
+# `backend.db.tenancy.tenant_tx`: row-level security then scopes them to the transaction's
+# tenant, and inserts take `tenant_id` (and the author columns) from it by default.
+
+
 def create_project(
     connection: Connection,
     name: str,
@@ -144,7 +156,7 @@ def get_project_with_file_count(connection: Connection, project_id: int) -> dict
         """
         SELECT p.id, p.name, p.description, p.address, p.created_at, COUNT(f.id) AS file_count
         FROM projects p
-        LEFT JOIN files f ON f.project_id = p.id
+        LEFT JOIN files f ON f.tenant_id = p.tenant_id AND f.project_id = p.id
         WHERE p.id = %s
         GROUP BY p.id
         """,
@@ -158,11 +170,17 @@ def list_projects(connection: Connection) -> list[dict[str, Any]]:
         """
         SELECT p.id, p.name, p.description, p.address, p.created_at, COUNT(f.id) AS file_count
         FROM projects p
-        LEFT JOIN files f ON f.project_id = p.id
+        LEFT JOIN files f ON f.tenant_id = p.tenant_id AND f.project_id = p.id
         GROUP BY p.id
         ORDER BY p.id DESC
         """
     ).fetchall()
+
+
+def allocate_file_id(connection: Connection) -> int:
+    """Reserve a file id before the row is inserted (the id is part of the storage key)."""
+    row = connection.execute("SELECT nextval(pg_get_serial_sequence('files', 'id')) AS id").fetchone()
+    return int(row["id"])
 
 
 def create_file(
@@ -170,25 +188,54 @@ def create_file(
     project_id: int,
     filename: str,
     file_type: str,
-    file_path: str,
+    file_path: str | None = None,
     status: str = "pending",
+    *,
+    storage_key: str | None = None,
+    file_id: int | None = None,
 ) -> int:
-    """Insert one project file metadata row and return its id."""
+    """Insert one project file metadata row and return its id.
+
+    Stored uploads have a `storage_key` (relative to STORAGE_ROOT, see `backend.core.storage`);
+    `file_path` is only for files living outside the storage root (legacy rows, eval corpus).
+    `file_id` comes from `allocate_file_id` when the id is needed before the insert.
+    """
+    if file_id is None:
+        return _insert_returning_id(
+            connection,
+            """
+            INSERT INTO files (project_id, filename, file_type, file_path, storage_key, status)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            (project_id, filename, file_type, file_path, storage_key, status),
+        )
     return _insert_returning_id(
         connection,
         """
-        INSERT INTO files (project_id, filename, file_type, file_path, status)
-        VALUES (%s, %s, %s, %s, %s)
+        INSERT INTO files (id, project_id, filename, file_type, file_path, storage_key, status)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
         """,
-        (project_id, filename, file_type, file_path, status),
+        (file_id, project_id, filename, file_type, file_path, storage_key, status),
     )
+
+
+def get_file(connection: Connection, project_id: int, file_id: int) -> dict[str, Any] | None:
+    """Read one file of a project, or None when missing."""
+    return connection.execute(
+        """
+        SELECT id, project_id, filename, file_type, file_path, storage_key, status, created_at
+        FROM files
+        WHERE id = %s AND project_id = %s
+        """,
+        (file_id, project_id),
+    ).fetchone()
 
 
 def list_files(connection: Connection, project_id: int) -> list[dict[str, Any]]:
     """Read file metadata for a project, newest first."""
     return connection.execute(
         """
-        SELECT id, project_id, filename, file_type, file_path, status, created_at
+        SELECT id, project_id, filename, file_type, file_path, storage_key, status, created_at
         FROM files
         WHERE project_id = %s
         ORDER BY id DESC
@@ -247,14 +294,20 @@ def upsert_chunk_embedding(
         msg = f"Embedding length must be {embedding_dim}, got {len(vector)}."
         raise ValueError(msg)
 
-    connection.execute(
+    # tenant_id / project_id are denormalized from the chunk (visible to this tenant only).
+    inserted = connection.execute(
         """
-        INSERT INTO chunk_embeddings (chunk_id, embedding)
-        VALUES (%s, %s::vector)
+        INSERT INTO chunk_embeddings (chunk_id, tenant_id, project_id, embedding)
+        SELECT c.id, c.tenant_id, c.project_id, %s::vector
+        FROM chunks c
+        WHERE c.id = %s
         ON CONFLICT (chunk_id) DO UPDATE SET embedding = EXCLUDED.embedding
         """,
-        (chunk_id, vector_literal(vector)),
-    )
+        (vector_literal(vector), chunk_id),
+    ).rowcount
+    if inserted != 1:
+        msg = f"Chunk {chunk_id} not found."
+        raise ValueError(msg)
 
 
 def get_chunk_embedding(connection: Connection, chunk_id: int) -> list[float] | None:
@@ -266,23 +319,62 @@ def get_chunk_embedding(connection: Connection, chunk_id: int) -> list[float] | 
     return [float(value) for value in json.loads(row["embedding"])] if row else None
 
 
+def _set_vector_search_settings(connection: Connection) -> None:
+    """Transaction-local pgvector settings that keep ANN recall under RLS filtering.
+
+    With a global HNSW index, RLS and the project filter are applied *after* the index scan.
+    Without iterative scans the scan stops after `hnsw.ef_search` candidates, so a small tenant
+    silently gets fewer than `k` rows (ADR 0001 spike: 0 of 10). Iterative scans (pgvector >= 0.8)
+    keep scanning until LIMIT is satisfied, bounded by `hnsw.max_scan_tuples`.
+    """
+    connection.execute(
+        """
+        SELECT set_config('hnsw.iterative_scan', %s, true),
+               set_config('hnsw.ef_search', %s, true),
+               set_config('hnsw.max_scan_tuples', %s, true)
+        """,
+        (
+            settings.VECTOR_HNSW_ITERATIVE_SCAN,
+            str(int(settings.VECTOR_HNSW_EF_SEARCH)),
+            str(int(settings.VECTOR_HNSW_MAX_SCAN_TUPLES)),
+        ),
+    )
+
+
 def search_similar_chunks(
     connection: Connection,
     project_id: int,
     query_embedding: Sequence[float],
     limit: int = 8,
 ) -> list[dict[str, Any]]:
-    """Return the project chunks closest to a query vector (cosine distance, ascending)."""
+    """Return the project chunks closest to a query vector (cosine distance, ascending).
+
+    Must run inside a transaction (`tenant_tx`): the pgvector settings are transaction-local.
+    Candidates are taken from `chunk_embeddings` alone (tenant_id / project_id are denormalized
+    there, so RLS and the project filter need no join), materialized, then joined to `chunks`
+    and re-sorted, because `relaxed_order` iterative scans may return them slightly out of order.
+    For a selective filter (a project, a small tenant) the planner usually prefers the
+    (tenant_id, project_id) B-tree and an exact sort; large tenants go through HNSW.
+    """
+    if connection.info.transaction_status == TransactionStatus.IDLE:
+        msg = "search_similar_chunks must run inside a transaction (backend.db.tenancy.tenant_tx)."
+        raise RuntimeError(msg)
+    _set_vector_search_settings(connection)
     return connection.execute(
         """
-        SELECT c.id, c.text, c.metadata, e.embedding <=> %s::vector AS distance
-        FROM chunk_embeddings e
-        JOIN chunks c ON c.id = e.chunk_id
-        WHERE c.project_id = %s
-        ORDER BY distance ASC
-        LIMIT %s
+        WITH candidates AS MATERIALIZED (
+            SELECT e.chunk_id, e.embedding <=> %(query)s::vector AS distance
+            FROM chunk_embeddings e
+            WHERE e.project_id = %(project_id)s
+            ORDER BY e.embedding <=> %(query)s::vector
+            LIMIT %(limit)s
+        )
+        SELECT c.id, c.project_id, c.text, c.metadata, cand.distance
+        FROM candidates cand
+        JOIN chunks c ON c.id = cand.chunk_id
+        ORDER BY cand.distance ASC, c.id ASC
         """,
-        (vector_literal(query_embedding), project_id, int(limit)),
+        {"query": vector_literal(query_embedding), "project_id": project_id, "limit": int(limit)},
     ).fetchall()
 
 

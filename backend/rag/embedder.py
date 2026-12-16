@@ -71,7 +71,8 @@ def store_embeddings(conn: Connection, chunks: list[Chunk]) -> int:
     """Store normalized embeddings into pgvector.
 
     Expects `chunk.metadata['db_chunk_id']` to map embedding vectors to DB chunk rows.
-    Returns number of inserted vectors.
+    Returns number of inserted vectors. Run inside `tenant_tx`: each vector is written in its own
+    savepoint, so one failing vector does not abort the surrounding transaction.
     """
     inserted = 0
     for chunk in chunks:
@@ -81,7 +82,8 @@ def store_embeddings(conn: Connection, chunks: list[Chunk]) -> int:
         if db_chunk_id is None:
             continue
         try:
-            upsert_chunk_embedding(conn, int(db_chunk_id), chunk.embedding)
+            with conn.transaction():
+                upsert_chunk_embedding(conn, int(db_chunk_id), chunk.embedding)
             inserted += 1
         except psycopg.Error as exc:
             logger.warning("Embedding insertion failed for chunk %s: %s", db_chunk_id, exc)

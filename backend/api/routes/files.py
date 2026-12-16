@@ -2,26 +2,39 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
+import psycopg
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
 
-from backend.api.dependencies import upload_rate_limit
+from backend.api.dependencies import RequestConnection, TenantDep, upload_rate_limit
 from backend.api.schemas import FileResponse, PipelineStatus
 from backend.core.config import settings
-from backend.core.storage import UploadRejectedError, save_upload
-from backend.core.storage import delete_file as delete_file_from_disk
+from backend.core.storage import (
+    UploadRejectedError,
+    commit_upload,
+    delete_file,
+    delete_legacy_file,
+    discard_upload,
+    save_upload,
+)
 from backend.db.database import (
+    Connection,
+    allocate_file_id,
     create_file,
     get_db_connection,
+    get_file,
     get_project,
     iso_timestamp,
     list_files,
     list_pipeline_runs,
 )
+from backend.db.tenancy import TenantContext, tenant_tx
 from backend.pipeline.orchestrator import ingest_file
 
 router = APIRouter(prefix="/api/v1/projects/{project_id}/files", tags=["files"])
+logger = logging.getLogger(__name__)
 
 
 def _to_file_response(row: dict) -> FileResponse:
@@ -35,12 +48,21 @@ def _to_file_response(row: dict) -> FileResponse:
     )
 
 
-async def _run_ingestion_task(project_id: int, file_id: int, file_path: str) -> None:
+async def _run_ingestion_task(tenant: TenantContext, project_id: int, file_id: int, file_path: str) -> None:
+    """Background job: ingest one stored file. The tenant is passed explicitly at enqueue time."""
     conn = get_db_connection()
     try:
-        await ingest_file(project_id=project_id, file_id=file_id, file_path=Path(file_path), conn=conn)
+        await ingest_file(
+            project_id=project_id, file_id=file_id, file_path=Path(file_path), conn=conn, tenant=tenant
+        )
     finally:
         conn.close()
+
+
+def _require_project(conn: Connection, tenant: TenantContext, project_id: int) -> None:
+    with tenant_tx(conn, tenant):
+        if get_project(conn, project_id) is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
 
 
 @router.post(
@@ -52,131 +74,109 @@ async def _run_ingestion_task(project_id: int, file_id: int, file_path: str) -> 
 async def upload_file(
     project_id: int,
     background_tasks: BackgroundTasks,
+    conn: RequestConnection,
+    tenant: TenantDep,
     uploaded_file: UploadFile = File(...),
 ) -> FileResponse:
     """Upload one PDF/IFC file and trigger async ingestion pipeline for that file.
 
-    The name is sanitized (and de-duplicated), the size capped by MAX_UPLOAD_SIZE_MB, the
-    extension checked against ALLOWED_UPLOAD_EXTENSIONS and the content against its magic bytes.
+    The name is sanitized, the size capped by MAX_UPLOAD_SIZE_MB, the extension checked against
+    ALLOWED_UPLOAD_EXTENSIONS and the content against its magic bytes. The file is stored under
+    `tenants/<tenant>/projects/<project>/files/<file id>_<name>`.
     """
-    conn = get_db_connection()
+    _require_project(conn, tenant, project_id)
+
+    # Streaming the body can be slow: no transaction is open meanwhile.
     try:
-        project = get_project(conn, project_id)
-        if project is None:
-            raise HTTPException(status_code=404, detail="Project not found.")
+        staged = await save_upload(
+            tenant.tenant_id,
+            project_id,
+            uploaded_file.filename or "",
+            uploaded_file.read,
+            max_bytes=settings.max_upload_size_bytes,
+            allowed_extensions=settings.ALLOWED_UPLOAD_EXTENSIONS,
+            chunk_size=settings.UPLOAD_CHUNK_SIZE_BYTES,
+            max_filename_length=settings.MAX_FILENAME_LENGTH,
+        )
+    except UploadRejectedError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    finally:
+        await uploaded_file.close()
 
-        try:
-            file_path, _detected = await save_upload(
-                project_id,
-                uploaded_file.filename or "",
-                uploaded_file.read,
-                max_bytes=settings.max_upload_size_bytes,
-                allowed_extensions=settings.ALLOWED_UPLOAD_EXTENSIONS,
-                chunk_size=settings.UPLOAD_CHUNK_SIZE_BYTES,
-                max_filename_length=settings.MAX_FILENAME_LENGTH,
-            )
-        except UploadRejectedError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-        finally:
-            await uploaded_file.close()
-
-        try:
-            file_id = create_file(
+    storage_key: str | None = None
+    try:
+        with tenant_tx(conn, tenant):
+            file_id = allocate_file_id(conn)
+            storage_key, file_path = commit_upload(staged, file_id)
+            create_file(
                 connection=conn,
                 project_id=project_id,
-                filename=file_path.name,
-                file_type=file_path.suffix.lower().lstrip(".") or "unknown",
-                file_path=str(file_path),
+                filename=staged.filename,
+                file_type=Path(staged.filename).suffix.lower().lstrip(".") or "unknown",
+                storage_key=storage_key,
                 status="pending",
+                file_id=file_id,
             )
-        except Exception:
-            file_path.unlink(missing_ok=True)
-            raise
-        created_row = conn.execute(
-            """
-            SELECT id, project_id, filename, file_type, status, created_at
-            FROM files
-            WHERE id = %s
-            """,
-            (file_id,),
-        ).fetchone()
-        if created_row is None:
-            raise HTTPException(status_code=500, detail="File created but cannot be loaded.")
+            created_row = get_file(conn, project_id, file_id)
+    except psycopg.errors.ForeignKeyViolation as exc:  # project deleted meanwhile
+        discard_upload(staged, storage_key)
+        raise HTTPException(status_code=404, detail="Project not found.") from exc
+    except BaseException:
+        discard_upload(staged, storage_key)
+        raise
+    if created_row is None:
+        raise HTTPException(status_code=500, detail="File created but cannot be loaded.")
 
-        background_tasks.add_task(
-            _run_ingestion_task,
-            project_id,
-            file_id,
-            str(file_path),
-        )
-        return _to_file_response(dict(created_row))
-    finally:
-        conn.close()
+    background_tasks.add_task(_run_ingestion_task, tenant, project_id, file_id, str(file_path))
+    return _to_file_response(dict(created_row))
 
 
 @router.get("", response_model=list[FileResponse])
-def get_project_files(project_id: int) -> list[FileResponse]:
+def get_project_files(project_id: int, conn: RequestConnection, tenant: TenantDep) -> list[FileResponse]:
     """List all files linked to one project."""
-    conn = get_db_connection()
-    try:
-        project = get_project(conn, project_id)
-        if project is None:
+    with tenant_tx(conn, tenant):
+        if get_project(conn, project_id) is None:
             raise HTTPException(status_code=404, detail="Project not found.")
-        return [_to_file_response(row) for row in list_files(conn, project_id)]
-    finally:
-        conn.close()
+        rows = list_files(conn, project_id)
+    return [_to_file_response(row) for row in rows]
 
 
 @router.get("/{file_id}/status", response_model=PipelineStatus)
-def get_pipeline_status(project_id: int, file_id: int) -> PipelineStatus:
+def get_pipeline_status(
+    project_id: int, file_id: int, conn: RequestConnection, tenant: TenantDep
+) -> PipelineStatus:
     """Return latest pipeline status for one project file."""
-    conn = get_db_connection()
-    try:
-        file_row = conn.execute(
-            "SELECT id FROM files WHERE id = %s AND project_id = %s",
-            (file_id, project_id),
-        ).fetchone()
-        if file_row is None:
+    with tenant_tx(conn, tenant):
+        if get_file(conn, project_id, file_id) is None:
             raise HTTPException(status_code=404, detail="File not found.")
-
         runs = list_pipeline_runs(conn, project_id=project_id, file_id=file_id)
-        if not runs:
-            return PipelineStatus(
-                file_id=file_id,
-                status="pending",
-                chunk_count=0,
-                error_msg="",
-                run_at="",
-            )
-        latest = runs[0]
+    if not runs:
         return PipelineStatus(
             file_id=file_id,
-            status=str(latest["status"]),
-            chunk_count=int(latest["chunk_count"]),
-            error_msg=str(latest["error_msg"] or ""),
-            run_at=iso_timestamp(latest["run_at"]),
+            status="pending",
+            chunk_count=0,
+            error_msg="",
+            run_at="",
         )
-    finally:
-        conn.close()
+    latest = runs[0]
+    return PipelineStatus(
+        file_id=file_id,
+        status=str(latest["status"]),
+        chunk_count=int(latest["chunk_count"]),
+        error_msg=str(latest["error_msg"] or ""),
+        run_at=iso_timestamp(latest["run_at"]),
+    )
 
 
 @router.delete("/{file_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_project_file(project_id: int, file_id: int) -> None:
-    """Delete one file metadata row and remove file from disk."""
-    conn = get_db_connection()
-    try:
-        row = conn.execute(
-            """
-            SELECT id, filename
-            FROM files
-            WHERE id = %s AND project_id = %s
-            """,
-            (file_id, project_id),
-        ).fetchone()
+def delete_project_file(project_id: int, file_id: int, conn: RequestConnection, tenant: TenantDep) -> None:
+    """Delete one file metadata row, then the stored file."""
+    with tenant_tx(conn, tenant):
+        row = get_file(conn, project_id, file_id)
         if row is None:
             raise HTTPException(status_code=404, detail="File not found.")
-        filename = str(row["filename"])
-        delete_file_from_disk(project_id=project_id, filename=filename)
         conn.execute("DELETE FROM files WHERE id = %s", (file_id,))
-    finally:
-        conn.close()
+    if row["storage_key"]:
+        delete_file(tenant.tenant_id, str(row["storage_key"]))
+    elif row["file_path"]:  # stored before tenant-scoped storage (not relocated yet)
+        delete_legacy_file(project_id, str(row["file_path"]))

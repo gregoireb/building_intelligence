@@ -234,3 +234,27 @@ def test_settings_require_issuer_and_audience_when_enabled() -> None:
         OIDC_AUDIENCE="api://bi, bi-frontend",
     )
     assert configured.OIDC_AUDIENCE == ["api://bi", "bi-frontend"]
+
+
+def test_every_asserted_tenant_is_listed() -> None:
+    """Several organizations: `tenant_ids` lists them all, `tenant_id` stays unset (ADR 0002)."""
+    multi = user_from_claims({"sub": "s", "organization": {"acme": {}, "globex": {"id": "g"}}})
+    listed = user_from_claims({"sub": "s", "organization": ["acme", "globex", "acme"]})
+    single = user_from_claims({"sub": "s", "tid": "t-1"})
+    none = user_from_claims({"sub": "s"})
+
+    assert (multi.tenant_ids, multi.tenant_id) == (["acme", "globex"], None)
+    assert listed.tenant_ids == ["acme", "globex"]
+    assert (single.tenant_ids, single.tenant_id) == (["t-1"], "t-1")
+    assert (none.tenant_ids, none.tenant_id) == ([], None)
+
+
+def test_dev_user_has_dev_issuer_and_roles(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.core.auth import DEV_ISSUER, dev_user
+
+    monkeypatch.setattr(settings, "AUTH_DEV_ROLES", ["tenant_admin", "auditor"])
+    user = dev_user()
+
+    assert user.issuer == DEV_ISSUER
+    assert user.roles == ["tenant_admin", "auditor"]
+    assert user.tenant_ids == []

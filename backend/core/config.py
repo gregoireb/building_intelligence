@@ -10,7 +10,7 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from backend.core.embedding_constants import DEFAULT_EMBEDDING_MODEL
-from backend.core.paths import EVAL_DATA_DIR, REPO_ROOT
+from backend.core.paths import DATA_DIR, EVAL_DATA_DIR, REPO_ROOT
 
 
 class Settings(BaseSettings):
@@ -56,6 +56,13 @@ class Settings(BaseSettings):
     AGENT_TOOL_MAX_ROWS: int = 5000
     EMBEDDING_MODEL: str = DEFAULT_EMBEDDING_MODEL
     EMBEDDING_BATCH_SIZE: int = 32
+    # pgvector HNSW settings applied (transaction-local) to every similarity search. The global
+    # HNSW index is filtered by tenant (RLS) and project after the scan; iterative scans keep
+    # scanning until the requested number of rows is found, so small tenants keep their recall
+    # (ADR 0001, "Vector search under RLS"). Needs pgvector >= 0.8.
+    VECTOR_HNSW_ITERATIVE_SCAN: Literal["off", "relaxed_order", "strict_order"] = "relaxed_order"
+    VECTOR_HNSW_EF_SEARCH: int = 100
+    VECTOR_HNSW_MAX_SCAN_TUPLES: int = 20000
     PIPELINE_TIMEOUT_SECONDS: int = 60
 
     OCR_QUALITY_THRESHOLD: float = 0.6
@@ -75,7 +82,7 @@ class Settings(BaseSettings):
         default_factory=lambda: ["GET", "POST", "DELETE", "OPTIONS"]
     )
     CORS_ALLOW_HEADERS: Annotated[list[str], NoDecode] = Field(
-        default_factory=lambda: ["Authorization", "Content-Type", "X-Request-ID"]
+        default_factory=lambda: ["Authorization", "Content-Type", "X-Request-ID", "X-Tenant"]
     )
     CORS_EXPOSE_HEADERS: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["Content-Disposition", "X-Request-ID", "Retry-After"]
@@ -99,6 +106,9 @@ class Settings(BaseSettings):
         default_factory=lambda: [".pdf", ".ifc"]
     )
     MAX_FILENAME_LENGTH: int = 200
+    # Root of stored files. Layout: <STORAGE_ROOT>/tenants/<tenant id>/projects/<project id>/
+    # files/<file id>_<name>; the database stores the path relative to this root (`storage_key`).
+    STORAGE_ROOT: Path = DATA_DIR
     CHAT_QUESTION_MAX_CHARS: int = 4000
     # Wall-clock limit for one chat answer (agent + LLM); the request returns 504 past it.
     CHAT_TIMEOUT_SECONDS: int = 180
@@ -159,10 +169,16 @@ class Settings(BaseSettings):
     # `organization` is used.
     OIDC_TENANT_CLAIM: str = ""
 
-    # Fixed identity returned when AUTH_ENABLED is false.
+    # Fixed identity returned when AUTH_ENABLED is false (refused unless ENVIRONMENT is dev/test).
     AUTH_DEV_USER_SUB: str = "dev-user"
     AUTH_DEV_USER_EMAIL: str = "dev@localhost"
     AUTH_DEV_USER_NAME: str = "Local Developer"
+    # Tenant (slug) of the development user. `default` is created by migration core/0003; another
+    # slug is created at startup when DB_MIGRATE_ON_STARTUP=apply, otherwise it must exist
+    # (`python -m backend.tenants create`).
+    AUTH_DEV_TENANT: str = "default"
+    # Roles of the development user (its `roles` claim). Consumed by RBAC (ADR 0002, step 10).
+    AUTH_DEV_ROLES: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["tenant_admin"])
 
     @property
     def migration_database_url(self) -> str:
@@ -182,6 +198,7 @@ class Settings(BaseSettings):
         "ALLOWED_UPLOAD_EXTENSIONS",
         "OIDC_AUDIENCE",
         "OIDC_ALGORITHMS",
+        "AUTH_DEV_ROLES",
         mode="before",
     )
     @classmethod

@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from backend.core.config import settings
 from backend.db.database import Connection, json_value, search_similar_chunks
+from backend.db.tenancy import TenantContext, tenant_tx
 from backend.rag.embedder import embed_text
 from backend.rag.llm import get_chat_model
 from backend.rag.prompts import AGENT_SYSTEM_PROMPT
@@ -23,11 +24,15 @@ from backend.rag.prompts import AGENT_SYSTEM_PROMPT
 logger = logging.getLogger(__name__)
 
 
-def run_chat_graph(conn: Connection, project_id: int, question: str) -> dict[str, Any]:
-    """Run a tool-calling ReAct agent and return response plus sources."""
+def run_chat_graph(conn: Connection, project_id: int, question: str, tenant: TenantContext) -> dict[str, Any]:
+    """Run a tool-calling ReAct agent and return response plus sources.
+
+    `tenant` and `project_id` come from the authenticated request. No transaction is held while
+    the model runs: each tool call opens its own short read-only `tenant_tx`.
+    """
     _validate_connection(conn)
 
-    tools = _build_tools(conn, project_id)
+    tools = _build_tools(conn, tenant, project_id)
     agent = create_react_agent(get_chat_model(), tools, prompt=AGENT_SYSTEM_PROMPT)
     # The project scope lives in the tool closures only; it is not exposed to the model.
     agent_input = {"messages": [{"role": "user", "content": question}]}
@@ -75,11 +80,12 @@ def run_chat_graph(conn: Connection, project_id: int, question: str) -> dict[str
         "response": response,
         "sources": deduped_sources,
     }
-    return _apply_grounded_response_guard(conn, project_id, question, output)
+    return _apply_grounded_response_guard(conn, tenant, project_id, question, output)
 
 
 def _apply_grounded_response_guard(
     conn: Connection,
+    tenant: TenantContext,
     project_id: int,
     question: str,
     output: dict[str, Any],
@@ -90,7 +96,7 @@ def _apply_grounded_response_guard(
     has_sources = isinstance(sources, list) and len(sources) > 0
     if answer and has_sources and not _looks_hallucinated(answer):
         return output
-    return _build_grounded_fallback_answer(conn, project_id, question)
+    return _build_grounded_fallback_answer(conn, tenant, project_id, question)
 
 
 def _looks_hallucinated(answer: str) -> bool:
@@ -110,8 +116,14 @@ def _looks_hallucinated(answer: str) -> bool:
     )
 
 
-def _build_grounded_fallback_answer(conn: Connection, project_id: int, question: str) -> dict[str, Any]:
-    rows = _retrieve_project_chunks_for_question(conn, project_id, question, limit=8)
+def _build_grounded_fallback_answer(
+    conn: Connection, tenant: TenantContext, project_id: int, question: str
+) -> dict[str, Any]:
+    query_embedding = embed_text(question)
+    with _read_only_tool_tx(conn, tenant):
+        rows, _ = _search_project_chunks(conn, project_id, query_embedding, limit=8)
+        facts = _project_grounding_facts(conn, project_id)
+    # The transaction is closed before the LLM call below.
     if not rows:
         return {
             "route": "grounded_fallback",
@@ -128,7 +140,6 @@ def _build_grounded_fallback_answer(conn: Connection, project_id: int, question:
         if text:
             context_blocks.append(f"[chunk {chunk_id}] {text}")
 
-    facts = _project_grounding_facts(conn, project_id)
     prompt = (
         "You are answering a construction project question.\n"
         "Use only the provided chunk context.\n"
@@ -202,18 +213,23 @@ def _project_grounding_facts(conn: Connection, project_id: int) -> str:
     return "\n".join(lines)
 
 
-def _retrieve_project_chunks_for_question(
+def _search_project_chunks(
     conn: Connection,
     project_id: int,
-    question: str,
+    query_embedding: list[float],
     limit: int = 8,
-) -> list[dict[str, Any]]:
-    query_embedding = embed_text(question)
+) -> tuple[list[dict[str, Any]], bool]:
+    """Vector search inside the current tenant transaction, falling back to the latest chunks.
+
+    Returns the rows and whether they carry distances. The search runs in a savepoint so a
+    pgvector failure leaves the surrounding transaction usable for the fallback.
+    """
     try:
-        return search_similar_chunks(conn, project_id, query_embedding, limit=limit)
+        with conn.transaction():
+            return search_similar_chunks(conn, project_id, query_embedding, limit=limit), True
     except psycopg.Error:
         logger.warning("Vector search failed; falling back to most recent chunks.", exc_info=True)
-        return conn.execute(
+        rows = conn.execute(
             """
             SELECT id, text, metadata
             FROM chunks
@@ -223,6 +239,7 @@ def _retrieve_project_chunks_for_question(
             """,
             (project_id, int(limit)),
         ).fetchall()
+        return rows, False
 
 
 def _message_text(message: Any) -> str:
@@ -257,14 +274,14 @@ class ToolQuery(BaseModel):
 
 
 @contextmanager
-def _read_only_tool_tx(conn: Connection) -> Iterator[None]:
-    """Run tool queries in a read-only transaction with a per-statement timeout."""
-    with conn.transaction():
-        conn.execute("SET TRANSACTION READ ONLY")
-        conn.execute(
-            "SELECT set_config('statement_timeout', %s, true)",
-            (str(int(settings.AGENT_TOOL_STATEMENT_TIMEOUT_MS)),),
-        )
+def _read_only_tool_tx(conn: Connection, tenant: TenantContext) -> Iterator[None]:
+    """Run tool queries in a read-only tenant transaction with a per-statement timeout."""
+    with tenant_tx(
+        conn,
+        tenant,
+        read_only=True,
+        statement_timeout_ms=int(settings.AGENT_TOOL_STATEMENT_TIMEOUT_MS),
+    ):
         yield
 
 
@@ -296,40 +313,27 @@ _SQL_METRICS_QUERY = """
 """
 
 
-def _build_tools(conn: Connection, project_id: int) -> list[BaseTool]:
-    """Build the agent tools for one request, bound to that request's connection and project.
+def _build_tools(conn: Connection, tenant: TenantContext, project_id: int) -> list[BaseTool]:
+    """Build the agent tools for one request, bound to that request's connection, tenant and project.
 
-    `project_id` comes from the authenticated request path only. It is captured by the closures
-    below and is never part of a tool's argument schema, so the model cannot choose the scope.
-    Every tool runs fixed, parameterized SQL in a read-only transaction with a statement timeout;
-    no model-written SQL is ever executed.
+    `tenant` and `project_id` come from the authenticated request only. They are captured by the
+    closures below and are never part of a tool's argument schema, so the model cannot choose
+    the scope. Every tool call runs fixed, parameterized SQL in its own read-only tenant
+    transaction (row-level security) with a statement timeout; no model-written SQL is executed.
     """
+    if not isinstance(tenant, TenantContext):
+        msg = "Agent tools need the request's TenantContext."
+        raise TypeError(msg)
     bound_project_id = int(project_id)
     max_rows = int(settings.AGENT_TOOL_MAX_ROWS)
 
     @tool("vector_search", args_schema=ToolQuery)
     def vector_search(query: str) -> str:
         """Retrieve semantically similar chunks (pgvector) for narrative questions."""
-        query_embedding = embed_text(query)
+        query_embedding = embed_text(query)  # before the transaction: no DB work while encoding
         rows: list[dict[str, Any]] = []
-        with _read_only_tool_tx(conn):
-            try:
-                with conn.transaction():  # savepoint: keep the outer transaction usable on failure
-                    result = search_similar_chunks(conn, bound_project_id, query_embedding, limit=8)
-                distances_available = True
-            except psycopg.Error:
-                logger.warning("Vector search failed; falling back to most recent chunks.", exc_info=True)
-                result = conn.execute(
-                    """
-                    SELECT id, text, metadata
-                    FROM chunks
-                    WHERE project_id = %s
-                    ORDER BY id DESC
-                    LIMIT 8
-                    """,
-                    (bound_project_id,),
-                ).fetchall()
-                distances_available = False
+        with _read_only_tool_tx(conn, tenant):
+            result, distances_available = _search_project_chunks(conn, bound_project_id, query_embedding, limit=8)
         for row in result:
             rows.append(
                 {
@@ -350,7 +354,7 @@ def _build_tools(conn: Connection, project_id: int) -> list[BaseTool]:
     def sql_query(query: str) -> str:
         """Compute structured project metrics (floor area, volume, construction years, address,
         cadastral surface) from the current project's data. The query text is not executed."""
-        with _read_only_tool_tx(conn):
+        with _read_only_tool_tx(conn, tenant):
             row = conn.execute(_SQL_METRICS_QUERY, {"project_id": bound_project_id}).fetchone()
         row = row or {}
 
@@ -375,7 +379,7 @@ def _build_tools(conn: Connection, project_id: int) -> list[BaseTool]:
     @tool("carbon_summary", args_schema=ToolQuery)
     def carbon_summary(query: str) -> str:
         """Aggregate embodied carbon results by material from carbon_reports."""
-        with _read_only_tool_tx(conn):
+        with _read_only_tool_tx(conn, tenant):
             rows = conn.execute(
                 """
                 SELECT material, SUM(volume_m3) AS total_volume_m3, SUM(carbon_kgco2e) AS total_carbon_kgco2e

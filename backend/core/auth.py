@@ -22,13 +22,19 @@ logger = logging.getLogger(__name__)
 
 # Claims tried, in order, when OIDC_TENANT_CLAIM is not configured.
 DEFAULT_TENANT_CLAIMS = ("tid", "tenant_id", "tenant", "org_id", "organization")
+# Issuer of the fixed development identity (AUTH_ENABLED=false). Never a real token issuer.
+DEV_ISSUER = "urn:building-intelligence:dev"
 
 
 class CurrentUser(BaseModel):
     """Identity of the caller, built from validated token claims.
 
     This is the extension point for multi-tenancy and RBAC: authorization decisions should
-    read `roles`, `groups` and `tenant_id` from here rather than re-parsing tokens.
+    read `roles`, `groups` and `tenant_ids` from here rather than re-parsing tokens.
+
+    `tenant_ids` lists every external tenant value asserted by the token (e.g. several Keycloak
+    organizations); `tenant_id` is set only when there is exactly one. They are IdP values, not
+    application tenants: `backend.core.tenant_resolution` maps them through `tenant_identities`.
     """
 
     sub: str
@@ -38,6 +44,7 @@ class CurrentUser(BaseModel):
     roles: list[str] = Field(default_factory=list)
     groups: list[str] = Field(default_factory=list)
     tenant_id: str | None = None
+    tenant_ids: list[str] = Field(default_factory=list)
     issuer: str | None = None
     # Raw validated claims, available server-side only (not serialized in API responses).
     claims: dict[str, Any] = Field(default_factory=dict, exclude=True)
@@ -220,31 +227,35 @@ def _extract_roles(claims: dict[str, Any]) -> list[str]:
     return _unique(roles)
 
 
-def _tenant_value(value: Any) -> str | None:
-    """Normalize a tenant claim: a string, a one-item list, or a Keycloak organization map."""
-    if isinstance(value, str) and value:
-        return value
-    if isinstance(value, list) and len(value) == 1:
-        return _tenant_value(value[0])
-    if isinstance(value, dict) and len(value) == 1:
-        return str(next(iter(value)))
-    return None
+def _tenant_values(value: Any) -> list[str]:
+    """Normalize a tenant claim: a string, a list of strings, or a Keycloak organization map
+    (`{"<alias>": {...}}`, one key per organization)."""
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, list):
+        return _unique([item for entry in value for item in _tenant_values(entry)])
+    if isinstance(value, dict):
+        return _unique([str(key) for key in value if str(key)])
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return [str(value)]
+    return []
 
 
-def _extract_tenant(claims: dict[str, Any]) -> str | None:
+def _extract_tenants(claims: dict[str, Any]) -> list[str]:
     if settings.OIDC_TENANT_CLAIM:
-        return _tenant_value(_claim_at(claims, settings.OIDC_TENANT_CLAIM))
+        return _tenant_values(_claim_at(claims, settings.OIDC_TENANT_CLAIM))
     for name in DEFAULT_TENANT_CLAIMS:
-        tenant = _tenant_value(claims.get(name))
-        if tenant:
-            return tenant
-    return None
+        tenants = _tenant_values(claims.get(name))
+        if tenants:
+            return tenants
+    return []
 
 
 def user_from_claims(claims: dict[str, Any]) -> CurrentUser:
     """Map validated token claims to a CurrentUser (Keycloak and Entra ID claim names)."""
     email = claims.get("email") or claims.get("upn")
     preferred_username = claims.get("preferred_username")
+    tenant_ids = _extract_tenants(claims)
     return CurrentUser(
         sub=str(claims["sub"]),
         email=str(email) if email else None,
@@ -252,17 +263,20 @@ def user_from_claims(claims: dict[str, Any]) -> CurrentUser:
         preferred_username=str(preferred_username) if preferred_username else None,
         roles=_extract_roles(claims),
         groups=_unique(_as_str_list(_claim_at(claims, settings.OIDC_GROUPS_CLAIM))),
-        tenant_id=_extract_tenant(claims),
+        tenant_id=tenant_ids[0] if len(tenant_ids) == 1 else None,
+        tenant_ids=tenant_ids,
         issuer=str(claims["iss"]) if claims.get("iss") else None,
         claims=claims,
     )
 
 
 def dev_user() -> CurrentUser:
-    """Fixed identity used when authentication is disabled."""
+    """Fixed identity used when authentication is disabled (tenant: AUTH_DEV_TENANT)."""
     return CurrentUser(
         sub=settings.AUTH_DEV_USER_SUB,
         email=settings.AUTH_DEV_USER_EMAIL,
         name=settings.AUTH_DEV_USER_NAME,
         preferred_username=settings.AUTH_DEV_USER_SUB,
+        roles=list(settings.AUTH_DEV_ROLES),
+        issuer=DEV_ISSUER,
     )

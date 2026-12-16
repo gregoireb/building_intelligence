@@ -1,4 +1,10 @@
-"""Async pipeline orchestrator for end-to-end file ingestion."""
+"""Async pipeline orchestrator for end-to-end file ingestion.
+
+Tenancy (ADR 0001): every entry point receives the `TenantContext` explicitly (background jobs
+capture it when they are enqueued). Database writes run in short `tenant_tx` transactions, one
+per write phase; connector runs (parsing, OCR, Geoportail calls) and embedding run outside any
+transaction, since they can take up to PIPELINE_TIMEOUT_SECONDS.
+"""
 
 from __future__ import annotations
 
@@ -18,6 +24,7 @@ from backend.db.database import (
     create_pipeline_run,
     json_value,
 )
+from backend.db.tenancy import TenantContext, tenant_tx
 from backend.pipeline.connectors.base import Chunk, ConnectorStatus, DataConnector, ExtractionResult
 from backend.pipeline.connectors.geoportail_connector import GeoportailConnector
 from backend.pipeline.connectors.ifc_connector import IFCConnector
@@ -195,22 +202,48 @@ def _load_unembedded_chunks(
 def embed_project_chunks(
     project_id: int,
     conn: Connection,
+    tenant: TenantContext,
     source_type: SourceType = SourceType.API,
     file_id: int | None = None,
 ) -> int:
     """Embed already-persisted project chunks that do not yet have vectors."""
-    pending_chunks = _load_unembedded_chunks(conn, project_id, source_type=source_type, file_id=file_id)
+    with tenant_tx(conn, tenant):
+        pending_chunks = _load_unembedded_chunks(conn, project_id, source_type=source_type, file_id=file_id)
     if not pending_chunks:
         return 0
 
     embedded_chunks = embed_chunks(pending_chunks)
-    return store_embeddings(conn, embedded_chunks)
+    with tenant_tx(conn, tenant):
+        return store_embeddings(conn, embedded_chunks)
+
+
+def _record_failed_run(
+    conn: Connection,
+    tenant: TenantContext,
+    project_id: int,
+    file_id: int | None,
+    error_msg: str,
+    duration_ms: int,
+) -> None:
+    with tenant_tx(conn, tenant):
+        create_pipeline_run(
+            connection=conn,
+            project_id=project_id,
+            file_id=file_id,
+            status="failed",
+            chunk_count=0,
+            error_msg=error_msg,
+            duration_ms=duration_ms,
+        )
+        if file_id is not None:
+            _update_file_status(conn, file_id, "failed")
 
 
 def ingest_project_address(
     project_id: int,
     address: str,
     conn: Connection,
+    tenant: TenantContext,
     embed_vectors: bool = True,
 ) -> dict[str, Any]:
     """Enrich one project from its address and optionally embed persisted chunks."""
@@ -224,15 +257,7 @@ def ingest_project_address(
     except Exception as exc:
         duration_ms = int((time.perf_counter() - start) * 1000)
         error_msg = str(exc)
-        create_pipeline_run(
-            connection=conn,
-            project_id=project_id,
-            file_id=None,
-            status="failed",
-            chunk_count=0,
-            error_msg=error_msg,
-            duration_ms=duration_ms,
-        )
+        _record_failed_run(conn, tenant, project_id, None, error_msg, duration_ms)
         return {
             "project_id": project_id,
             "status": "failed",
@@ -241,22 +266,12 @@ def ingest_project_address(
             "duration_ms": duration_ms,
         }
 
-    result: ExtractionResult = connector.run()
+    result: ExtractionResult = connector.run()  # network call: no transaction open
+    embedded_chunks: list[Chunk] = []
     if result.status in {ConnectorStatus.SUCCESS, ConnectorStatus.PARTIAL}:
         status_label = result.status.value
-        db_chunk_ids = _insert_chunks_with_ids(
-            conn=conn,
-            chunks=result.chunks,
-            project_id=project_id,
-            file_id=None,
-            source_type=source_type,
-        )
-        chunk_count = len(db_chunk_ids)
         if embed_vectors:
-            embedding_chunks = _build_chunks_for_embedding_storage(result.chunks, db_chunk_ids)
-            embedded_chunks = embed_chunks(embedding_chunks)
-            store_embeddings(conn, embedded_chunks)
-        _rebuild_project_router(conn, project_id)
+            embedded_chunks = embed_chunks(result.chunks)
         error_msg = result.error_message or ""
     else:
         status_label = "failed"
@@ -265,16 +280,29 @@ def ingest_project_address(
         elif result.validation.errors:
             error_msg = "; ".join(result.validation.errors)
 
-    duration_ms = int((time.perf_counter() - start) * 1000)
-    create_pipeline_run(
-        connection=conn,
-        project_id=project_id,
-        file_id=None,
-        status=status_label,
-        chunk_count=chunk_count,
-        error_msg=error_msg or None,
-        duration_ms=duration_ms,
-    )
+    with tenant_tx(conn, tenant):
+        if status_label != "failed":
+            db_chunk_ids = _insert_chunks_with_ids(
+                conn=conn,
+                chunks=result.chunks,
+                project_id=project_id,
+                file_id=None,
+                source_type=source_type,
+            )
+            chunk_count = len(db_chunk_ids)
+            if embed_vectors:
+                store_embeddings(conn, _build_chunks_for_embedding_storage(embedded_chunks, db_chunk_ids))
+            _rebuild_project_router(conn, project_id)
+        duration_ms = int((time.perf_counter() - start) * 1000)
+        create_pipeline_run(
+            connection=conn,
+            project_id=project_id,
+            file_id=None,
+            status=status_label,
+            chunk_count=chunk_count,
+            error_msg=error_msg or None,
+            duration_ms=duration_ms,
+        )
     return {
         "project_id": project_id,
         "status": status_label,
@@ -289,23 +317,25 @@ async def ingest_file(
     file_id: int,
     file_path: Path | None,
     conn: Connection,
+    tenant: TenantContext,
     address: str | None = None,
 ) -> dict[str, Any]:
     """Ingest one file end-to-end with timeout-safe async orchestration.
 
     Flow:
-    1. Detect source type from file content/extension.
-    2. Dispatch to the matching connector.
-    3. Run connector lifecycle (`extract -> validate -> to_chunks`).
-    4. Embed chunk texts in batch.
-    5. Persist chunks and vector embeddings.
-    6. Persist carbon reports for IFC sources.
-    7. Log pipeline run audit row.
-    8. Trigger post-ingestion retrieval refresh hook.
+    1. Mark the file `processing` (own transaction).
+    2. Detect source type from file content/extension and pick the connector.
+    3. Run connector lifecycle (`extract -> validate -> to_chunks`) in a worker thread, with a
+       timeout and no transaction open.
+    4. Embed chunk texts in batch (no transaction open).
+    5. In one tenant transaction: persist chunks, vectors, carbon reports (IFC), the file status
+       and the pipeline run audit row.
+    6. Trigger post-ingestion retrieval refresh hook.
     """
     start = time.perf_counter()
     timeout = _get_timeout_seconds()
-    _update_file_status(conn, file_id, "processing")
+    with tenant_tx(conn, tenant):
+        _update_file_status(conn, file_id, "processing")
 
     try:
         if address and address.strip():
@@ -319,16 +349,7 @@ async def ingest_file(
     except Exception as exc:
         duration_ms = int((time.perf_counter() - start) * 1000)
         error_msg = str(exc)
-        create_pipeline_run(
-            connection=conn,
-            project_id=project_id,
-            file_id=file_id,
-            status="failed",
-            chunk_count=0,
-            error_msg=error_msg,
-            duration_ms=duration_ms,
-        )
-        _update_file_status(conn, file_id, "failed")
+        _record_failed_run(conn, tenant, project_id, file_id, error_msg, duration_ms)
         return {
             "project_id": project_id,
             "file_id": file_id,
@@ -339,69 +360,59 @@ async def ingest_file(
         }
 
     try:
-        # Async pattern: connector extraction + embedding can take seconds, so we run in a
-        # worker thread and enforce timeout to avoid blocking request handlers indefinitely.
+        # Connector extraction can take seconds: run it in a worker thread with a timeout so
+        # request handlers are never blocked, and without holding a transaction.
         result: ExtractionResult = await asyncio.wait_for(asyncio.to_thread(connector.run), timeout=timeout)
     except asyncio.TimeoutError:
         duration_ms = int((time.perf_counter() - start) * 1000)
-        create_pipeline_run(
-            connection=conn,
-            project_id=project_id,
-            file_id=file_id,
-            status="failed",
-            chunk_count=0,
-            error_msg=f"Ingestion timed out after {timeout} seconds.",
-            duration_ms=duration_ms,
-        )
-        _update_file_status(conn, file_id, "failed")
+        error_msg = f"Ingestion timed out after {timeout} seconds."
+        _record_failed_run(conn, tenant, project_id, file_id, error_msg, duration_ms)
         return {
             "project_id": project_id,
             "file_id": file_id,
             "status": "failed",
             "chunk_count": 0,
-            "error_msg": f"Ingestion timed out after {timeout} seconds.",
+            "error_msg": error_msg,
             "duration_ms": duration_ms,
         }
 
     status = result.status
     chunk_count = 0
     error_msg = result.error_message or ""
+    embedded: list[Chunk] = []
     if status in {ConnectorStatus.SUCCESS, ConnectorStatus.PARTIAL}:
         status_label = status.value
         embedded = await asyncio.to_thread(embed_chunks, result.chunks)
-        db_chunk_ids = _insert_chunks_with_ids(
-            conn=conn,
-            chunks=embedded,
-            project_id=project_id,
-            file_id=file_id,
-            source_type=source_type,
-        )
-        chunk_count = len(db_chunk_ids)
-        embedding_chunks = _build_chunks_for_embedding_storage(embedded, db_chunk_ids)
-        store_embeddings(conn, embedding_chunks)
-        if source_type == SourceType.IFC:
-            _insert_carbon_reports(conn, embedded, project_id=project_id, file_id=file_id)
-        _rebuild_project_router(conn, project_id)
-    elif status in {ConnectorStatus.INVALID, ConnectorStatus.ERROR}:
-        status_label = "failed"
-        _update_file_status(conn, file_id, "failed")
     else:
         status_label = "failed"
-        _update_file_status(conn, file_id, "failed")
-        if not error_msg:
+        if status not in {ConnectorStatus.INVALID, ConnectorStatus.ERROR} and not error_msg:
             error_msg = f"Unknown connector status: {result.status}"
-    _update_file_status(conn, file_id, status_label)
 
-    duration_ms = int((time.perf_counter() - start) * 1000)
-    create_pipeline_run(
-        connection=conn,
-        project_id=project_id,
-        file_id=file_id,
-        status=status_label,
-        chunk_count=chunk_count,
-        error_msg=error_msg,
-        duration_ms=duration_ms,
-    )
+    with tenant_tx(conn, tenant):
+        if status_label != "failed":
+            db_chunk_ids = _insert_chunks_with_ids(
+                conn=conn,
+                chunks=embedded,
+                project_id=project_id,
+                file_id=file_id,
+                source_type=source_type,
+            )
+            chunk_count = len(db_chunk_ids)
+            store_embeddings(conn, _build_chunks_for_embedding_storage(embedded, db_chunk_ids))
+            if source_type == SourceType.IFC:
+                _insert_carbon_reports(conn, embedded, project_id=project_id, file_id=file_id)
+            _rebuild_project_router(conn, project_id)
+        _update_file_status(conn, file_id, status_label)
+        duration_ms = int((time.perf_counter() - start) * 1000)
+        create_pipeline_run(
+            connection=conn,
+            project_id=project_id,
+            file_id=file_id,
+            status=status_label,
+            chunk_count=chunk_count,
+            error_msg=error_msg,
+            duration_ms=duration_ms,
+        )
     return {
         "project_id": project_id,
         "file_id": file_id,
