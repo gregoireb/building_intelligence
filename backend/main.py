@@ -12,11 +12,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.api.dependencies import get_current_user
 from backend.api.middleware import SecurityMiddleware
 from backend.api.routes import (
+    admin_router,
     cadastre_router,
     carbon_router,
     chat_router,
     files_router,
     me_router,
+    members_router,
     projects_router,
 )
 from backend.core.config import settings
@@ -58,14 +60,18 @@ app.add_middleware(
     max_age=settings.CORS_MAX_AGE_SECONDS,
 )
 
-# Every /api/v1 router requires an authenticated user; /health stays open.
+# Every /api/v1 router requires an authenticated user; /health stays open. Each route also
+# declares one RBAC requirement (backend/api/authorization.py; tests/integration/test_rbac_api.py
+# fails on an unguarded route).
 API_V1_ROUTERS = (
     me_router,
     projects_router,
+    members_router,
     files_router,
     chat_router,
     carbon_router,
     cadastre_router,
+    admin_router,
 )
 for api_router in API_V1_ROUTERS:
     app.include_router(api_router, dependencies=[Depends(get_current_user)])

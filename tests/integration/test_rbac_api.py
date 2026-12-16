@@ -110,6 +110,7 @@ class World:
         self.admin_id = self.user_id(self.admin)
         self.pam = _headers(provider, "pam")
         self.pam_id = self.user_id(self.pam)
+        self.spare_id = self.user_id(_headers(provider, "spare"))  # tenant member without project role
         self.project = client.post("/api/v1/projects", json={"name": "RBAC"}, headers=self.admin).json()["id"]
         self.grant(self.pam_id, ProjectRole.PROJECT_MANAGER)
         self.pam_file = self.upload(self.pam).json()["id"]
@@ -193,7 +194,7 @@ def _request_kwargs(method: str, path: str, w: World) -> dict[str, Any]:
     if method == "POST" and path.endswith("/chat"):
         return {"json": {"question": "Any cracks?"}}
     if method == "POST" and path.endswith("/members"):
-        return {"json": {"user_id": w.admin_id, "project_role": "viewer"}}
+        return {"json": {"user_id": w.spare_id, "project_role": "viewer"}}
     if method == "PATCH" and path.endswith("/members/{user_id}"):
         return {"json": {"project_role": "project_manager"}}
     if method == "PATCH" and path == "/api/v1/admin/users/{user_id}":
@@ -201,7 +202,7 @@ def _request_kwargs(method: str, path: str, w: World) -> dict[str, Any]:
     if path == "/api/v1/admin/role-mappings" and method == "POST":
         return {"json": {"idp_value": "matrix-group", "tenant_role": "member"}}
     if path == "/api/v1/admin/role-mappings" and method == "DELETE":
-        return {"params": {"idp_value": ADMIN_ROLE + "-unused"}}
+        return {"params": {"idp_value": "matrix-group"}}  # created earlier in the run
     return {}
 
 
@@ -386,3 +387,94 @@ def test_sign_off_hook_enforces_separation_of_duties(
         with pytest.raises(HTTPException) as no_role:
             sign_off(admin, [world.pam_id])
         assert "reviewer role" in no_role.value.detail
+
+
+# --------------------------------------------------------------------------- admin API (step 12)
+
+
+def test_project_managers_manage_project_members(world: World, oidc_provider: FakeOIDCProvider) -> None:
+    client, base = world.client, f"/api/v1/projects/{world.project}/members"
+    inspector, _ = world.subject("inspector")
+    outsider_id = world.user_id({"Authorization": f"Bearer {oidc_provider.token(sub='bea', tid='org-b')}"})
+
+    added = client.post(base, json={"user_id": world.spare_id, "project_role": "reviewer"}, headers=world.pam)
+    assert added.status_code == 201 and added.json()["project_role"] == "reviewer"
+    assert client.post(base, json={"user_id": world.spare_id, "project_role": "viewer"}, headers=world.pam).status_code == 409
+    # A user of another tenant is "not found", not "forbidden" (and cannot be added).
+    assert client.post(base, json={"user_id": outsider_id, "project_role": "viewer"}, headers=world.pam).status_code == 404
+    assert client.post(base, json={"user_id": "not-a-uuid", "project_role": "viewer"}, headers=world.pam).status_code == 404
+    assert client.post(base, json={"user_id": world.spare_id, "project_role": "owner"}, headers=world.pam).status_code == 422
+    assert client.post(base, json={"user_id": world.spare_id, "project_role": "viewer"}, headers=inspector).status_code == 403
+
+    listed = {m["user_id"]: m["project_role"] for m in client.get(base, headers=inspector).json()}
+    assert listed[world.spare_id] == "reviewer" and listed[world.pam_id] == "project_manager"
+    assert client.patch(f"{base}/{world.spare_id}", json={"project_role": "inspector"}, headers=world.pam).json()[
+        "project_role"
+    ] == "inspector"
+    assert client.delete(f"{base}/{world.spare_id}", headers=world.pam).status_code == 204
+    assert client.delete(f"{base}/{world.spare_id}", headers=world.pam).status_code == 404
+
+
+def test_tenant_admins_only_see_their_tenants_users(world: World, oidc_provider: FakeOIDCProvider) -> None:
+    both = {"Authorization": f"Bearer {oidc_provider.token(sub='pam', organization={'org-a': {}, 'org-b': {}})}"}
+    world.client.get("/api/v1/me/access", headers={**both, "X-Tenant": "tenant-b"})  # pam joins tenant-b too
+    b_only_id = world.user_id({"Authorization": f"Bearer {oidc_provider.token(sub='bea', tid='org-b')}"})
+
+    users = world.client.get("/api/v1/admin/users", headers=world.admin).json()
+    ids = {u["user_id"] for u in users}
+    assert {world.admin_id, world.pam_id, world.spare_id} <= ids
+    assert b_only_id not in ids
+    pam = next(u for u in users if u["user_id"] == world.pam_id)
+    assert pam["project_roles"] == [{"project_id": world.project, "project_role": "project_manager"}]
+    assert world.client.get(f"/api/v1/admin/users/{b_only_id}", headers=world.admin).status_code == 404
+    assert world.client.patch(
+        f"/api/v1/admin/users/{b_only_id}", json={"tenant_role": "tenant_admin"}, headers=world.admin
+    ).status_code == 404
+    # tenant-b's admin sees bea and pam, not tenant-a's spare.
+    b_admin = {"Authorization": f"Bearer {oidc_provider.token(sub='boss', tid='org-b', roles=[ADMIN_ROLE])}"}
+    b_ids = {u["user_id"] for u in world.client.get("/api/v1/admin/users", headers=b_admin).json()}
+    assert b_only_id in b_ids and world.pam_id in b_ids and world.spare_id not in b_ids
+
+
+def test_tenant_roles_status_and_last_admin_guard(world: World) -> None:
+    client = world.client
+    users = "/api/v1/admin/users"
+    promoted = client.patch(f"{users}/{world.spare_id}", json={"tenant_role": "auditor"}, headers=world.admin).json()
+    assert (promoted["tenant_role"], promoted["managed_by"]) == ("auditor", "app")
+    spare = _headers(world.provider, "spare")
+    assert client.get("/api/v1/me/access", headers=spare).json()["tenant_role"] == "auditor"
+
+    # The admin is the only active tenant admin: cannot demote, disable or remove themselves.
+    for request in (
+        lambda: client.patch(f"{users}/{world.admin_id}", json={"tenant_role": "member"}, headers=world.admin),
+        lambda: client.patch(f"{users}/{world.admin_id}", json={"status": "disabled"}, headers=world.admin),
+        lambda: client.delete(f"{users}/{world.admin_id}", headers=world.admin),
+    ):
+        response = request()
+        assert response.status_code == 409 and "at least one" in response.text
+
+    assert client.patch(f"{users}/{world.spare_id}", json={"status": "disabled"}, headers=world.admin).status_code == 200
+    assert client.get("/api/v1/projects", headers=spare).status_code == 403
+    assert client.patch(f"{users}/{world.spare_id}", json={"status": "active"}, headers=world.admin).status_code == 200
+    assert client.get("/api/v1/projects", headers=spare).status_code == 200
+    # Non-admins cannot administer the tenant.
+    assert client.get(users, headers=world.pam).status_code == 403
+    assert client.patch(f"{users}/{world.pam_id}", json={"tenant_role": "tenant_admin"}, headers=world.pam).status_code == 403
+
+
+def test_idp_role_mappings_api(world: World) -> None:
+    client, base = world.client, "/api/v1/admin/role-mappings"
+    group = "/keycloak/group/inspectors"  # Keycloak group paths contain slashes
+    created = client.post(
+        base, json={"idp_value": group, "tenant_role": "auditor", "can_create_projects": False}, headers=world.admin
+    )
+    assert created.status_code == 200 and created.json()["created_by"] == world.admin_id
+    assert group in {m["idp_value"] for m in client.get(base, headers=world.admin).json()}
+    grouped = {"Authorization": f"Bearer {world.provider.token(sub='gus', tid='org-a', groups=[group])}"}
+    assert client.get("/api/v1/me/access", headers=grouped).json()["tenant_role"] == "auditor"
+
+    assert client.delete(base, params={"idp_value": group}, headers=world.admin).status_code == 204
+    assert client.delete(base, params={"idp_value": group}, headers=world.admin).status_code == 404
+    assert client.get("/api/v1/me/access", headers=grouped).json()["tenant_role"] == "member"
+    assert client.post(base, json={"idp_value": "x", "tenant_role": "root"}, headers=world.admin).status_code == 422
+    assert client.get(base, headers=world.pam).status_code == 403
