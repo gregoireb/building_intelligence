@@ -32,7 +32,8 @@ Browser (SPA)                         Identity provider                Backend (
   - Missing or invalid token → `401` with a `WWW-Authenticate: Bearer` header.
     Provider unreachable → `503`.
   - `GET /health` stays open.
-- `GET /api/v1/me` returns the current user.
+- `GET /api/v1/me` returns the current user (from the token; no database lookup).
+- Project routes then resolve the **tenant** of the request (see [Tenants](#tenants)).
 
 ### `CurrentUser`
 
@@ -43,12 +44,14 @@ Browser (SPA)                         Identity provider                Backend (
 | `name`, `preferred_username` | `name`, `preferred_username` |
 | `roles` | `OIDC_ROLES_CLAIM` if set; otherwise the union of `roles` (Entra ID app roles), `realm_access.roles` and `resource_access.<OIDC_CLIENT_ID>.roles` (Keycloak) |
 | `groups` | `OIDC_GROUPS_CLAIM` (default `groups`) |
-| `tenant_id` | `OIDC_TENANT_CLAIM` if set; otherwise the first of `tid`, `tenant_id`, `tenant`, `org_id`, `organization`. A Keycloak organization map or a one-item list resolves to its single entry. |
+| `tenant_ids` | Every tenant asserted by `OIDC_TENANT_CLAIM` if set; otherwise by the first present of `tid`, `tenant_id`, `tenant`, `org_id`, `organization`. A string, a list, or a Keycloak organization map (its keys). |
+| `tenant_id` | The single entry of `tenant_ids`, `null` when the token asserts zero or several tenants. |
 | `issuer` | `iss` |
 
 The raw validated claims are also available server-side as `CurrentUser.claims` (never serialized
-in API responses). Authorization (RBAC) and tenant isolation are **not** enforced yet: they will be
-built on these fields.
+in API responses). Tenant isolation is enforced (below); authorization within a tenant (RBAC,
+[ADR 0002](adr/0002-role-based-access-control.md)) is not yet: every user of a tenant can do
+everything in it.
 
 Use it in a route:
 
@@ -59,6 +62,37 @@ from backend.api.dependencies import CurrentUserDep
 def handler(user: CurrentUserDep) -> ...:
     ...
 ```
+
+## Tenants
+
+`get_tenant_context` (`backend/api/dependencies.py`, `backend/core/tenant_resolution.py`) runs on
+every project route:
+
+1. The candidates are the **active** tenants mapped in `tenant_identities` to
+   `(token iss, one of tenant_ids)`. The issuer is part of the key: the same organization id from
+   another identity provider maps to nothing.
+2. `X-Tenant: <slug>` (optional) selects one of the candidates. It can only narrow the choice
+   the token already allows; naming any other tenant is `403`.
+3. No candidate (unknown or unmapped organization, no tenant claim, suspended tenant) → `403`.
+   Several candidates and no header → `400` with
+   `{"error": "tenant_selection_required", "tenants": ["<slug>", ...]}`.
+4. The user is provisioned just in time in `users` / `user_identities` (keyed by `iss` + `sub`;
+   email and display name refreshed at most every 5 minutes) and its id recorded on the rows it
+   creates.
+
+The request's database work then runs in `tenant_tx`, where row-level security only shows the
+tenant's rows ([database.md](database.md#tenancy)). An object of another tenant is therefore
+`404`, exactly like a missing one.
+
+Onboarding a customer: create the tenant and map the IdP tenant / organization id to it with
+`python -m backend.tenants` ([database.md](database.md#onboarding-tenants)). For Entra ID the
+external id is the directory `tid`; for Keycloak the organization alias (or id) emitted in the
+`organization` claim.
+
+**Development mode** (`AUTH_ENABLED=false`, only accepted with `ENVIRONMENT=dev` or `test`; the
+API refuses requests with `503` otherwise): every request runs as the dev user in the tenant
+`AUTH_DEV_TENANT` (default `default`, created by the migrations) with roles `AUTH_DEV_ROLES` (used
+by RBAC later). `X-Tenant` may only repeat that slug. The frontend needs no change in this mode.
 
 ## Settings
 
@@ -77,6 +111,8 @@ Backend (`backend/core/config.py`, set in `.env`):
 | `OIDC_LEEWAY_SECONDS` | `30` | Clock skew tolerance for `exp` / `nbf` / `iat` |
 | `OIDC_ROLES_CLAIM`, `OIDC_GROUPS_CLAIM`, `OIDC_TENANT_CLAIM` | see above | Dotted claim paths |
 | `AUTH_DEV_USER_SUB`, `AUTH_DEV_USER_EMAIL`, `AUTH_DEV_USER_NAME` | `dev-user`, ... | Identity used when auth is disabled |
+| `AUTH_DEV_TENANT` | `default` | Tenant slug used when auth is disabled |
+| `AUTH_DEV_ROLES` | `tenant_admin` | Roles of the dev user (comma-separated; for RBAC) |
 
 Frontend (Vite, build time; read from the repository-root `.env` or passed as Docker build args):
 

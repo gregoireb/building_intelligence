@@ -37,7 +37,10 @@ def find_security_problems(config: Settings) -> list[str]:
     """Return human-readable problems with the security-relevant settings (no secret values)."""
     problems: list[str] = []
     if not config.AUTH_ENABLED:
-        problems.append("AUTH_ENABLED must be true (every request would run as the dev user).")
+        problems.append(
+            "AUTH_ENABLED must be true (development mode: every request would run as the dev user "
+            f"in tenant '{config.AUTH_DEV_TENANT}'; only allowed with ENVIRONMENT=dev or test)."
+        )
 
     password = _database_password(config.DATABASE_URL)
     if password.lower() in WEAK_PASSWORDS or len(password) < MIN_DB_PASSWORD_LENGTH:

@@ -9,6 +9,13 @@ test database with `backend/db/roles.sql`, run the migrations as the owner and p
 `settings.DATABASE_URL` to the app role, as in production. Tests needing a database are
 skipped when no server is reachable.
 
+Outside those fixtures `settings.DATABASE_URL` points to an unreachable address, so no test can
+touch the developer's real database by accident, and `settings.STORAGE_ROOT` is a per-test
+temporary directory.
+
+Row-level security is on: helpers must run inside `tenant_tx`, or use `tenant_connection`
+(a connection with the `default` tenant set for the whole session, test-only convenience).
+
 Start one locally with:  docker compose up -d db
 """
 
@@ -21,6 +28,7 @@ import uuid
 import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -33,6 +41,10 @@ from backend.db.roles import RoleCredentials, provision_roles
 
 # A small model keeps the test suite fast; production defaults to BAAI/bge-m3.
 TEST_EMBEDDING_MODEL = os.getenv("TEST_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+# Captured before the session fixture replaces it: fallback server for TEST_DATABASE_URL.
+_CONFIGURED_DATABASE_URL = settings.DATABASE_URL
+# Any connection attempt outside the database fixtures fails fast (connection refused).
+UNREACHABLE_DATABASE_URL = "postgresql://bi_no_test_database:unused@127.0.0.1:9/no_database_fixture"
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -61,6 +73,9 @@ def _test_settings() -> Iterator[None]:
         "DB_ALLOW_PRIVILEGED_RUNTIME_ROLE": settings.DB_ALLOW_PRIVILEGED_RUNTIME_ROLE,
         "ENVIRONMENT": settings.ENVIRONMENT,
         "RATE_LIMIT_ENABLED": settings.RATE_LIMIT_ENABLED,
+        "DATABASE_URL": settings.DATABASE_URL,
+        "DATABASE_MIGRATION_URL": settings.DATABASE_MIGRATION_URL,
+        "AUTH_DEV_TENANT": settings.AUTH_DEV_TENANT,
     }
     settings.EMBEDDING_MODEL = TEST_EMBEDDING_MODEL
     settings.LLM_PROVIDER = "mistral"
@@ -74,6 +89,10 @@ def _test_settings() -> Iterator[None]:
     settings.ENVIRONMENT = "test"
     # Rate-limit tests enable it explicitly.
     settings.RATE_LIMIT_ENABLED = False
+    # Database fixtures point these to a throw-away database; nothing else may connect.
+    settings.DATABASE_URL = UNREACHABLE_DATABASE_URL
+    settings.DATABASE_MIGRATION_URL = UNREACHABLE_DATABASE_URL
+    settings.AUTH_DEV_TENANT = "default"
     load_model.cache_clear()
     get_chat_model.cache_clear()
     try:
@@ -90,8 +109,16 @@ def _admin_conninfo() -> str:
     if not base:
         from dotenv import dotenv_values
 
-        base = dotenv_values(REPO_ROOT / ".env").get("TEST_DATABASE_URL") or settings.DATABASE_URL
+        base = dotenv_values(REPO_ROOT / ".env").get("TEST_DATABASE_URL") or _CONFIGURED_DATABASE_URL
     return make_conninfo(base, dbname="postgres")
+
+
+@pytest.fixture(autouse=True)
+def _isolated_storage_root(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Stored files go to a per-test temporary directory, never to the repository's data/."""
+    root = tmp_path_factory.mktemp("storage")
+    monkeypatch.setattr(settings, "STORAGE_ROOT", root)
+    return root
 
 
 @dataclass(frozen=True)
@@ -192,6 +219,33 @@ def connection(database_url: str) -> Iterator[psycopg.Connection]:
         conn.close()
 
 
+@pytest.fixture()
+def default_tenant(database_url: str):
+    """TenantContext of the `default` tenant created by migration core/0003."""
+    from backend.db.database import get_connection
+    from backend.db.tenancy import DEFAULT_TENANT_SLUG, tenant_context_for_slug
+
+    with get_connection(database_url) as conn:
+        return tenant_context_for_slug(conn, DEFAULT_TENANT_SLUG)
+
+
+@pytest.fixture()
+def tenant_connection(database_url: str, default_tenant) -> Iterator[psycopg.Connection]:  # noqa: ANN001
+    """App-role connection with `app.tenant_id` = the default tenant for the whole session.
+
+    Test-only shortcut for seeding and reading data with the database helpers. Production code
+    never sets the tenant at session level: it uses short `tenant_tx` transactions.
+    """
+    from backend.db.database import get_connection
+
+    conn = get_connection(database_url)
+    conn.execute("SELECT set_config('app.tenant_id', %s, false)", (str(default_tenant.tenant_id),))
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
 TEST_OIDC_ISSUER = "https://idp.test/realms/building"
 TEST_OIDC_AUDIENCE = "building-intelligence-api"
 TEST_OIDC_JWKS_URL = "https://idp.test/realms/building/protocol/openid-connect/certs"
@@ -263,3 +317,28 @@ def oidc_provider(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeOIDCProvider]
         yield provider
     finally:
         clear_token_validator_cache()
+
+
+@dataclass(frozen=True)
+class SeededTenants:
+    """Two tenants created with the owner role, mapped to the fake issuer's `tid` claims."""
+
+    a: object  # TenantContext of tenant-a, external id "org-a"
+    b: object  # TenantContext of tenant-b, external id "org-b"
+
+
+@pytest.fixture()
+def two_tenants(empty_database: ThrowAwayDatabase, database_url: str) -> SeededTenants:
+    """Create `tenant-a` (org-a) and `tenant-b` (org-b) for TEST_OIDC_ISSUER as the owner role."""
+    from backend.db.database import get_connection
+    from backend.db.tenancy import add_tenant_identity, create_tenant, tenant_context_for_slug
+
+    with get_connection(empty_database.owner_url) as owner:
+        for slug in ("tenant-a", "tenant-b"):
+            create_tenant(owner, slug, slug.replace("-", " ").title())
+            add_tenant_identity(owner, slug, TEST_OIDC_ISSUER, slug.replace("tenant-", "org-"))
+    with get_connection(database_url) as conn:
+        return SeededTenants(
+            a=tenant_context_for_slug(conn, "tenant-a"),
+            b=tenant_context_for_slug(conn, "tenant-b"),
+        )

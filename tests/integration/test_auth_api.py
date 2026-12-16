@@ -75,6 +75,7 @@ def test_me_returns_token_user(client: TestClient, oidc_provider: FakeOIDCProvid
         "roles": ["inspector"],
         "groups": ["team-a"],
         "tenant_id": "tenant-1",
+        "tenant_ids": ["tenant-1"],
         "issuer": TEST_OIDC_ISSUER,
     }
 
@@ -84,3 +85,4 @@ def test_me_returns_dev_user_when_auth_disabled(client: TestClient) -> None:
 
     assert response.status_code == 200
     assert response.json()["sub"] == settings.AUTH_DEV_USER_SUB
+    assert response.json()["roles"] == settings.AUTH_DEV_ROLES

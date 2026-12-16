@@ -16,7 +16,7 @@ embeddings derived from them, chat histories, LLM provider API keys, database cr
 | Actor | Can reach | Main concerns |
 |-------|-----------|---------------|
 | Anonymous internet client | `/health`, the SPA, any `/api/v1` route (401 without a token) | Credential stuffing is out of scope (the IdP handles login); DoS through large bodies or expensive chat calls; probing for stack traces. |
-| Authenticated user | Every `/api/v1` route | Uploading malicious files (path traversal, polyglots, oversized files); burning LLM budget; **reading other projects/tenants** (no tenancy or RBAC yet, see below). |
+| Authenticated user | Every `/api/v1` route | Uploading malicious files (path traversal, polyglots, oversized files); burning LLM budget; reading other tenants' data (prevented by tenancy + RLS); any action inside their own tenant (no RBAC yet). |
 | Malicious document content | The LLM agent through retrieved chunks | Prompt injection steering agent tools (owned by the tenancy work, ADR 0001). |
 | Browser-side attacker (XSS, clickjacking, malicious site) | The SPA and the API from another origin | Token theft from `sessionStorage`, framing, cross-origin calls. |
 
@@ -28,7 +28,7 @@ OWASP API Security Top 10 (2023) status:
 
 | Risk | Status |
 |------|--------|
-| API1 Broken object level authorization | **Open.** Any authenticated user can read/delete any project. Planned: tenancy + RLS (ADR 0001), project roles (ADR 0002). |
+| API1 Broken object level authorization | **Across tenants: mitigated** (tenant resolved from the token, PostgreSQL RLS forced on every tenant table, tenant-scoped storage, cross-tenant API test suite; see [Tenant isolation](#tenant-isolation)). **Within a tenant: open**: any user of a tenant can read/delete any of its projects until project roles (ADR 0002). |
 | API2 Broken authentication | OIDC JWT validation (signature, `iss`, `aud`, `exp`); startup guard refuses `AUTH_ENABLED=false` in staging/prod. |
 | API3 Broken object property level authorization | Response models are explicit Pydantic schemas; raw token claims are never serialised. |
 | API4 Unrestricted resource consumption | Body size caps, upload size cap, chat timeout, input length limits, per-user rate limits on chat and uploads. List endpoints are not paginated yet. |
@@ -98,14 +98,41 @@ is rejected at settings load in every environment. Only `GET, POST, DELETE, OPTI
 - **Size cap** `MAX_UPLOAD_SIZE_MB` enforced twice: by the middleware on the raw body, and while
   copying the file (`413`).
 - **Streaming**: the file is copied in `UPLOAD_CHUNK_SIZE_BYTES` chunks to a temporary
-  `.upload-<uuid>.part` file in the project directory, then atomically renamed; it is never held
-  in memory, and nothing is left on disk after a rejection.
+  `.upload-<uuid>.part` file in the project directory, then atomically renamed once its database
+  row exists; it is never held in memory, and nothing is left on disk after a rejection.
 - **Filename sanitisation**: only the last path segment is kept (`/` and `\` separators), control
   characters are removed, characters outside letters/digits/`._-() ` become `_`, leading dots are
-  stripped (no hidden files, no `..`), length is capped (`MAX_FILENAME_LENGTH`). An existing name
-  gets a `-1`, `-2`... suffix instead of being overwritten.
-- **Path confinement**: every storage path is resolved and must be a direct child of
-  `data/projects/<numeric id>/files/`; project ids must be numeric.
+  stripped (no hidden files, no `..`), length is capped (`MAX_FILENAME_LENGTH`). The stored name
+  is `<file id>_<name>`, so two uploads never collide and nothing is overwritten (the final
+  rename refuses an existing target).
+- **Path confinement**: see [Tenant isolation](#tenant-isolation).
+
+### Tenant isolation
+
+[ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md); details in
+[database.md](database.md#tenancy) and [authentication.md](authentication.md#tenants).
+
+- **Tenant from the token**: issuer + tenant claim mapped in `tenant_identities`; `X-Tenant` can
+  only choose among tenants the token asserts; unknown or suspended tenant → `403`. Dev mode is
+  refused outside `ENVIRONMENT=dev`/`test`.
+- **Database**: every tenant-owned table has `FORCE ROW LEVEL SECURITY` with a `USING` + `WITH
+  CHECK` policy on `app.tenant_id`, set transaction-locally by `tenant_tx`. Without a tenant,
+  queries return nothing and writes fail. The runtime role is `NOSUPERUSER NOBYPASSRLS`, owns no
+  table and cannot write the tenant registry (startup guard). Composite foreign keys keep children
+  attached to a parent of the same tenant.
+- **Agent tools** are built per request with the server-side `TenantContext` and project id and run
+  in read-only tenant transactions: a prompt-injected question cannot reach another tenant even if
+  it names its project id.
+- **Files**: `<STORAGE_ROOT>/tenants/<tenant uuid>/projects/<project id>/files/<file id>_<name>`.
+  Keys are validated (tenant prefix, no `.`/`..`/empty segments, no backslash or NUL), resolved
+  (symlinks included) and must stay inside the tenant's directory; tenant ids must be UUIDs and
+  project ids numeric. A `CHECK` constraint binds `files.storage_key` to the row's tenant and project.
+- **Tests**: `tests/integration/test_row_level_security.py` (catalog: every table except the
+  shared allow-list has forced RLS with both clauses; fail-closed; cross-tenant INSERT/UPDATE
+  rejected), `tests/integration/test_tenant_isolation_api.py` (every project route enumerated
+  from `app.routes`, called by tenant A with tenant B's ids → `404`, a canary string never
+  appears, B's data intact; agent tools and the grounded fallback with B's project id),
+  `tests/integration/test_tenant_resolution.py`, `tests/integration/test_vector_search_recall.py`.
 
 ### Rate limiting (`backend/core/rate_limit.py`, `backend/api/dependencies.py`)
 
@@ -171,7 +198,7 @@ as blobs, never through plain links.
 
 | Item | Reference |
 |------|-----------|
-| Tenant isolation: `tenant_id` on every row, PostgreSQL Row-Level Security, non-superuser runtime role, tenant-scoped agent tools and vector search | [ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md) |
+| Hardening of tenant isolation: RLS (or `SECURITY DEFINER` lookups) on the tenant registry, break-glass `bi_ops` role | [ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md) |
 | Role-based access control (tenant and project roles, permission matrix, separation of duties) | [ADR 0002](adr/0002-role-based-access-control.md) |
 | Audit log of security-relevant actions (uploads, deletions, exports, role changes) | ADR 0002 |
 | Per-module enablement so disabled features are unreachable | [ADR 0003](adr/0003-module-registry.md) |

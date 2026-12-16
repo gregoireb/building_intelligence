@@ -6,18 +6,29 @@
    BYPASSRLS (directly or through a role it belongs to), or own application tables, because
    row-level security does not apply to such roles.
 3. The runtime role must be able to read and write every application table.
+   It must only *read* the tenant registry (`tenants`, `tenant_identities`).
 4. Every migration on disk is applied unchanged (`backend.db.migrate.verify_migrations`).
 5. The stored embedding dimension matches `EMBEDDING_MODEL`.
+6. Development mode (AUTH_ENABLED=false): the AUTH_DEV_TENANT tenant exists (created with the
+   owner role when DB_MIGRATE_ON_STARTUP=apply).
 """
 
 from __future__ import annotations
 
 import logging
 
+import psycopg
+
 from backend.core.config import settings
-from backend.core.paths import PROJECT_FILES_DIR
 from backend.db import migrate
-from backend.db.database import TABLE_NAMES, Connection, check_embedding_dimension, get_connection
+from backend.db.database import (
+    READ_ONLY_TABLE_NAMES,
+    TABLE_NAMES,
+    Connection,
+    check_embedding_dimension,
+    get_connection,
+)
+from backend.db.tenancy import create_tenant, get_tenant_by_slug
 
 logger = logging.getLogger(__name__)
 
@@ -85,14 +96,19 @@ def check_runtime_role(conn: Connection) -> None:
 
 
 def check_table_privileges(conn: Connection) -> None:
-    """Fail fast when the runtime role lacks DML on an application table."""
+    """Fail fast when the runtime role lacks DML on an application table, or can write the
+    read-only tenant registry."""
+    writable = [name for name in TABLE_NAMES if name not in READ_ONLY_TABLE_NAMES]
     rows = conn.execute(
         """
         SELECT t AS name FROM unnest(%s::text[]) AS t
         WHERE to_regclass(t) IS NULL
            OR NOT has_table_privilege(current_user, to_regclass(t), 'SELECT, INSERT, UPDATE, DELETE')
+        UNION ALL
+        SELECT t FROM unnest(%s::text[]) AS t
+        WHERE to_regclass(t) IS NULL OR NOT has_table_privilege(current_user, to_regclass(t), 'SELECT')
         """,
-        (list(TABLE_NAMES),),
+        (writable, list(READ_ONLY_TABLE_NAMES)),
     ).fetchall()
     if rows:
         names = ", ".join(row["name"] for row in rows)
@@ -101,11 +117,51 @@ def check_table_privileges(conn: Connection) -> None:
             "(python -m backend.db.roles, see docs/database.md)."
         )
         raise RuntimeError(msg)
+    writes = conn.execute(
+        """
+        SELECT t AS name FROM unnest(%s::text[]) AS t
+        WHERE has_table_privilege(current_user, to_regclass(t), 'INSERT, UPDATE, DELETE, TRUNCATE')
+        """,
+        (list(READ_ONLY_TABLE_NAMES),),
+    ).fetchall()
+    if writes and not settings.DB_ALLOW_PRIVILEGED_RUNTIME_ROLE:
+        names = ", ".join(row["name"] for row in writes)
+        msg = (
+            f"DATABASE_URL role can write the tenant registry ({names}); it must be read-only for "
+            "the app role. Re-run python -m backend.db.roles (see docs/database.md)."
+        )
+        raise UnsafeDatabaseRoleError(msg)
+
+
+def ensure_dev_tenant() -> None:
+    """In development mode, make sure the AUTH_DEV_TENANT tenant exists.
+
+    The runtime role cannot create tenants: with DB_MIGRATE_ON_STARTUP=apply the owner role
+    (DATABASE_MIGRATION_URL) creates it, otherwise startup fails with the command to run.
+    """
+    if settings.AUTH_ENABLED:
+        return
+    slug = settings.AUTH_DEV_TENANT
+    with get_connection() as conn:
+        if get_tenant_by_slug(conn, slug) is not None:
+            return
+    if settings.DB_MIGRATE_ON_STARTUP != "apply":
+        msg = (
+            f"AUTH_DEV_TENANT '{slug}' does not exist. Create it with "
+            f"`python -m backend.tenants create {slug} --name ...` or use the 'default' tenant."
+        )
+        raise RuntimeError(msg)
+    with get_connection(settings.migration_database_url) as owner_conn:
+        try:
+            create_tenant(owner_conn, slug, f"Development tenant {slug}")
+            logger.info("Created development tenant '%s'.", slug)
+        except psycopg.errors.UniqueViolation:  # created concurrently by another replica
+            pass
 
 
 def prepare_database() -> None:
     """Apply (dev) or verify migrations, then check the runtime connection is usable and safe."""
-    PROJECT_FILES_DIR.mkdir(parents=True, exist_ok=True)
+    (settings.STORAGE_ROOT / "tenants").mkdir(parents=True, exist_ok=True)
 
     if settings.DB_MIGRATE_ON_STARTUP == "apply":
         applied = migrate.upgrade(settings.migration_database_url)
@@ -120,3 +176,4 @@ def prepare_database() -> None:
         check_embedding_dimension(conn)
     finally:
         conn.close()
+    ensure_dev_tenant()

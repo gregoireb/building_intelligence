@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from pathlib import Path
+import uuid
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.api.dependencies import get_request_connection, get_tenant_context
 from backend.api.middleware import API_CSP, SecurityMiddleware
 from backend.core.config import settings
 from backend.core.rate_limit import reset_limiters
 from backend.core.startup_checks import InsecureConfigurationError
+from backend.db.tenancy import TenantContext
 from backend.main import app
 from tests.conftest import FakeOIDCProvider
 
@@ -22,9 +24,16 @@ PDF_BYTES = b"%PDF-1.4\n% test\n"
 
 
 @pytest.fixture()
-def client() -> TestClient:
-    # No lifespan: these tests stop before the database.
-    return TestClient(app)
+def client():
+    # No lifespan and no database: these tests stop before any query. The tenant dependencies
+    # (resolved before body/path validation) are replaced so the requests never connect.
+    app.dependency_overrides[get_request_connection] = lambda: None
+    app.dependency_overrides[get_tenant_context] = lambda: TenantContext(tenant_id=uuid.uuid4(), slug="no-db")
+    try:
+        yield TestClient(app)
+    finally:
+        app.dependency_overrides.pop(get_request_connection, None)
+        app.dependency_overrides.pop(get_tenant_context, None)
 
 
 @pytest.fixture()
@@ -265,19 +274,17 @@ def test_chat_question_length_is_bounded(client: TestClient) -> None:
 
 
 @pytest.fixture()
-def upload_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, database_url: str):
-    files_root = tmp_path / "projects"
-    files_root.mkdir()
-    monkeypatch.setattr("backend.core.storage.PROJECT_FILES_DIR", files_root)
-    monkeypatch.setattr("backend.db.bootstrap.PROJECT_FILES_DIR", files_root)
-
+def upload_client(monkeypatch: pytest.MonkeyPatch, database_url: str, default_tenant):  # noqa: ANN001
     async def _no_ingestion(*_args, **_kwargs) -> None:
         return None
 
     monkeypatch.setattr("backend.api.routes.files._run_ingestion_task", _no_ingestion)
     with TestClient(app) as test_client:
-        project = test_client.post("/api/v1/projects", json={"name": "Upload security"}).json()
-        yield test_client, int(project["id"]), files_root
+        project_id = int(test_client.post("/api/v1/projects", json={"name": "Upload security"}).json()["id"])
+        files_dir = (
+            settings.STORAGE_ROOT / "tenants" / str(default_tenant.tenant_id) / "projects" / str(project_id) / "files"
+        )
+        yield test_client, project_id, files_dir
 
 
 def _upload(test_client: TestClient, project_id: int, filename: str, content: bytes):
@@ -288,24 +295,27 @@ def _upload(test_client: TestClient, project_id: int, filename: str, content: by
 
 
 def test_upload_sanitizes_traversal_and_stays_in_project_dir(upload_client) -> None:
-    test_client, project_id, files_root = upload_client
+    test_client, project_id, files_dir = upload_client
 
     response = _upload(test_client, project_id, "../../../../etc/cron.d/evil.pdf", PDF_BYTES)
 
     assert response.status_code == 201
     assert response.json()["filename"] == "evil.pdf"
-    stored = list((files_root / str(project_id) / "files").iterdir())
-    assert [path.name for path in stored] == ["evil.pdf"]
-    assert not (files_root.parent / "etc").exists()
+    stored = list(files_dir.iterdir())
+    assert [path.name for path in stored] == [f"{response.json()['id']}_evil.pdf"]
+    assert not (settings.STORAGE_ROOT / "etc").exists()
 
 
 def test_upload_duplicate_names_do_not_overwrite(upload_client) -> None:
-    test_client, project_id, _ = upload_client
+    test_client, project_id, files_dir = upload_client
 
     first = _upload(test_client, project_id, "report.pdf", PDF_BYTES)
-    second = _upload(test_client, project_id, "report.pdf", PDF_BYTES)
+    second = _upload(test_client, project_id, "report.pdf", PDF_BYTES + b"v2")
 
-    assert (first.json()["filename"], second.json()["filename"]) == ("report.pdf", "report-1.pdf")
+    assert (first.json()["filename"], second.json()["filename"]) == ("report.pdf", "report.pdf")
+    assert first.json()["id"] != second.json()["id"]
+    assert (files_dir / f"{first.json()['id']}_report.pdf").read_bytes() == PDF_BYTES
+    assert (files_dir / f"{second.json()['id']}_report.pdf").read_bytes() == PDF_BYTES + b"v2"
 
 
 @pytest.mark.parametrize(
@@ -319,13 +329,12 @@ def test_upload_duplicate_names_do_not_overwrite(upload_client) -> None:
     ],
 )
 def test_upload_rejects_bad_files(upload_client, filename: str, content: bytes, status: int) -> None:
-    test_client, project_id, files_root = upload_client
+    test_client, project_id, files_dir = upload_client
 
     response = _upload(test_client, project_id, filename, content)
 
     assert response.status_code == status
     assert test_client.get(f"/api/v1/projects/{project_id}/files").json() == []
-    files_dir = files_root / str(project_id) / "files"
     assert not files_dir.exists() or list(files_dir.iterdir()) == []
 
 

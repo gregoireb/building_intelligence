@@ -26,6 +26,7 @@ DECLARE
     app_role       text := current_setting('bi.app_role');
     app_password   text := current_setting('bi.app_password');
     role_name      text;
+    read_only_tbl  text;
     obj            record;
 BEGIN
     IF coalesce(owner_role, '') = '' OR coalesce(app_role, '') = '' THEN
@@ -113,9 +114,12 @@ BEGIN
         'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO %I',
         owner_role, app_role);
 
-    -- The migration history is read-only for the runtime role.
-    IF to_regclass('public.schema_migrations') IS NOT NULL THEN
-        EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.schema_migrations FROM %I', app_role);
-    END IF;
+    -- The migration history and the tenant registry (managed with `python -m backend.tenants`
+    -- as the owner) are read-only for the runtime role.
+    FOREACH read_only_tbl IN ARRAY ARRAY['schema_migrations', 'tenants', 'tenant_identities'] LOOP
+        IF to_regclass('public.' || read_only_tbl) IS NOT NULL THEN
+            EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.%I FROM %I', read_only_tbl, app_role);
+        END IF;
+    END LOOP;
 END
 $roles$;

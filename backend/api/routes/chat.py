@@ -9,7 +9,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
-from backend.api.dependencies import chat_rate_limit
+from backend.api.dependencies import RequestConnection, TenantDep, chat_rate_limit
 
 from backend.api.schemas import (
     AIProvenance,
@@ -23,6 +23,7 @@ from backend.api.schemas import (
 from backend.core.config import settings
 from backend.core.provenance import build_ai_provenance, build_export_metadata, legacy_ai_provenance
 from backend.db.database import (
+    Connection,
     create_chat_message,
     get_db_connection,
     get_project,
@@ -30,6 +31,7 @@ from backend.db.database import (
     json_value,
     list_chat_messages,
 )
+from backend.db.tenancy import TenantContext, tenant_tx
 from backend.rag.chain import run_chat_graph
 
 router = APIRouter(prefix="/api/v1/projects/{project_id}/chat", tags=["chat"])
@@ -61,39 +63,50 @@ def _to_source_chunk(item: dict[str, Any]) -> SourceChunk:
     )
 
 
-def _run_chat_graph_with_dedicated_connection(project_id: int, question: str) -> dict[str, Any]:
-    """Run the chat graph with a thread-local DB connection."""
+def _run_chat_graph_with_dedicated_connection(
+    tenant: TenantContext, project_id: int, question: str
+) -> dict[str, Any]:
+    """Run the chat graph with a thread-local DB connection (tools open their own tenant_tx)."""
     conn = get_db_connection()
     try:
-        return run_chat_graph(conn=conn, project_id=project_id, question=question)
+        return run_chat_graph(conn=conn, project_id=project_id, question=question, tenant=tenant)
     finally:
         conn.close()
 
 
-@router.post("", response_model=ChatResponse, dependencies=[Depends(chat_rate_limit)])
-async def ask_project_chat(project_id: int, payload: ChatRequest) -> ChatResponse:
-    """Run RAG chat for one project and persist user/assistant messages."""
-    conn = get_db_connection()
-    try:
-        if get_project(conn, project_id) is None:
-            raise HTTPException(status_code=404, detail="Project not found.")
+def _require_project(conn: Connection, project_id: int) -> None:
+    if get_project(conn, project_id) is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
 
+
+@router.post("", response_model=ChatResponse, dependencies=[Depends(chat_rate_limit)])
+async def ask_project_chat(
+    project_id: int, payload: ChatRequest, conn: RequestConnection, tenant: TenantDep
+) -> ChatResponse:
+    """Run RAG chat for one project and persist user/assistant messages.
+
+    Two short tenant transactions (question, answer) around the agent run: no transaction is
+    open while the LLM works.
+    """
+    with tenant_tx(conn, tenant):
+        _require_project(conn, project_id)
         create_chat_message(conn, project_id=project_id, role="user", content=payload.question, sources=[])
-        try:
-            result = await asyncio.wait_for(
-                asyncio.to_thread(_run_chat_graph_with_dedicated_connection, project_id, payload.question),
-                timeout=settings.CHAT_TIMEOUT_SECONDS,
-            )
-        except TimeoutError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                detail="The assistant took too long to answer. Please retry.",
-            ) from exc
-        answer = str(result.get("response") or "")
-        raw_sources = result.get("sources", [])
-        sources = [_to_source_chunk(item) for item in raw_sources if isinstance(item, dict)]
-        generated_at = datetime.now(tz=timezone.utc)
-        provenance = build_ai_provenance(generated_at)
+    try:
+        result = await asyncio.wait_for(
+            asyncio.to_thread(_run_chat_graph_with_dedicated_connection, tenant, project_id, payload.question),
+            timeout=settings.CHAT_TIMEOUT_SECONDS,
+        )
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="The assistant took too long to answer. Please retry.",
+        ) from exc
+    answer = str(result.get("response") or "")
+    raw_sources = result.get("sources", [])
+    sources = [_to_source_chunk(item) for item in raw_sources if isinstance(item, dict)]
+    generated_at = datetime.now(tz=timezone.utc)
+    provenance = build_ai_provenance(generated_at)
+    with tenant_tx(conn, tenant):
         create_chat_message(
             conn,
             project_id=project_id,
@@ -102,39 +115,31 @@ async def ask_project_chat(project_id: int, payload: ChatRequest) -> ChatRespons
             sources=[source.model_dump() for source in sources],
             provenance=provenance,
         )
-        return ChatResponse(
-            answer=answer,
-            sources=sources,
-            route_used=_public_route_name(result.get("route")),
-            created_at=generated_at,
-            provenance=AIProvenance.model_validate(provenance),
-        )
-    finally:
-        conn.close()
+    return ChatResponse(
+        answer=answer,
+        sources=sources,
+        route_used=_public_route_name(result.get("route")),
+        created_at=generated_at,
+        provenance=AIProvenance.model_validate(provenance),
+    )
 
 
 @router.get("", response_model=list[ChatMessage])
-def get_chat_history(project_id: int) -> list[ChatMessage]:
+def get_chat_history(project_id: int, conn: RequestConnection, tenant: TenantDep) -> list[ChatMessage]:
     """Return full chat history for one project in chronological order."""
-    conn = get_db_connection()
-    try:
-        if get_project(conn, project_id) is None:
-            raise HTTPException(status_code=404, detail="Project not found.")
+    with tenant_tx(conn, tenant):
+        _require_project(conn, project_id)
         return _load_history(conn, project_id)
-    finally:
-        conn.close()
 
 
 @router.get("/export", response_model=ChatExport)
-def export_chat_history(project_id: int, response: Response) -> ChatExport:
+def export_chat_history(
+    project_id: int, response: Response, conn: RequestConnection, tenant: TenantDep
+) -> ChatExport:
     """Download the project conversation as JSON, marked as containing AI-generated content."""
-    conn = get_db_connection()
-    try:
-        if get_project(conn, project_id) is None:
-            raise HTTPException(status_code=404, detail="Project not found.")
+    with tenant_tx(conn, tenant):
+        _require_project(conn, project_id)
         messages = _load_history(conn, project_id)
-    finally:
-        conn.close()
     response.headers["Content-Disposition"] = f'attachment; filename="project-{project_id}-chat.json"'
     return ChatExport(
         export_metadata=ChatExportMetadata.model_validate(build_export_metadata()),
@@ -153,7 +158,7 @@ def _row_provenance(row: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _load_history(conn: Any, project_id: int) -> list[ChatMessage]:
+def _load_history(conn: Connection, project_id: int) -> list[ChatMessage]:
     """Read persisted chat messages for one project as API models, oldest first."""
     history: list[ChatMessage] = []
     for row in list_chat_messages(conn, project_id):
@@ -175,12 +180,8 @@ def _load_history(conn: Any, project_id: int) -> list[ChatMessage]:
 
 
 @router.delete("", status_code=status.HTTP_204_NO_CONTENT)
-def clear_chat_history(project_id: int) -> None:
+def clear_chat_history(project_id: int, conn: RequestConnection, tenant: TenantDep) -> None:
     """Delete all persisted chat messages for one project."""
-    conn = get_db_connection()
-    try:
-        if get_project(conn, project_id) is None:
-            raise HTTPException(status_code=404, detail="Project not found.")
+    with tenant_tx(conn, tenant):
+        _require_project(conn, project_id)
         conn.execute("DELETE FROM chat_messages WHERE project_id = %s", (project_id,))
-    finally:
-        conn.close()

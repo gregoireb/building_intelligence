@@ -7,8 +7,10 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Response
 
+from backend.api.dependencies import RequestConnection, TenantDep
 from backend.api.schemas import CadastreCoordinates, CadastreGeometry, CadastreSummary
-from backend.db.database import get_db_connection, get_project, iso_timestamp, json_value
+from backend.db.database import Connection, get_project, iso_timestamp, json_value
+from backend.db.tenancy import tenant_tx
 
 router = APIRouter(prefix="/api/v1/projects/{project_id}/cadastre", tags=["cadastre"])
 
@@ -86,7 +88,7 @@ def _extract_geometry(value: Any) -> CadastreGeometry | None:
     return None
 
 
-def _load_latest_api_metadata(conn, project_id: int) -> tuple[dict[str, Any] | None, str | None]:
+def _load_latest_api_metadata(conn: Connection, project_id: int) -> tuple[dict[str, Any] | None, str | None]:
     chunk_row = conn.execute(
         """
         SELECT metadata, created_at
@@ -211,35 +213,16 @@ def _build_kml_document(project: dict[str, Any], metadata: dict[str, Any], geome
     )
 
 
-@router.get("", response_model=CadastreSummary)
-def get_project_cadastre(project_id: int) -> CadastreSummary:
-    """Return the latest Geoportail-derived cadastre summary for one project."""
-    conn = get_db_connection()
-    try:
-        project = get_project(conn, project_id)
-        if project is None:
-            raise HTTPException(status_code=404, detail="Project not found.")
-
-        metadata, created_at = _load_latest_api_metadata(conn, project_id)
-        if metadata is not None:
-            geometry = _extract_geometry(metadata.get("parcel_geometry"))
-
-            return CadastreSummary(
-                project_id=project_id,
-                status="available",
-                normalized_address=_safe_str(metadata.get("address")),
-                cadastral_reference=_safe_str(metadata.get("cadastral_reference")),
-                surface_m2=_safe_float(metadata.get("surface_m2")),
-                coordinates=_extract_coordinates(metadata.get("coordinates")),
-                parcel_label=_safe_str(metadata.get("parcel_label")),
-                parcel_objectid=_safe_int(metadata.get("parcel_objectid")),
-                parcel_nature_code=_safe_int(metadata.get("parcel_nature_code")),
-                has_parcel_geometry=geometry is not None,
-                parcel_geometry=geometry,
-                last_updated=created_at,
-                error_message=None,
-            )
-
+def _load_cadastre_state(
+    conn: Connection, project_id: int
+) -> tuple[dict[str, Any], dict[str, Any] | None, str | None, Any]:
+    """Read the project, its latest Geoportail metadata and, without metadata, its latest run."""
+    project = get_project(conn, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    metadata, created_at = _load_latest_api_metadata(conn, project_id)
+    run_row = None
+    if metadata is None:
         run_row = conn.execute(
             """
             SELECT status, error_msg, run_at
@@ -250,45 +233,63 @@ def get_project_cadastre(project_id: int) -> CadastreSummary:
             """,
             (project_id,),
         ).fetchone()
-        status, last_updated, error_message = _status_from_run(project, run_row)
+    return project, metadata, created_at, run_row
+
+
+@router.get("", response_model=CadastreSummary)
+def get_project_cadastre(project_id: int, conn: RequestConnection, tenant: TenantDep) -> CadastreSummary:
+    """Return the latest Geoportail-derived cadastre summary for one project."""
+    with tenant_tx(conn, tenant):
+        project, metadata, created_at, run_row = _load_cadastre_state(conn, project_id)
+
+    if metadata is not None:
+        geometry = _extract_geometry(metadata.get("parcel_geometry"))
         return CadastreSummary(
             project_id=project_id,
-            status=status,
-            normalized_address=None,
-            cadastral_reference=None,
-            surface_m2=None,
-            coordinates=None,
-            parcel_label=None,
-            parcel_objectid=None,
-            parcel_nature_code=None,
-            has_parcel_geometry=False,
-            last_updated=last_updated,
-            error_message=error_message,
+            status="available",
+            normalized_address=_safe_str(metadata.get("address")),
+            cadastral_reference=_safe_str(metadata.get("cadastral_reference")),
+            surface_m2=_safe_float(metadata.get("surface_m2")),
+            coordinates=_extract_coordinates(metadata.get("coordinates")),
+            parcel_label=_safe_str(metadata.get("parcel_label")),
+            parcel_objectid=_safe_int(metadata.get("parcel_objectid")),
+            parcel_nature_code=_safe_int(metadata.get("parcel_nature_code")),
+            has_parcel_geometry=geometry is not None,
+            parcel_geometry=geometry,
+            last_updated=created_at,
+            error_message=None,
         )
-    finally:
-        conn.close()
+
+    status, last_updated, error_message = _status_from_run(project, run_row)
+    return CadastreSummary(
+        project_id=project_id,
+        status=status,
+        normalized_address=None,
+        cadastral_reference=None,
+        surface_m2=None,
+        coordinates=None,
+        parcel_label=None,
+        parcel_objectid=None,
+        parcel_nature_code=None,
+        has_parcel_geometry=False,
+        last_updated=last_updated,
+        error_message=error_message,
+    )
 
 
 @router.get("/kml")
-def download_project_cadastre_kml(project_id: int) -> Response:
+def download_project_cadastre_kml(project_id: int, conn: RequestConnection, tenant: TenantDep) -> Response:
     """Return the latest parcel geometry as a Google Earth KML document."""
-    conn = get_db_connection()
-    try:
-        project = get_project(conn, project_id)
-        if project is None:
-            raise HTTPException(status_code=404, detail="Project not found.")
+    with tenant_tx(conn, tenant):
+        project, metadata, _created_at, _run = _load_cadastre_state(conn, project_id)
+    if metadata is None:
+        raise HTTPException(status_code=404, detail="No cadastre enrichment found for this project.")
 
-        metadata, _created_at = _load_latest_api_metadata(conn, project_id)
-        if metadata is None:
-            raise HTTPException(status_code=404, detail="No cadastre enrichment found for this project.")
+    geometry = _extract_geometry(metadata.get("parcel_geometry"))
+    if geometry is None:
+        raise HTTPException(status_code=404, detail="No parcel geometry found for this project.")
 
-        geometry = _extract_geometry(metadata.get("parcel_geometry"))
-        if geometry is None:
-            raise HTTPException(status_code=404, detail="No parcel geometry found for this project.")
-
-        kml = _build_kml_document(project=project, metadata=metadata, geometry=geometry)
-        cadastral_reference = _safe_str(metadata.get("cadastral_reference")) or f"project-{project_id}"
-        headers = {"Content-Disposition": f'attachment; filename="{cadastral_reference}.kml"'}
-        return Response(content=kml, media_type="application/vnd.google-earth.kml+xml", headers=headers)
-    finally:
-        conn.close()
+    kml = _build_kml_document(project=project, metadata=metadata, geometry=geometry)
+    cadastral_reference = _safe_str(metadata.get("cadastral_reference")) or f"project-{project_id}"
+    headers = {"Content-Disposition": f'attachment; filename="{cadastral_reference}.kml"'}
+    return Response(content=kml, media_type="application/vnd.google-earth.kml+xml", headers=headers)

@@ -105,7 +105,8 @@ CASES: list[dict[str, Any]] = [
 
 
 @pytest.mark.parametrize("case", CASES, ids=[case["question"][:40] for case in CASES])
-def test_routing_and_content(case: dict[str, Any], monkeypatch, connection) -> None:
+def test_routing_and_content(case: dict[str, Any], monkeypatch, tenant_connection, default_tenant) -> None:
+    connection = tenant_connection
     project_id = create_project(connection, name="Quality Suite")
 
     monkeypatch.setattr(
@@ -120,7 +121,7 @@ def test_routing_and_content(case: dict[str, Any], monkeypatch, connection) -> N
             lambda *_args, **_kwargs: fallback_output,
         )
 
-    result = run_chat_graph(connection, project_id, case["question"])
+    result = run_chat_graph(connection, project_id, case["question"], default_tenant)
     assert result["route"] == case["expected_route"]
 
     answer = str(result.get("response", "")).lower()

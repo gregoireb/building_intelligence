@@ -10,6 +10,7 @@ change in the product code, the configuration (embedding model, chunking) or the
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import time
 import uuid
@@ -30,6 +31,7 @@ from backend.db.database import (
     json_value,
     search_similar_chunks,
 )
+from backend.db.tenancy import DEFAULT_TENANT_SLUG, TenantContext, tenant_context_for_slug, tenant_tx
 from backend.eval.corpus import render_corpus
 from backend.eval.dataset import Corpus, QAItem
 from backend.eval.metrics import (
@@ -91,38 +93,43 @@ def temporary_database(base_url: str | None = None) -> Iterator[str]:
             admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(db_name)))
 
 
-def ingest_corpus(conn: Connection, corpus: Corpus, workdir: Path) -> int:
-    """Render the corpus to PDFs and ingest them into a new project; return its id."""
+def ingest_corpus(conn: Connection, corpus: Corpus, workdir: Path, tenant: TenantContext) -> int:
+    """Render the corpus to PDFs and ingest them into a new project of `tenant`; return its id."""
     from backend.pipeline.orchestrator import ingest_file
 
-    project_id = create_project(conn, name="QA evaluation corpus", description="Synthetic eval corpus")
+    with tenant_tx(conn, tenant):
+        project_id = create_project(conn, name="QA evaluation corpus", description="Synthetic eval corpus")
     for doc_id, pdf_path in render_corpus(corpus, workdir).items():
-        file_id = create_file(
-            connection=conn,
-            project_id=project_id,
-            filename=pdf_path.name,
-            file_type="pdf",
-            file_path=str(pdf_path),
-            status="pending",
+        with tenant_tx(conn, tenant):
+            file_id = create_file(
+                connection=conn,
+                project_id=project_id,
+                filename=pdf_path.name,
+                file_type="pdf",
+                file_path=str(pdf_path),  # outside the storage root: eval workdir
+                status="pending",
+            )
+        result = asyncio.run(
+            ingest_file(project_id=project_id, file_id=file_id, file_path=pdf_path, conn=conn, tenant=tenant)
         )
-        result = asyncio.run(ingest_file(project_id=project_id, file_id=file_id, file_path=pdf_path, conn=conn))
         if result.get("status") not in {"success", "partial"}:
             msg = f"Ingestion of '{doc_id}' failed: {result.get('error_msg')}"
             raise RuntimeError(msg)
     return project_id
 
 
-def load_chunk_index(conn: Connection, project_id: int) -> dict[int, RetrievedChunk]:
+def load_chunk_index(conn: Connection, project_id: int, tenant: TenantContext) -> dict[int, RetrievedChunk]:
     """Map every project chunk id to its source document id, page and text."""
-    rows = conn.execute(
-        """
-        SELECT c.id, c.text, c.metadata, f.filename
-        FROM chunks c
-        LEFT JOIN files f ON f.id = c.file_id
-        WHERE c.project_id = %s
-        """,
-        (project_id,),
-    ).fetchall()
+    with tenant_tx(conn, tenant):
+        rows = conn.execute(
+            """
+            SELECT c.id, c.text, c.metadata, f.filename
+            FROM chunks c
+            LEFT JOIN files f ON f.id = c.file_id
+            WHERE c.project_id = %s
+            """,
+            (project_id,),
+        ).fetchall()
     index: dict[int, RetrievedChunk] = {}
     for row in rows:
         metadata = json_value(row["metadata"], {})
@@ -140,11 +147,15 @@ def load_chunk_index(conn: Connection, project_id: int) -> dict[int, RetrievedCh
 # --------------------------------------------------------------------------- retrieval
 
 
-def retrieve(conn: Connection, project_id: int, question: str, depth: int) -> list[RetrievedChunk]:
-    """Production retrieval path: embed the query and run the pgvector search."""
+def retrieve(
+    conn: Connection, project_id: int, question: str, depth: int, tenant: TenantContext
+) -> list[RetrievedChunk]:
+    """Production retrieval path: embed the query and run the pgvector search (tenant-scoped)."""
     from backend.rag.embedder import embed_text
 
-    rows = search_similar_chunks(conn, project_id, embed_text(question), limit=depth)
+    query_embedding = embed_text(question)
+    with tenant_tx(conn, tenant, read_only=True):
+        rows = search_similar_chunks(conn, project_id, query_embedding, limit=depth)
     chunks: list[RetrievedChunk] = []
     for row in rows:
         metadata = json_value(row["metadata"], {})
@@ -168,6 +179,7 @@ def evaluate_retrieval(
     chunk_index: dict[int, RetrievedChunk],
     k: int,
     threshold: float,
+    tenant: TenantContext,
 ) -> list[dict[str, Any]]:
     """Run retrieval for every question and compute per-question metrics."""
     depth = max(k, max(REPORTED_CUTOFFS))
@@ -175,7 +187,7 @@ def evaluate_retrieval(
     results: list[dict[str, Any]] = []
     for item in items:
         started = time.perf_counter()
-        raw = retrieve(conn, project_id, item.question, depth)
+        raw = retrieve(conn, project_id, item.question, depth, tenant)
         latency_ms = (time.perf_counter() - started) * 1000
         ranked = [
             RetrievedChunk(
@@ -268,12 +280,15 @@ def evaluate_answers(
     threshold: float,
     answer_fn: AnswerFn | None = None,
     judge_model: Any | None = None,
+    tenant: TenantContext | None = None,
 ) -> list[dict[str, Any]]:
     """Ask the real chat pipeline every question and score answer, citations, abstention."""
     if answer_fn is None:
         from backend.rag.chain import run_chat_graph
 
-        answer_fn = run_chat_graph
+        if tenant is None:
+            raise ValueError("The default answer function needs the corpus tenant.")
+        answer_fn = functools.partial(run_chat_graph, tenant=tenant)
     retrieved_by_id = {record["id"]: record["retrieved_ids_at_k"] for record in retrieval_records}
 
     results: list[dict[str, Any]] = []
@@ -394,8 +409,12 @@ def run_evaluation(
     with_llm: bool = False,
     judge: bool = False,
     answer_fn: AnswerFn | None = None,
+    tenant: TenantContext | None = None,
 ) -> dict[str, Any]:
     """Run one evaluation on an initialized, empty database; return a JSON-able result.
+
+    The corpus is ingested into `tenant` (default: the `default` tenant created by the
+    migrations) and every read runs in that tenant's transactions, as in production.
 
     The embedding model is whatever `settings.EMBEDDING_MODEL` points to (see
     `use_embedding_model`). The connection's database must already be initialized
@@ -404,12 +423,14 @@ def run_evaluation(
     k = int(k or settings.EVAL_TOP_K)
     threshold = float(settings.EVAL_QUOTE_MATCH_THRESHOLD)
 
+    if tenant is None:
+        tenant = tenant_context_for_slug(conn, DEFAULT_TENANT_SLUG)
     started = time.perf_counter()
-    project_id = ingest_corpus(conn, corpus, workdir)
+    project_id = ingest_corpus(conn, corpus, workdir, tenant)
     ingest_seconds = time.perf_counter() - started
-    chunk_index = load_chunk_index(conn, project_id)
+    chunk_index = load_chunk_index(conn, project_id, tenant)
 
-    retrieval_records = evaluate_retrieval(conn, project_id, items, chunk_index, k, threshold)
+    retrieval_records = evaluate_retrieval(conn, project_id, items, chunk_index, k, threshold, tenant)
     result: dict[str, Any] = {
         "config": {
             "embedding_model": settings.EMBEDDING_MODEL,
@@ -449,6 +470,7 @@ def run_evaluation(
             threshold,
             answer_fn=answer_fn,
             judge_model=judge_model,
+            tenant=tenant,
         )
         result["answers"] = {"summary": summarize_answers(answer_records), "questions": answer_records}
     return result

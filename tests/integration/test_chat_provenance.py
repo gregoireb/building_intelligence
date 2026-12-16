@@ -8,14 +8,10 @@ from fastapi.testclient import TestClient
 
 from backend.core.config import settings
 from backend.db.database import create_chat_message, get_db_connection
+from backend.db.tenancy import tenant_tx
 
 
 def _client(tmp_path: Path, monkeypatch) -> TestClient:  # noqa: ANN001
-    files_root = tmp_path / "projects"
-    files_root.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr("backend.core.paths.PROJECT_FILES_DIR", files_root)
-    monkeypatch.setattr("backend.db.bootstrap.PROJECT_FILES_DIR", files_root)
-    monkeypatch.setattr("backend.core.storage.PROJECT_FILES_DIR", files_root)
     monkeypatch.setattr(
         "backend.api.routes.chat.run_chat_graph",
         lambda **_kwargs: {
@@ -62,12 +58,15 @@ def test_chat_answer_and_history_carry_ai_provenance(tmp_path: Path, monkeypatch
         assert assistant_msg["provenance"] == answer["provenance"]
 
 
-def test_legacy_assistant_messages_are_marked_ai_generated(tmp_path: Path, monkeypatch, database_url: str) -> None:
+def test_legacy_assistant_messages_are_marked_ai_generated(
+    tmp_path: Path, monkeypatch, database_url: str, default_tenant
+) -> None:
     with _client(tmp_path, monkeypatch) as client:
         project_id = _create_project(client)
         conn = get_db_connection()
         try:
-            create_chat_message(conn, project_id=project_id, role="assistant", content="Old answer")
+            with tenant_tx(conn, default_tenant):
+                create_chat_message(conn, project_id=project_id, role="assistant", content="Old answer")
         finally:
             conn.close()
 

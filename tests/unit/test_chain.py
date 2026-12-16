@@ -18,7 +18,8 @@ class _FakeAgent:
         return {"messages": self._messages}
 
 
-def test_chain_single_tool_route(monkeypatch, connection) -> None:
+def test_chain_single_tool_route(monkeypatch, tenant_connection, default_tenant) -> None:
+    connection = tenant_connection
     """When one tool is used, route should equal that tool name."""
     project_id = create_project(connection, name="Chain SQL")
     create_chunk(
@@ -36,12 +37,13 @@ def test_chain_single_tool_route(monkeypatch, connection) -> None:
     ]
     monkeypatch.setattr("backend.rag.chain.create_react_agent", lambda *_args, **_kwargs: _FakeAgent(messages))
 
-    result = run_chat_graph(connection, project_id, "How many records are there?")
+    result = run_chat_graph(connection, project_id, "How many records are there?", default_tenant)
     assert result["route"] == "sql_query"
     assert result["sources"]
 
 
-def test_chain_multi_tool_route(monkeypatch, connection) -> None:
+def test_chain_multi_tool_route(monkeypatch, tenant_connection, default_tenant) -> None:
+    connection = tenant_connection
     """When multiple tools are used, route should be multi_tool and merge sources."""
     project_id = create_project(connection, name="Chain Multi")
     create_chunk(
@@ -69,12 +71,13 @@ def test_chain_multi_tool_route(monkeypatch, connection) -> None:
     ]
     monkeypatch.setattr("backend.rag.chain.create_react_agent", lambda *_args, **_kwargs: _FakeAgent(messages))
 
-    result = run_chat_graph(connection, project_id, "What are cracks on level 2 and carbon footprint?")
+    result = run_chat_graph(connection, project_id, "What are cracks on level 2 and carbon footprint?", default_tenant)
     assert result["route"] == "multi_tool"
     assert len(result["sources"]) == 2
 
 
-def test_sql_query_tool_returns_real_metrics(connection) -> None:
+def test_sql_query_tool_returns_real_metrics(tenant_connection, default_tenant) -> None:
+    connection = tenant_connection
     """sql_query tool should return useful quantities (area/volume/year), not only chunk counts."""
     project_id = create_project(connection, name="Metrics", address="Luxembourg")
     create_chunk(
@@ -96,7 +99,7 @@ def test_sql_query_tool_returns_real_metrics(connection) -> None:
 
     from backend.rag import chain as chain_module
 
-    tools = chain_module._build_tools(connection, project_id)
+    tools = chain_module._build_tools(connection, default_tenant, project_id)
     sql_tool = next(tool for tool in tools if tool.name == "sql_query")
     payload = json.loads(sql_tool.invoke({"query": "total floor area"}))
     metrics = payload["metrics"]
