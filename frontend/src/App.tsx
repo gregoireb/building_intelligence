@@ -1,7 +1,9 @@
-import { createBrowserRouter, Navigate } from 'react-router-dom'
+import { createBrowserRouter } from 'react-router-dom'
 
 import { RequireAuth } from './components/auth/RequireAuth'
 import { Layout } from './components/layout/Layout'
+import { NotFound } from './components/layout/StatusPage'
+import { Admin } from './pages/Admin'
 import { AuthCallback } from './pages/AuthCallback'
 import { ProjectDetail } from './pages/ProjectDetail'
 import { Projects } from './pages/Projects'
@@ -19,7 +21,8 @@ export const appRouter = createBrowserRouter([
     children: [
       { index: true, element: <Projects /> },
       { path: 'projects/:projectId', element: <ProjectDetail /> },
-      { path: '*', element: <Navigate to="/" replace /> },
+      { path: 'admin/:section?', element: <Admin /> },
+      { path: '*', element: <NotFound /> },
     ],
   },
 ])
