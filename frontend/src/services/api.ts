@@ -8,6 +8,7 @@ import type {
   ChatMessage,
   ChatResponse,
   ChatScope,
+  ProvenanceBundleFormat,
   CurrentUser,
   FileResponse,
   MeAccess,
@@ -239,6 +240,20 @@ export async function getChatExport(projectId: number, scope?: ChatScope): Promi
   const { data } = await api.get<Blob>(`/api/v1/projects/${projectId}/chat/export`, {
     responseType: 'blob',
     params: scope ? { scope } : undefined,
+  })
+  return data
+}
+
+// Provenance bundle of one assistant answer (question, answer, model info, sources with hashes).
+// `zip` adds the source chunk texts and a SHA256SUMS file.
+export async function getAnswerProvenance(
+  projectId: number,
+  messageId: number,
+  format: ProvenanceBundleFormat = 'json',
+): Promise<Blob> {
+  const { data } = await api.get<Blob>(`/api/v1/projects/${projectId}/chat/${messageId}/provenance`, {
+    responseType: 'blob',
+    params: { format },
   })
   return data
 }

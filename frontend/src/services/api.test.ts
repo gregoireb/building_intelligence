@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   api,
+  getAnswerProvenance,
   getAvailableTenants,
   getErrorMessage,
   getProjects,
@@ -109,5 +110,17 @@ describe('error helpers', () => {
     expect(getErrorMessage(httpError(409, 'The tenant must keep at least one active tenant admin.'))).toBe(
       'The tenant must keep at least one active tenant admin.',
     )
+  })
+})
+
+describe('answer provenance', () => {
+  it('requests the bundle of one answer as a blob, in the chosen format', async () => {
+    respondWith(() => ({ status: 200, data: new Blob(['{}']) }))
+    await getAnswerProvenance(3, 42)
+    await getAnswerProvenance(3, 42, 'zip')
+    expect(seen.map((config) => [config.url, config.params, config.responseType])).toEqual([
+      ['/api/v1/projects/3/chat/42/provenance', { format: 'json' }, 'blob'],
+      ['/api/v1/projects/3/chat/42/provenance', { format: 'zip' }, 'blob'],
+    ])
   })
 })

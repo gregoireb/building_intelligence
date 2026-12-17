@@ -46,13 +46,26 @@ export interface SourceChunk {
 }
 
 // Machine-readable marker of AI-generated content (EU AI Act Art. 50).
+export type ReplyKind = 'llm_answer' | 'canned' | 'refusal' | 'error'
+
 export interface AIProvenance {
+  schema_version?: number
+  /** False for fixed system messages (no data found, model refusal, error). */
   ai_generated: boolean
-  generated_by?: { provider: string; model: string } | null
+  reply_kind?: ReplyKind
+  error?: string | null
+  /** `model` is the configured name; `model_version` the exact id the provider reported. */
+  generated_by?: { provider: string; model: string; model_version?: string | null } | null
   generated_at?: string | null
   system: string
   system_version?: string | null
+  llm?: Record<string, unknown> | null
+  prompts?: Array<Record<string, unknown>>
+  retrieval?: Record<string, unknown> | null
+  tool_calls?: Array<Record<string, unknown>>
 }
+
+export type ProvenanceBundleFormat = 'json' | 'zip'
 
 export interface ChatResponse {
   answer: string

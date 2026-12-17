@@ -13,7 +13,9 @@ export function AIDisclosureBanner(): JSX.Element {
       <p className="mt-1 text-amber-800">
         Answers in this chat are generated automatically by a large language model from your project data. They
         can be incomplete or wrong. Check the cited sources and have a qualified professional review any answer
-        before relying on it for inspection, safety or compliance decisions.
+        before relying on it for inspection, safety or compliance decisions. Fixed system messages (errors, no data
+        found) are labelled as not AI-generated. Use "Provenance" on an answer to download its model information and
+        sources.
       </p>
     </div>
   )
