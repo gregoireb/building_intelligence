@@ -470,7 +470,7 @@ should refetch on an unknown `kid`.
 - No email delivery yet (console notifier); no self-service sign-up (invitations only).
 - No admin endpoint to disable a user account globally (`users.status`) or to list/revoke a
   user's sessions; tenant admins disable the membership instead (immediate effect).
-- Rate limits are per worker process (as for chat/uploads); use a shared store for several replicas.
+- Rate limits are per worker process with the default `memory` store; set `RATE_LIMIT_STORE=redis` for several workers or replicas (auth endpoints then fail closed when Redis is down in staging/prod; see [security.md](security.md#bucket-store-rate_limit_store)).
 - A user removed from every tenant can still sign in (and call `/me`), but reaches no data.
 - Expired refresh tokens, families and reset tokens are not purged yet (a periodic `DELETE` as the
   owner role is enough).

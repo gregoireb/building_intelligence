@@ -55,7 +55,9 @@ refuses to start when:
   `https`, `LOCAL_AUTH_REFRESH_COOKIE_SECURE=false`, access tokens longer than 15 minutes, a
   minimum password length under 12, or neither lockout nor rate limits. An unreadable or
   unsupported signing key stops startup in every environment. `LOCAL_AUTH_NOTIFIER=console` is
-  only a warning (it writes one-time links to the server output).
+  only a warning (it writes one-time links to the server output);
+- `API_INSTANCES` is above 1 while rate limits use the per-process `memory` store (see
+  [Bucket store](#bucket-store-rate_limit_store)).
 
 In `dev`/`test` the same problems are logged as warnings. A missing `HSTS_ENABLED` is only a warning
 in prod (the TLS proxy may already send the header). The error message names the setting, never
@@ -206,7 +208,8 @@ Details and API contract: [authentication.md](authentication.md#local-accounts).
 
 ### Rate limiting (`backend/core/rate_limit.py`, `backend/api/dependencies.py`)
 
-In-process token bucket, applied **after** authentication:
+Token bucket per scope and key. Project endpoints are limited **after** authentication; the auth
+endpoints before it:
 
 | Endpoint | Setting | Default |
 |----------|---------|---------|
@@ -216,9 +219,55 @@ In-process token bucket, applied **after** authentication:
 | `POST /api/v1/auth/login`, `/password/reset-request` (per IP + email); `/password/change` (per user) | `RATE_LIMIT_LOGIN_PER_MINUTE` | 5 / min |
 
 The key is the token `sub` when auth is enabled, the client IP otherwise. Excess requests get `429`
-with `Retry-After`. `RATE_LIMIT_ENABLED=false` turns it off (the test suite does). Limits are per
-worker process and reset on restart; behind a reverse proxy, run uvicorn with `--proxy-headers`
-and `FORWARDED_ALLOW_IPS` so the client IP is the real one.
+with `Retry-After`. `RATE_LIMIT_ENABLED=false` turns it off (the test suite does). Behind a reverse
+proxy, run uvicorn with `--proxy-headers` and `FORWARDED_ALLOW_IPS` so the client IP is the real one.
+
+#### Bucket store (`RATE_LIMIT_STORE`)
+
+| Store | Behaviour | Use |
+|-------|-----------|-----|
+| `memory` (default) | Buckets in the worker process (at most 10 000 keys per scope). With N workers or replicas each limit is effectively N times higher; restarts reset it. | Local development, a single API process |
+| `redis` | Buckets in Redis (`REDIS_URL`), shared by every process. One Lua script per request reads, refills and decrements the bucket atomically, using the Redis server clock (replica clock skew does not matter). | Any deployment with more than one worker or replica |
+
+Redis keys are `RATE_LIMIT_REDIS_PREFIX` (default `bi:ratelimit:`) followed by a SHA-256 of
+`<scope>:<key>`, so no email address, IP or user id is stored in clear. Each key expires once its
+bucket would be full again (`burst / rate + 1 s`), so idle clients leave nothing behind. Use a
+dedicated Redis (or database number), with a password (`requirepass` or an ACL user) and TLS
+(`rediss://`) when it is not on a private network; the password in `REDIS_URL` is masked in logs.
+
+**When Redis cannot answer** (down, timeout after `RATE_LIMIT_REDIS_TIMEOUT_SECONDS`, script error)
+the API never crashes and never surfaces a 500. `RATE_LIMIT_ON_STORE_ERROR` decides:
+
+| Value | Behaviour |
+|-------|-----------|
+| `auto` (default) | Fail **closed** on the auth endpoints (`auth_ip`, `login`, `password_change`, `password_reset_request` scopes) in staging/prod; fail **open** everywhere else, and on every endpoint in dev/test. |
+| `open` | Allow the request; log a warning. Availability first. |
+| `closed` | Answer `429` with `Retry-After: RATE_LIMIT_REDIS_RETRY_SECONDS`. |
+
+Rationale: whoever can take Redis down must not gain unlimited password guesses (account lockout
+still applies, but per-IP limits protect against spraying across accounts), whereas refusing chat
+and uploads to authenticated users during a cache outage would turn it into an API outage. After an
+error Redis is skipped for `RATE_LIMIT_REDIS_RETRY_SECONDS` (default 5 s) so a dead server does not
+add its timeout to every request, and one warning is logged per window instead of one per request.
+At startup the API pings Redis and logs the result; an unreachable Redis does not stop startup.
+
+**Startup rule.** Declare the number of API processes serving traffic (replicas x uvicorn workers)
+in `API_INSTANCES` (default 1). In staging/prod, `API_INSTANCES > 1` with `RATE_LIMIT_STORE=memory`
+(and rate limiting on) refuses to start; with `API_INSTANCES=1` the memory store is only a warning.
+A Redis URL without a password, and `RATE_LIMIT_ON_STORE_ERROR=open` with local accounts, are
+warnings. `RATE_LIMIT_STORE=redis` without `REDIS_URL` is a configuration error in every
+environment. The guard cannot count replicas itself: keep `API_INSTANCES` in sync with the
+orchestrator (or simply always use Redis in production).
+
+Local Redis: `docker compose --profile redis up -d redis` (not started by default; password
+`REDIS_PASSWORD`, default `building`, no persistence, port bound to `127.0.0.1`), then
+`RATE_LIMIT_STORE=redis` and `REDIS_URL=redis://:building@localhost:6379/0` (or `@redis:6379/0`
+from the `backend` container; start it with the same `--profile redis`).
+
+Tests: `tests/unit/test_rate_limit.py` (both stores, Redis via `fakeredis` with Lua, key prefix,
+hashing and TTL, shared quota across clients, thread races never exceeding the burst, fail open /
+closed, back-off, startup ping), `tests/integration/test_redis_rate_limit.py` (real Redis at
+`TEST_REDIS_URL`, skipped when unreachable), `tests/unit/test_startup_checks.py` (startup rule).
 
 ### Timeouts and input bounds
 
@@ -269,6 +318,8 @@ as blobs, never through plain links.
 4. TLS in front of both containers; `HSTS_ENABLED=true` (or HSTS at the proxy).
 5. Keep `.env` out of images and version control; rotate LLM keys if exposed.
 6. Run `npm audit --omit=dev` and `uvx pip-audit` before each release.
+7. More than one API worker or replica: `RATE_LIMIT_STORE=redis`, `REDIS_URL` with a password
+   (TLS when not on a private network) and `API_INSTANCES` set to the process count.
 
 ## What is planned
 
@@ -279,5 +330,5 @@ as blobs, never through plain links.
 | Local accounts: MFA (TOTP / WebAuthn), email delivery of invitation/reset links, purge of expired refresh/reset tokens, admin session listing/revocation | [authentication.md](authentication.md#limitations-and-follow-ups) |
 | Audit log retention policy and export | ADR 0002 |
 | Per-module enablement so disabled features are unreachable | [ADR 0003](adr/0003-module-registry.md) |
-| Shared rate-limit store (Redis) for multi-instance deployments; pagination on list endpoints | - |
+| Pagination on list endpoints | - |
 | Non-root containers, malware scanning of uploads, sandboxed parsing of untrusted files | - |
