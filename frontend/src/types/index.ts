@@ -158,6 +158,21 @@ export interface MeAccess {
   /** Tenant-level permissions (e.g. projects.create, audit.read). */
   permissions: string[]
   projects: ProjectPermissions[]
+  /** Module keys enabled for the tenant (core included); absent from older backends. */
+  modules?: string[]
+}
+
+/** A platform module and its state for the current tenant (`GET /api/v1/modules`). */
+export interface ModuleInfo {
+  key: string
+  name: string
+  version: string
+  description: string
+  core: boolean
+  default_enabled: boolean
+  depends_on: string[]
+  enabled: boolean
+  tools: string[]
 }
 
 export interface ProjectMember {

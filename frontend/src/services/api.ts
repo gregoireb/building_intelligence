@@ -11,6 +11,7 @@ import type {
   CurrentUser,
   FileResponse,
   MeAccess,
+  ModuleInfo,
   PipelineStatus,
   ProjectCreate,
   ProjectMember,
@@ -317,6 +318,18 @@ export async function saveRoleMapping(payload: RoleMapping): Promise<RoleMapping
 
 export async function deleteRoleMapping(idpValue: string): Promise<void> {
   await api.delete('/api/v1/admin/role-mappings', { params: { idp_value: idpValue } })
+}
+
+// --------------------------------------------------------------------------- modules (ADR 0003)
+
+export async function getModules(): Promise<ModuleInfo[]> {
+  const { data } = await api.get<ModuleInfo[]>('/api/v1/modules')
+  return data
+}
+
+export async function setModuleEnabled(key: string, enabled: boolean): Promise<ModuleInfo> {
+  const { data } = await api.put<ModuleInfo>(`/api/v1/admin/modules/${encodeURIComponent(key)}`, { enabled })
+  return data
 }
 
 export const AUDIT_PAGE_SIZE = 50

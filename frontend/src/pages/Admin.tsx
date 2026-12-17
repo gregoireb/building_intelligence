@@ -2,15 +2,17 @@ import { NavLink, useParams } from 'react-router-dom'
 
 import { AuditLog } from '../components/Admin/AuditLog'
 import { RoleMappings } from '../components/Admin/RoleMappings'
+import { TenantModules } from '../components/Admin/TenantModules'
 import { TenantUsers } from '../components/Admin/TenantUsers'
 import { Forbidden, NotFound } from '../components/layout/StatusPage'
 import { useCan } from '../hooks/useAccess'
 
-type Section = 'users' | 'role-mappings' | 'audit'
+type Section = 'users' | 'role-mappings' | 'modules' | 'audit'
 
 const SECTIONS: { id: Section; label: string; permission: string }[] = [
   { id: 'users', label: 'Users', permission: 'tenant.manage_users' },
   { id: 'role-mappings', label: 'Role mappings', permission: 'tenant.manage_roles' },
+  { id: 'modules', label: 'Modules', permission: 'tenant.manage_modules' },
   { id: 'audit', label: 'Audit log', permission: 'audit.read' },
 ]
 
@@ -53,6 +55,7 @@ export function Admin(): JSX.Element {
       </nav>
       {current.id === 'users' && <TenantUsers />}
       {current.id === 'role-mappings' && <RoleMappings />}
+      {current.id === 'modules' && <TenantModules />}
       {current.id === 'audit' && <AuditLog />}
     </section>
   )
