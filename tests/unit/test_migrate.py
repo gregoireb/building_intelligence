@@ -26,6 +26,7 @@ CORE_LABELS = [
     "core/0006_rbac_memberships",
     "core/0007_audit_events",
     "core/0008_local_accounts",
+    "core/0011_tenant_display_names",
 ]
 # Migrations equivalent to the DDL the former init_db() ran (pre-tenancy databases).
 LEGACY_LABELS = CORE_LABELS[:2]
