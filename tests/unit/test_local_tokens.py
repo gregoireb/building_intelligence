@@ -271,6 +271,6 @@ def test_startup_checks_for_local_accounts(tmp_path: Path) -> None:
         assert setting in problems
     secure = _settings(
         ENVIRONMENT="prod", AUTH_ENABLED=True, LOCAL_AUTH_ENABLED=True, LOCAL_AUTH_ISSUER="https://api.example.com",
-        LOCAL_AUTH_SIGNING_KEY_FILE=str(tmp_path / "key.pem"),
+        LOCAL_AUTH_SIGNING_KEY_FILE=str(tmp_path / "key.pem"), LOCAL_AUTH_NOTIFIER="none",
     )
     assert not [p for p in find_security_problems(secure) if "LOCAL_AUTH" in p]

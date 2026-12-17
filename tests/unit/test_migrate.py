@@ -26,6 +26,7 @@ CORE_LABELS = [
     "core/0006_rbac_memberships",
     "core/0007_audit_events",
     "core/0008_local_accounts",
+    "core/0010_auth_sessions_housekeeping",
     "core/0011_tenant_display_names",
     "core/0012_tenant_modules",
     "core/0013_file_content_hash",

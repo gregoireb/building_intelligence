@@ -32,7 +32,13 @@ from tests.conftest import ADMIN_ROLE, AUDITOR_ROLE, FakeOIDCProvider, SeededTen
 
 PDF_BYTES = b"%PDF-1.4\n% rbac test\n"
 PUBLIC_ROUTES = {"/health", "/.well-known/jwks.json"}
-IDENTITY_ONLY_ROUTES = {"/api/v1/me", "/api/v1/auth/password/change"}
+IDENTITY_ONLY_ROUTES = {
+    "/api/v1/me",
+    "/api/v1/auth/password/change",
+    "/api/v1/auth/sessions",
+    "/api/v1/auth/sessions/{session_id}",
+    "/api/v1/auth/sessions/revoke-others",
+}
 # Pre-login local-account routes (anonymous requirement); covered by tests/integration/test_local_auth_api.py.
 AUTH_PREFIX = "/api/v1/auth/"
 

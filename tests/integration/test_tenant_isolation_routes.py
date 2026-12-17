@@ -74,6 +74,7 @@ def _upload() -> dict[str, Any]:
 
 
 LOCAL_AUTH_TESTS = "tests.integration.test_local_auth_api"
+SESSION_TESTS = "tests.integration.test_auth_sessions_api"
 ISOLATION_CASES: dict[tuple[str, str], Case] = {
     ("GET", "/api/v1/me"): Case("identity"),
     ("GET", "/api/v1/me/access"): Case("tenant"),
@@ -114,6 +115,8 @@ ISOLATION_CASES: dict[tuple[str, str], Case] = {
     ("GET", "/api/v1/admin/users/{user_id}"): Case("tenant_object"),
     ("PATCH", "/api/v1/admin/users/{user_id}"): Case("tenant_object", {"json": {"tenant_role": "tenant_admin"}}),
     ("DELETE", "/api/v1/admin/users/{user_id}"): Case("tenant_object"),
+    ("GET", "/api/v1/admin/users/{user_id}/sessions"): Case("tenant_object"),
+    ("POST", "/api/v1/admin/users/{user_id}/sessions/revoke"): Case("tenant_object", {"json": {}}),
     ("GET", "/api/v1/admin/role-mappings"): Case("tenant"),
     ("POST", "/api/v1/admin/role-mappings"): Case(
         "tenant", {"json": {"idp_value": "a-only-group", "tenant_role": "member"}}
@@ -126,6 +129,16 @@ ISOLATION_CASES: dict[tuple[str, str], Case] = {
     ),
     ("DELETE", "/api/v1/admin/invitations/{invitation_id}"): Case("tenant_object"),
     # local accounts, before a tenant is resolved
+    # Own sessions belong to the user, not to a tenant (local identity only).
+    ("GET", "/api/v1/auth/sessions"): Case(
+        "pre_login", covered_by=(f"{SESSION_TESTS}::test_sessions_list_client_metadata_and_current_flag",)
+    ),
+    ("DELETE", "/api/v1/auth/sessions/{session_id}"): Case(
+        "pre_login", covered_by=(f"{SESSION_TESTS}::test_users_cannot_revoke_someone_elses_session",)
+    ),
+    ("POST", "/api/v1/auth/sessions/revoke-others"): Case(
+        "pre_login", covered_by=(f"{SESSION_TESTS}::test_revoke_others_keeps_the_current_session",)
+    ),
     ("GET", "/api/v1/auth/config"): Case("pre_login", covered_by=(f"{LOCAL_AUTH_TESTS}::test_auth_config_and_disabled_local_auth",)),
     ("POST", "/api/v1/auth/login"): Case(
         "pre_login",
@@ -247,6 +260,7 @@ def world(
         history = _ok(client.get(f"/api/v1/projects/{ids['project_id']}/chat", headers=bob))
         ids["message_id"] = str(next(m["id"] for m in history if m["role"] == "assistant"))
         ids["module_key"] = "carbon"
+        ids["session_id"] = "00000000-0000-0000-0000-000000000000"
         _ok(client.post(
             f"/api/v1/projects/{ids['project_id']}/members",
             json={"user_id": ids["b_member_id"], "project_role": "inspector"},

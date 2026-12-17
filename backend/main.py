@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import Depends, FastAPI, HTTPException
 
 from backend.api.dependencies import get_current_user
 from backend.api.middleware import ScopedCORSMiddleware, SecurityMiddleware
 from backend.api.modules import require_module
-from backend.api.routes import auth_router
+from backend.api.routes import admin_sessions_router, auth_router, sessions_router
+from backend.core.auth_housekeeping import run_periodic_purge
 from backend.core.config import settings
 from backend.core.local_tokens import get_keyring
 from backend.db.bootstrap import prepare_database
@@ -32,7 +34,16 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         get_keyring()  # fail fast on an unreadable or unsupported signing key
     prepare_database()
     check_store_at_startup()  # logs only: an unreachable Redis never stops the API
-    yield
+    purge_task = None
+    if settings.local_auth_enabled and settings.AUTH_PURGE_INTERVAL_SECONDS > 0:
+        purge_task = asyncio.create_task(run_periodic_purge(settings.AUTH_PURGE_INTERVAL_SECONDS))
+    try:
+        yield
+    finally:
+        if purge_task is not None:
+            purge_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await purge_task
 
 
 _docs_enabled = settings.api_docs_enabled
@@ -59,9 +70,12 @@ for module in get_modules():
         module_dependencies.append(Depends(require_module(module.key)))
     for api_router in module.routers:
         app.include_router(api_router, dependencies=module_dependencies)
+# Tenant admins' view of a member's local-account sessions (core, not a module feature).
+app.include_router(admin_sessions_router, dependencies=[Depends(get_current_user)])
 # Local accounts (/api/v1/auth): login and friends run before authentication; each route declares
 # its own requirement (anonymous or local identity).
 app.include_router(auth_router)
+app.include_router(sessions_router)
 
 
 @app.get("/health", tags=["health"])

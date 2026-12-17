@@ -60,8 +60,9 @@ backend/db/migrations/<module_key>/NNNN_<snake_case_name>.sql
   `default` tenant, composite foreign keys), `core/0004_row_level_security`,
   `core/0005_file_storage_key`: see [Tenancy](#tenancy). `core/0006`/`0007`: RBAC and the audit
   log; `core/0008_local_accounts`: local password accounts (private credential tables, functions,
-  `tenant_invitations`); `core/0011_tenant_display_names`: tenant display names (trigger defaulting
-  `name` to the slug, `tenant_set_name()`); `core/0012_tenant_modules`: per-tenant module
+  `tenant_invitations`); `core/0010_auth_sessions_housekeeping`: session client metadata
+  (User-Agent, truncated IP prefix) and the session listing/revocation and purge functions; `core/0011_tenant_display_names`: tenant display names (trigger
+  defaulting `name` to the slug, `tenant_set_name()`); `core/0012_tenant_modules`: per-tenant module
   enablement ([modules.md](modules.md)). `core/0013_file_content_hash`: `files.sha256`, the
   SHA-256 of the stored bytes computed at upload (answer provenance bundles; NULL for older rows).
 - Module migrations (ADR 0003, plan step 14): add a `MigrationSource(key, directory)` to
@@ -104,7 +105,7 @@ Shared schema, `tenant_id` on every tenant-owned row, PostgreSQL row-level secur
 | `tenants` | shared, read-only for `bi_app` | `id uuid`, `slug` (`^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$`, used in `X-Tenant` and `AUTH_DEV_TENANT`), `name` (display name, 1-200 characters, defaults to the slug, migration `0011`), `status` `active`/`suspended`. Migration `0003` creates `default`. A tenant admin renames their own tenant through the `SECURITY DEFINER` function `tenant_set_name(name)`, which only updates the row of `app_current_tenant()` (not executable by `PUBLIC`). |
 | `tenant_identities` | shared, read-only for `bi_app` | `(issuer, external_id) -> tenant_id`: maps the token tenant claim of an issuer (Entra `tid`, Keycloak organization, ...) to a tenant. |
 | `users`, `user_identities` | shared, no tenant data | JIT-provisioned on the first request: `(issuer, subject) -> user`. A local password account is one identity under `LOCAL_AUTH_ISSUER` (subject = user id) plus a credential. |
-| `local_credentials`, `refresh_token_families`, `refresh_tokens`, `password_reset_tokens` | shared, **no privilege for `bi_app`** | Migration `0008` ([local accounts](authentication.md#local-accounts)): argon2id hash and lockout counters, refresh token families (SHA-256 of rotating tokens, revocation), reset tokens. Reached only through the `SECURITY DEFINER` functions `local_auth_*` (owner, not executable by `PUBLIC`); startup and `roles.sql` enforce the grants. |
+| `local_credentials`, `refresh_token_families`, `refresh_tokens`, `password_reset_tokens` | shared, **no privilege for `bi_app`** | Migration `0008` ([local accounts](authentication.md#local-accounts)): argon2id hash and lockout counters, refresh token families (SHA-256 of rotating tokens, revocation; `0010` adds `user_agent` and the truncated `ip_prefix`), reset tokens. Reached only through the `SECURITY DEFINER` functions `local_auth_*` (owner, not executable by `PUBLIC`); startup and `roles.sql` enforce the grants. |
 | `projects`, `files`, `chunks`, `chunk_embeddings`, `chat_messages`, `carbon_reports`, `pipeline_runs` | tenant-owned, RLS forced | `tenant_id uuid NOT NULL DEFAULT app_current_tenant()`; `projects.created_by`, `files.uploaded_by`, `chat_messages.user_id` default to `app_current_user()`. |
 | `tenant_memberships`, `project_memberships`, `tenant_role_mappings` | tenant-owned, RLS forced | RBAC (ADR 0002, migration `0006`): `(tenant, user) -> tenant_role, can_create_projects, managed_by app/idp, status`; `(tenant, project, user) -> project_role` with composite FKs to `projects` and `tenant_memberships`; `(tenant, idp_value) -> tenant_role`. `0006` makes existing project creators project managers. See [authentication.md](authentication.md#roles-and-permissions). |
 | `tenant_invitations` | tenant-owned, RLS forced | Migration `0008`: invitations of local accounts (email, tenant role, SHA-256 of the one-time token, expiry, accepted/revoked). |
