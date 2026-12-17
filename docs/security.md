@@ -164,7 +164,7 @@ first admin in [authentication.md](authentication.md#roles-and-permissions).
   module must call it.
 - **Last admin guard**: demoting, disabling or removing the last active tenant admin answers `409`.
 - **Audit log** (`audit_events`, migration `core/0007`): writes (projects, files, members, roles,
-  role mappings, chat clear/export) in the same transaction as the write, and every denial.
+  role mappings, chat clear/export, answer provenance bundles) in the same transaction as the write, and every denial.
   Append-only: the runtime role has `INSERT`/`SELECT` only (checked at startup) and a trigger
   refuses `UPDATE`/`DELETE`/`TRUNCATE` for every role. Read with
   `GET /api/v1/admin/audit-events` (`audit.read`: tenant admins, auditors).
@@ -253,7 +253,7 @@ Set `CSP_API_ORIGIN` (defaults to `http://localhost:${API_PORT}`) and, with logi
 `CSP_OIDC_ORIGIN` (the identity provider **origin**, e.g. `https://login.microsoftonline.com`) in
 `.env` for docker compose.
 
-Downloads that need the bearer token (chat export, cadastre KML) are fetched through the API client
+Downloads that need the bearer token (chat export, answer provenance bundles, cadastre KML) are fetched through the API client
 as blobs, never through plain links.
 
 ### Production checklist
