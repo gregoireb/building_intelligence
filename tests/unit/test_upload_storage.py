@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import uuid
 from pathlib import Path
@@ -99,6 +100,19 @@ def test_save_upload_streams_valid_files(files_dir: Path) -> None:
     assert ifc_path.read_bytes() == IFC_BYTES
     # No temporary file left behind.
     assert sorted(p.name for p in files_dir.iterdir()) == sorted([pdf_path.name, ifc_path.name])
+
+
+def test_save_upload_hashes_the_streamed_bytes(files_dir: Path) -> None:
+    stream = io.BytesIO(PDF_BYTES)
+
+    async def read(size: int) -> bytes:
+        return stream.read(size)
+
+    staged = asyncio.run(
+        storage.save_upload(TENANT, 5, "report.pdf", read, max_bytes=10_000, allowed_extensions=[".pdf"], chunk_size=3)
+    )
+    assert staged.sha256 == hashlib.sha256(PDF_BYTES).hexdigest()
+    storage.discard_upload(staged)
 
 
 def test_save_upload_confines_traversal_names(files_dir: Path) -> None:
