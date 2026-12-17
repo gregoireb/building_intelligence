@@ -57,10 +57,19 @@ CORPORA_MANAGE = "corpora.manage"
 TENANT_MANAGE_USERS = "tenant.manage_users"
 TENANT_MANAGE_ROLES = "tenant.manage_roles"
 TENANT_MANAGE_MODULES = "tenant.manage_modules"
+TENANT_MANAGE_SETTINGS = "tenant.manage_settings"  # tenant display name
 AUDIT_READ = "audit.read"
 
 TENANT_PERMISSIONS: frozenset[str] = frozenset(
-    {PROJECTS_CREATE, CORPORA_MANAGE, TENANT_MANAGE_USERS, TENANT_MANAGE_ROLES, TENANT_MANAGE_MODULES, AUDIT_READ}
+    {
+        PROJECTS_CREATE,
+        CORPORA_MANAGE,
+        TENANT_MANAGE_USERS,
+        TENANT_MANAGE_ROLES,
+        TENANT_MANAGE_MODULES,
+        TENANT_MANAGE_SETTINGS,
+        AUDIT_READ,
+    }
 )
 
 # Project-level permissions, per module.

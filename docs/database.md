@@ -60,8 +60,9 @@ backend/db/migrations/<module_key>/NNNN_<snake_case_name>.sql
   `default` tenant, composite foreign keys), `core/0004_row_level_security`,
   `core/0005_file_storage_key`: see [Tenancy](#tenancy). `core/0006`/`0007`: RBAC and the audit
   log; `core/0008_local_accounts`: local password accounts (private credential tables, functions,
-  `tenant_invitations`). `core/0013_file_content_hash`: `files.sha256`, the SHA-256 of the
-  stored bytes computed at upload (answer provenance bundles; NULL for older rows).
+  `tenant_invitations`); `core/0011_tenant_display_names`: tenant display names (trigger defaulting
+  `name` to the slug, `tenant_set_name()`). `core/0013_file_content_hash`: `files.sha256`, the
+  SHA-256 of the stored bytes computed at upload (answer provenance bundles; NULL for older rows).
 - Module migrations (ADR 0003, plan step 14): add a `MigrationSource(key, directory)` to
   `MIGRATION_SOURCES` (the directory may live under `backend/modules/<key>/migrations`). Every
   new table must be tenant-owned: `tenant_id uuid NOT NULL DEFAULT app_current_tenant()`, RLS
@@ -99,7 +100,7 @@ Shared schema, `tenant_id` on every tenant-owned row, PostgreSQL row-level secur
 
 | Table | Scope | Notes |
 |---|---|---|
-| `tenants` | shared, read-only for `bi_app` | `id uuid`, `slug` (`^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$`, used in `X-Tenant` and `AUTH_DEV_TENANT`), `name`, `status` `active`/`suspended`. Migration `0003` creates `default`. |
+| `tenants` | shared, read-only for `bi_app` | `id uuid`, `slug` (`^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$`, used in `X-Tenant` and `AUTH_DEV_TENANT`), `name` (display name, 1-200 characters, defaults to the slug, migration `0011`), `status` `active`/`suspended`. Migration `0003` creates `default`. A tenant admin renames their own tenant through the `SECURITY DEFINER` function `tenant_set_name(name)`, which only updates the row of `app_current_tenant()` (not executable by `PUBLIC`). |
 | `tenant_identities` | shared, read-only for `bi_app` | `(issuer, external_id) -> tenant_id`: maps the token tenant claim of an issuer (Entra `tid`, Keycloak organization, ...) to a tenant. |
 | `users`, `user_identities` | shared, no tenant data | JIT-provisioned on the first request: `(issuer, subject) -> user`. A local password account is one identity under `LOCAL_AUTH_ISSUER` (subject = user id) plus a credential. |
 | `local_credentials`, `refresh_token_families`, `refresh_tokens`, `password_reset_tokens` | shared, **no privilege for `bi_app`** | Migration `0008` ([local accounts](authentication.md#local-accounts)): argon2id hash and lockout counters, refresh token families (SHA-256 of rotating tokens, revocation), reset tokens. Reached only through the `SECURITY DEFINER` functions `local_auth_*` (owner, not executable by `PUBLIC`); startup and `roles.sql` enforce the grants. |
@@ -153,6 +154,7 @@ The registry is written with the owner role (`DATABASE_MIGRATION_URL` by default
 uv run --project backend python -m backend.tenants create acme --name "Acme Inspection" \
   --issuer https://login.microsoftonline.com/<tid>/v2.0 --external-id <tid>
 uv run --project backend python -m backend.tenants add-identity acme --issuer <iss> --external-id <id>
+uv run --project backend python -m backend.tenants rename acme --name "Acme Inspection SA"  # display name
 uv run --project backend python -m backend.tenants list
 uv run --project backend python -m backend.tenants suspend acme    # or: activate acme
 # first tenant admin (RBAC): by token sub, or by email after a first sign-in

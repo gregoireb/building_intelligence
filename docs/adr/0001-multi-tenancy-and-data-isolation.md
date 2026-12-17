@@ -441,7 +441,9 @@ so it is dropped at teardown) and runs the app with it.
 4. **Runtime role guard test**: the app refuses to start when connected as a superuser/BYPASSRLS role.
 5. **API cross-tenant test**: seed tenants A and B; for every route in `app.routes` (enumerated, so
    new routes are covered automatically) call it as a user of A with B's ids: expect 404 and no
-   B data in the body.
+   B data in the body. Implemented by `tests/integration/test_tenant_isolation_routes.py`
+   (#178, every `/api/v1` route declares a case, `X-Tenant` spoofing included) and
+   `tests/integration/test_tenant_isolation_api.py`; a dedicated CI step runs them.
 6. **Agent/retrieval test**: call each agent tool and `search_similar_chunks` in A's context; assert
    no B chunk ids. Includes a small-tenant recall test (k results returned when the project has >= k
    chunks) to catch the HNSW post-filter regression.

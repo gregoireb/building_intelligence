@@ -1,4 +1,5 @@
-"""Tenant administration API (ADR 0002, plan step 12): members, tenant roles, IdP role mappings.
+"""Tenant administration API (ADR 0002, plan step 12): members, tenant roles, IdP role mappings,
+tenant settings (display name).
 
 Users are shared across tenants; these endpoints only ever list users through the current
 tenant's memberships (row-level security), so an admin sees their own tenant's members only.
@@ -27,6 +28,8 @@ from backend.api.schemas.access import (
     RoleMappingResponse,
     TenantMember,
     TenantMemberUpdate,
+    TenantSettings,
+    TenantSettingsUpdate,
 )
 from backend.core import local_auth
 from backend.core.config import settings
@@ -46,12 +49,13 @@ from backend.db.memberships import (
     update_tenant_membership,
     upsert_role_mapping,
 )
-from backend.db.tenancy import tenant_tx
+from backend.db.tenancy import get_tenant_by_slug, rename_current_tenant, tenant_tx
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 ManageUsers = Annotated[AuthContext, Depends(require_permission("tenant.manage_users"))]
 ManageRoles = Annotated[AuthContext, Depends(require_permission("tenant.manage_roles"))]
 AuditRead = Annotated[AuthContext, Depends(require_permission("audit.read"))]
+ManageSettings = Annotated[AuthContext, Depends(require_permission("tenant.manage_settings"))]
 
 
 def _to_member(row: dict[str, Any]) -> TenantMember:
@@ -95,6 +99,40 @@ def _member(conn: RequestConnection, auth: AuthContext, user_id: UUID) -> Tenant
         if member.user_id == str(user_id):
             return member
     raise HTTPException(status_code=404, detail="User not found.")
+
+
+# --------------------------------------------------------------------------- tenant settings
+
+
+@router.get("/tenant", response_model=TenantSettings)
+def get_tenant_settings(conn: RequestConnection, auth: ManageSettings) -> TenantSettings:
+    """The active tenant (id, slug, display name)."""
+    row = get_tenant_by_slug(conn, auth.tenant.slug)
+    if row is None or row["id"] != auth.tenant_id:  # pragma: no cover - resolved for this request
+        raise HTTPException(status_code=404, detail="Tenant not found.")
+    return TenantSettings(id=str(row["id"]), slug=str(row["slug"]), name=str(row["name"]))
+
+
+@router.patch("/tenant", response_model=TenantSettings)
+def patch_tenant_settings(
+    payload: TenantSettingsUpdate, conn: RequestConnection, auth: ManageSettings
+) -> TenantSettings:
+    """Rename the active tenant (display name only; the slug is immutable). Audited."""
+    try:
+        with tenant_tx(conn, auth.tenant):
+            before = conn.execute("SELECT name FROM tenants WHERE id = %s", (auth.tenant_id,)).fetchone()
+            row = rename_current_tenant(conn, payload.name)
+            if row is None:  # pragma: no cover - tenant_tx always sets the tenant
+                raise HTTPException(status_code=404, detail="Tenant not found.")
+            record_event(
+                conn,
+                "tenant.manage_settings",
+                f"tenant:{auth.tenant.slug}",
+                details={"change": "rename", "before": before["name"] if before else None, "after": row["name"]},
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return TenantSettings(id=str(row["id"]), slug=str(row["slug"]), name=str(row["name"]))
 
 
 # --------------------------------------------------------------------------- users

@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { AxiosError, AxiosHeaders, type InternalAxiosRequestConfig } from 'axios'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { TenantSettingsForm } from '../components/Admin/TenantSettingsForm'
 import { TenantUsers } from '../components/Admin/TenantUsers'
 import { Chat } from '../components/Chat/Chat'
 import { FileList } from '../components/FileList/FileList'
@@ -25,6 +26,9 @@ vi.mock('../services/api', async (importOriginal) => {
     updateTenantUser: vi.fn(),
     getMyAccess: vi.fn(),
     getCurrentUser: vi.fn(),
+    getAvailableTenants: vi.fn(),
+    getTenantSettings: vi.fn(),
+    renameTenant: vi.fn(),
   }
 })
 
@@ -166,6 +170,33 @@ describe('tenant administration', () => {
     expect(within(alert).getByText(/This change was refused/)).toBeInTheDocument()
     expect(within(alert).getByText(/at least one active tenant admin/)).toBeInTheDocument()
   })
+
+  it('lets a tenant admin rename the tenant', async () => {
+    mocked.getTenantSettings.mockResolvedValue({ id: 't-1', slug: 'acme', name: 'acme' })
+    mocked.renameTenant.mockResolvedValue({ id: 't-1', slug: 'acme', name: 'Acme Inspections' })
+    renderWithProviders(<TenantSettingsForm />, { access: makeAccess('tenant_admin') })
+
+    const input = await screen.findByLabelText('Display name')
+    const save = screen.getByRole('button', { name: 'Save' })
+    expect(save).toBeDisabled() // unchanged
+    await userEvent.clear(input)
+    await userEvent.type(input, '  Acme Inspections ')
+    await userEvent.click(save)
+
+    expect(mocked.renameTenant).toHaveBeenCalledWith('Acme Inspections')
+    expect(await screen.findByRole('status')).toHaveTextContent('Tenant renamed to Acme Inspections.')
+    expect(screen.getByText('acme', { selector: 'span' })).toBeInTheDocument() // slug, read-only
+  })
+
+  it('shows the rename error', async () => {
+    mocked.getTenantSettings.mockResolvedValue({ id: 't-1', slug: 'acme', name: 'Acme' })
+    mocked.renameTenant.mockRejectedValue(httpError(422, 'Tenant name must not be empty.'))
+    renderWithProviders(<TenantSettingsForm />, { access: makeAccess('tenant_admin') })
+
+    await userEvent.type(await screen.findByLabelText('Display name'), ' Co')
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Tenant name must not be empty.')
+  })
 })
 
 describe('app shell', () => {
@@ -186,6 +217,67 @@ describe('app shell', () => {
     renderWithProviders(<Layout />)
     expect(await screen.findByText('Member', { selector: 'span' })).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Admin' })).not.toBeInTheDocument()
+  })
+
+  it('shows tenant names in the switcher when the user has several tenants', async () => {
+    mocked.getCurrentUser.mockResolvedValue({
+      sub: 'u',
+      roles: [],
+      groups: [],
+      tenant_ids: ['org-a', 'org-b'],
+      available_tenants: [
+        { slug: 'acme', name: 'Acme Inspections' },
+        { slug: 'globex', name: 'Globex Engineering' },
+      ],
+    })
+    mocked.getMyAccess.mockResolvedValue(makeAccess('member'))
+    renderWithProviders(<Layout />)
+
+    const select = await screen.findByLabelText('Tenant')
+    expect(within(select).getAllByRole('option').map((option) => option.textContent)).toEqual([
+      'Acme Inspections',
+      'Globex Engineering',
+    ])
+    expect(select).toHaveValue('acme')
+    expect(mocked.getAvailableTenants).not.toHaveBeenCalled() // /me already listed them
+  })
+
+  it('keeps the switcher hidden with a single tenant', async () => {
+    mocked.getCurrentUser.mockResolvedValue({
+      sub: 'u',
+      roles: [],
+      groups: [],
+      available_tenants: [{ slug: 'acme', name: 'Acme Inspections' }],
+    })
+    mocked.getMyAccess.mockResolvedValue(makeAccess('member'))
+    renderWithProviders(<Layout />)
+
+    expect(await screen.findByText('Member', { selector: 'span' })).toBeInTheDocument()
+    expect(screen.queryByLabelText('Tenant')).not.toBeInTheDocument()
+    expect(screen.queryByText('Acme Inspections')).not.toBeInTheDocument()
+  })
+
+  it('shows tenant names in the tenant choice dialog', async () => {
+    mocked.getMyAccess.mockRejectedValueOnce(
+      httpError(400, {
+        error: 'tenant_selection_required',
+        message: 'pick',
+        tenants: ['acme', 'globex'],
+        available_tenants: [
+          { slug: 'acme', name: 'Acme Inspections' },
+          { slug: 'globex', name: 'Globex Engineering' },
+        ],
+      }),
+    )
+    mocked.getMyAccess.mockResolvedValue(makeAccess('member', [], { tenant: { id: 't-2', slug: 'globex' } }))
+    renderWithProviders(<Layout />)
+
+    const dialog = await screen.findByRole('dialog', { name: 'Choose a tenant' })
+    await userEvent.click(within(dialog).getByLabelText(/Globex Engineering/))
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Continue' }))
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(window.localStorage.getItem('bi.activeTenant')).toBe('globex')
   })
 
   it('asks which tenant to use when the backend requires a selection', async () => {

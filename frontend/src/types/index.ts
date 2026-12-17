@@ -139,6 +139,8 @@ export interface CurrentUser {
   tenant_id?: string | null
   tenant_ids?: string[]
   issuer?: string | null
+  /** Tenants the token lets the user select (older backends omit it). */
+  available_tenants?: TenantOption[]
 }
 
 // --------------------------------------------------------------------------- access (ADR 0002)
@@ -147,9 +149,23 @@ export type TenantRole = 'tenant_admin' | 'auditor' | 'member'
 export type ProjectRole = 'project_manager' | 'inspector' | 'reviewer' | 'viewer'
 export type MembershipStatus = 'active' | 'disabled'
 
+/** A tenant the user may select: `slug` goes in the X-Tenant header, `name` is shown. */
+export interface TenantOption {
+  slug: string
+  name: string
+}
+
 export interface TenantSummary {
   id: string
   slug: string
+  name?: string
+}
+
+/** GET/PATCH /api/v1/admin/tenant (tenant.manage_settings). */
+export interface TenantSettings {
+  id: string
+  slug: string
+  name: string
 }
 
 export interface ProjectPermissions {
@@ -171,6 +187,8 @@ export interface MeAccess {
   /** Tenant-level permissions (e.g. projects.create, audit.read). */
   permissions: string[]
   projects: ProjectPermissions[]
+  /** Tenants the caller may switch to, the active one included. */
+  available_tenants?: TenantOption[]
 }
 
 export interface ProjectMember {

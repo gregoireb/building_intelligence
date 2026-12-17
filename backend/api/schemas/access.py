@@ -10,9 +10,29 @@ TenantRoleName = Literal["tenant_admin", "auditor", "member"]
 ProjectRoleName = Literal["project_manager", "inspector", "reviewer", "viewer"]
 
 
+class TenantOption(BaseModel):
+    """A tenant the caller may select with the `X-Tenant` header."""
+
+    slug: str = Field(description="Value for the X-Tenant header.")
+    name: str = Field(description="Display name (defaults to the slug).")
+
+
 class TenantSummary(BaseModel):
     id: str
     slug: str
+    name: str = Field(default="", description="Display name of the tenant.")
+
+
+class TenantSettings(BaseModel):
+    """The active tenant, as a tenant admin manages it."""
+
+    id: str
+    slug: str = Field(description="Immutable identifier (X-Tenant value); changed by operators only.")
+    name: str
+
+
+class TenantSettingsUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=200, description="New display name (trimmed).")
 
 
 class ProjectPermissions(BaseModel):
@@ -37,6 +57,9 @@ class MeAccess(BaseModel):
     enforcement: Literal["off", "log", "enforce"]
     permissions: list[str] = Field(description="Tenant-level permissions (e.g. projects.create, audit.read).")
     projects: list[ProjectPermissions] = Field(description="Every project visible to the caller.")
+    available_tenants: list[TenantOption] = Field(
+        default_factory=list, description="Tenants the caller may switch to (the active one included)."
+    )
 
 
 class ProjectMember(BaseModel):

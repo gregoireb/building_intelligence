@@ -27,6 +27,7 @@ from backend.db.database import Connection
 
 TENANT_SLUG_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 DEFAULT_TENANT_SLUG = "default"
+TENANT_NAME_MAX_LENGTH = 200  # CHECK constraint of migration core/0011
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +133,16 @@ def find_tenants_by_ids(conn: Connection, tenant_ids: Sequence[str]) -> list[dic
     ).fetchall()
 
 
+def rename_current_tenant(conn: Connection, name: str) -> dict[str, Any] | None:
+    """Rename the transaction's tenant (runtime role, inside `tenant_tx`); its new row.
+
+    Goes through the SECURITY DEFINER function `tenant_set_name` (migration 0011): the runtime
+    role cannot write `tenants`, and the function only updates the row of `app_current_tenant()`.
+    """
+    cleaned = validate_tenant_name(name)
+    return conn.execute("SELECT id, slug, name FROM tenant_set_name(%s)", (cleaned,)).fetchone()
+
+
 # --------------------------------------------------------------------------- users
 
 
@@ -220,15 +231,37 @@ def validate_tenant_slug(slug: str) -> str:
     return slug
 
 
-def create_tenant(conn: Connection, slug: str, name: str) -> dict[str, Any]:
-    """Insert a tenant and return it."""
-    validate_tenant_slug(slug)
-    if not name.strip():
+def validate_tenant_name(name: str) -> str:
+    """Return the trimmed display name, or raise ValueError when blank or too long."""
+    cleaned = (name or "").strip()
+    if not cleaned:
         raise ValueError("Tenant name must not be empty.")
+    if len(cleaned) > TENANT_NAME_MAX_LENGTH:
+        msg = f"Tenant name must be at most {TENANT_NAME_MAX_LENGTH} characters."
+        raise ValueError(msg)
+    return cleaned
+
+
+def create_tenant(conn: Connection, slug: str, name: str | None = None) -> dict[str, Any]:
+    """Insert a tenant and return it. The display name defaults to the slug."""
+    validate_tenant_slug(slug)
+    display_name = validate_tenant_name(name) if name is not None else slug
     return conn.execute(
         "INSERT INTO tenants (slug, name) VALUES (%s, %s) RETURNING id, slug, name, status, created_at",
-        (slug, name.strip()),
+        (slug, display_name),
     ).fetchone()
+
+
+def set_tenant_name(conn: Connection, slug: str, name: str) -> dict[str, Any]:
+    """Rename the tenant `slug` (owner role, tenant CLI) and return its row."""
+    row = conn.execute(
+        "UPDATE tenants SET name = %s WHERE slug = %s RETURNING id, slug, name, status",
+        (validate_tenant_name(name), slug),
+    ).fetchone()
+    if row is None:
+        msg = f"Tenant '{slug}' does not exist."
+        raise TenantNotFoundError(msg)
+    return row
 
 
 def add_tenant_identity(conn: Connection, slug: str, issuer: str, external_id: str) -> None:

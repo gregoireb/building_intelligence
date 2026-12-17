@@ -25,7 +25,9 @@ Browser (SPA)                         Identity provider                Backend (
   token. `frontend/src/services/api.ts` adds the bearer token to every request; on `401` it renews
   the token once and replays the request, otherwise it restarts the login.
   It also sends `X-Tenant` with the tenant picked in the top bar (kept in `localStorage`; a
-  picker opens on `400 tenant_selection_required`, a stale choice is dropped on `403`). The UI
+  picker opens on `400 tenant_selection_required`, a stale choice is dropped on `403`; both show
+  tenant display names from `available_tenants`, and the switcher stays hidden for a user with a
+  single tenant; a tenant admin renames the tenant under Admin > Tenant). The UI
   reads `GET /api/v1/me/access` through `can(permission, { projectId, ownerId })`
   (`services/permissions.ts`) and the `<Can>` component to hide actions the role cannot perform;
   switching tenant resets the React Query cache. The backend stays authoritative.
@@ -38,7 +40,10 @@ Browser (SPA)                         Identity provider                Backend (
   - Missing or invalid token → `401` with a `WWW-Authenticate: Bearer` header.
     Provider unreachable → `503`.
   - `GET /health` stays open.
-- `GET /api/v1/me` returns the current user (from the token; no database lookup).
+- `GET /api/v1/me` returns the current user (from the token) plus `available_tenants`:
+  `[{"slug", "name"}]`, the active tenants the token lets the user select with `X-Tenant` (the
+  tenant switcher's options). It is best effort: `[]` when the database is unreachable, when the
+  token maps to no tenant, or when a local session has ended (the identity is still returned).
 - Project routes then resolve the **tenant** of the request (see [Tenants](#tenants)).
 
 ### `CurrentUser`
@@ -84,7 +89,8 @@ every project route:
    the token already allows; naming any other tenant is `403`.
 3. No candidate (unknown or unmapped organization, no tenant claim, suspended tenant) → `403`.
    Several candidates and no header → `400` with
-   `{"error": "tenant_selection_required", "tenants": ["<slug>", ...]}`.
+   `{"error": "tenant_selection_required", "tenants": ["<slug>", ...], "available_tenants":
+   [{"slug": "<slug>", "name": "<display name>"}, ...]}` (`tenants` is kept for older clients).
 4. The user is provisioned just in time in `users` / `user_identities` (keyed by `iss` + `sub`;
    email and display name refreshed at most every 5 minutes) and its id recorded on the rows it
    creates.
@@ -151,12 +157,13 @@ Then manage everything through the API (tenant admins):
 
 | Endpoint | Permission |
 |----------|------------|
-| `GET /api/v1/me/access` | any member: tenant role, tenant permissions, per-project permissions (for a frontend `can()` helper) |
+| `GET /api/v1/me/access` | any member: tenant (`id`, `slug`, `name`), tenant role, tenant permissions, per-project permissions (for a frontend `can()` helper), `available_tenants` |
 | `GET/POST /api/v1/projects/{id}/members`, `PATCH/DELETE .../members/{user_id}` | `projects.read` (list) / `projects.manage_members` (POST takes `user_id` or the member's `email`) |
 | `GET /api/v1/admin/users[/{user_id}]`, `DELETE /api/v1/admin/users/{user_id}` | `tenant.manage_users` |
 | `PATCH /api/v1/admin/users/{user_id}` (`tenant_role`, `can_create_projects`, `status`) | `tenant.manage_roles` |
 | `GET/POST/DELETE /api/v1/admin/role-mappings` (`?idp_value=` on delete) | `tenant.manage_roles` |
 | `GET /api/v1/admin/audit-events` | `audit.read` (tenant admins, auditors) |
+| `GET/PATCH /api/v1/admin/tenant` (`{"name": ...}`, 1-200 characters; the slug never changes) | `tenant.manage_settings` (audited as `tenant.manage_settings`, resource `tenant:<slug>`, before/after names) |
 
 The last active tenant admin cannot be demoted, disabled or removed (`409`). Users are shared
 across tenants but only listed through the tenant's memberships. Removing a member who still

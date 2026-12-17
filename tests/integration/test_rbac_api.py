@@ -219,6 +219,8 @@ def _request_kwargs(method: str, path: str, w: World) -> dict[str, Any]:
         return {"json": {"project_role": "project_manager"}}
     if method == "PATCH" and path == "/api/v1/admin/users/{user_id}":
         return {"json": {"can_create_projects": True}}
+    if method == "PATCH" and path == "/api/v1/admin/tenant":
+        return {"json": {"name": "Tenant A (renamed in matrix)"}}
     if path == "/api/v1/admin/role-mappings" and method == "POST":
         return {"json": {"idp_value": "matrix-group", "tenant_role": "member"}}
     if path == "/api/v1/admin/invitations" and method == "POST":

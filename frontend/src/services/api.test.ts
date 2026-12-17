@@ -83,21 +83,59 @@ describe('X-Tenant header', () => {
     expect(getActiveTenant()).toBeNull()
   })
 
-  it('discovers the available tenants without the header', async () => {
+  it('reads the available tenants with their names from /me, without the header', async () => {
     setActiveTenant('acme')
     respondWith(() => ({
-      status: 400,
-      data: { detail: { error: 'tenant_selection_required', message: 'pick', tenants: ['acme', 'globex'] } },
+      status: 200,
+      data: {
+        sub: 'u',
+        roles: [],
+        groups: [],
+        available_tenants: [
+          { slug: 'acme', name: 'Acme Inspections' },
+          { slug: 'globex', name: 'Globex' },
+        ],
+      },
     }))
-    await expect(getAvailableTenants()).resolves.toEqual(['acme', 'globex'])
+    await expect(getAvailableTenants()).resolves.toEqual([
+      { slug: 'acme', name: 'Acme Inspections' },
+      { slug: 'globex', name: 'Globex' },
+    ])
+    expect(seen.map((config) => config.url)).toEqual(['/api/v1/me'])
     expect(tenantHeader(seen[0])).toBeUndefined()
     expect(getActiveTenant()).toBe('acme')
+  })
+
+  it('falls back to the selection error of older backends (slugs only)', async () => {
+    setActiveTenant('acme')
+    respondWith((config) =>
+      config.url === '/api/v1/me'
+        ? { status: 200, data: { sub: 'u', roles: [], groups: [] } }
+        : { status: 400, data: { detail: { error: 'tenant_selection_required', message: 'pick', tenants: ['acme', 'globex'] } } },
+    )
+    await expect(getAvailableTenants()).resolves.toEqual([
+      { slug: 'acme', name: 'acme' },
+      { slug: 'globex', name: 'globex' },
+    ])
+    expect(seen.map(tenantHeader)).toEqual([undefined, undefined])
   })
 })
 
 describe('error helpers', () => {
   it('reads the tenant list of a tenant_selection_required answer', () => {
-    expect(getTenantSelection(httpError(400, { error: 'tenant_selection_required', tenants: ['a', 'b'] }))).toEqual(['a', 'b'])
+    expect(getTenantSelection(httpError(400, { error: 'tenant_selection_required', tenants: ['a', 'b'] }))).toEqual([
+      { slug: 'a', name: 'a' },
+      { slug: 'b', name: 'b' },
+    ])
+    expect(
+      getTenantSelection(
+        httpError(400, {
+          error: 'tenant_selection_required',
+          tenants: ['a'],
+          available_tenants: [{ slug: 'a', name: 'Alpha' }],
+        }),
+      ),
+    ).toEqual([{ slug: 'a', name: 'Alpha' }])
     expect(getTenantSelection(httpError(400, 'bad request'))).toBeNull()
     expect(getTenantSelection(httpError(403, 'nope'))).toBeNull()
   })

@@ -138,7 +138,9 @@ BEGIN
     FOR obj IN
         SELECT p.oid::regprocedure AS signature
         FROM pg_proc p
-        WHERE p.pronamespace = 'public'::regnamespace AND p.proname LIKE 'local\_auth\_%'
+        WHERE p.pronamespace = 'public'::regnamespace
+          -- tenant_set_name (migration 0011): a tenant admin renames their own tenant only.
+          AND (p.proname LIKE 'local\_auth\_%' OR p.proname = 'tenant_set_name')
     LOOP
         EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', obj.signature);
         EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %I', obj.signature, app_role);

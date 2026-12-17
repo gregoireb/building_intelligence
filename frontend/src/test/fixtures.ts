@@ -10,7 +10,7 @@ export function makeAccess(
   overrides: Partial<MeAccess> = {},
 ): MeAccess {
   const tenantPermissions: Record<TenantRole, string[]> = {
-    tenant_admin: ['audit.read', 'corpora.manage', 'projects.create', 'tenant.manage_modules', 'tenant.manage_roles', 'tenant.manage_users'],
+    tenant_admin: ['audit.read', 'corpora.manage', 'projects.create', 'tenant.manage_modules', 'tenant.manage_roles', 'tenant.manage_settings', 'tenant.manage_users'],
     auditor: ['audit.read'],
     member: [],
   }

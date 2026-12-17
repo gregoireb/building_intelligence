@@ -101,6 +101,7 @@ Permissions are strings `<module>.<action>`. `own` = only on resources the user 
 | **Tenant administration** | | | | | | |
 | `tenant.manage_users` / `tenant.manage_roles` | yes | - | - | - | - | - |
 | `tenant.manage_modules` | yes | - | - | - | - | - |
+| `tenant.manage_settings` (tenant display name, #213) | yes | - | - | - | - | - |
 | `audit.read` | yes | - | - | - | - | yes |
 
 Notes:

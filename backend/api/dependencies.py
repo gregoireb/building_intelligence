@@ -125,7 +125,12 @@ def get_tenant_context(
     except TenantSelectionRequiredError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"error": "tenant_selection_required", "message": str(exc), "tenants": exc.candidates},
+            detail={
+                "error": "tenant_selection_required",
+                "message": str(exc),
+                "tenants": exc.candidates,  # slugs (kept for older clients)
+                "available_tenants": exc.tenants,  # [{slug, name}]
+            },
         ) from exc
     return TenantContext(tenant_id=tenant["id"], slug=str(tenant["slug"]), user_id=user_id)
 
