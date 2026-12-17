@@ -7,6 +7,7 @@ In `dev` and `test` environments the checks only log warnings. In any other envi
 from __future__ import annotations
 
 import logging
+from urllib.parse import urlsplit
 
 from psycopg.conninfo import conninfo_to_dict
 
@@ -64,6 +65,11 @@ def find_security_problems(config: Settings) -> list[str]:
         problems.append("OIDC_ISSUER_URL must use https.")
     if config.LOCAL_AUTH_ENABLED:
         problems.extend(_local_auth_problems(config))
+    if config.RATE_LIMIT_ENABLED and config.RATE_LIMIT_STORE == "memory" and config.API_INSTANCES > 1:
+        problems.append(
+            f"RATE_LIMIT_STORE must be 'redis' with API_INSTANCES={config.API_INSTANCES}: the memory "
+            "store is per process, so every rate limit would be multiplied by the instance count."
+        )
     return problems
 
 
@@ -101,6 +107,32 @@ def security_warnings(config: Settings) -> list[str]:
             "LOCAL_AUTH_NOTIFIER=console writes one-time invitation and password-reset links to the "
             "server's stderr; restrict access to the logs until email delivery exists."
         )
+    warnings.extend(_rate_limit_warnings(config))
+    return warnings
+
+
+def _rate_limit_warnings(config: Settings) -> list[str]:
+    if not config.RATE_LIMIT_ENABLED:
+        return []
+    if config.RATE_LIMIT_STORE == "memory":
+        return [
+            "RATE_LIMIT_STORE=memory keeps rate limits per process; use RATE_LIMIT_STORE=redis and "
+            "set API_INSTANCES as soon as more than one worker or replica serves traffic."
+        ]
+    warnings: list[str] = []
+    if config.LOCAL_AUTH_ENABLED and config.RATE_LIMIT_ON_STORE_ERROR == "open":
+        warnings.append(
+            "RATE_LIMIT_ON_STORE_ERROR=open lifts the login rate limits while Redis is down; "
+            "'auto' fails closed on the auth endpoints."
+        )
+    url = config.REDIS_URL
+    try:
+        parsed = urlsplit(url)
+        has_password = bool(parsed.password)
+    except ValueError:
+        has_password = False
+    if not url.startswith("unix://") and not has_password:
+        warnings.append("REDIS_URL has no password; require AUTH (or an ACL user) on the Redis server.")
     return warnings
 
 

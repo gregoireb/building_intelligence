@@ -114,11 +114,26 @@ class Settings(BaseSettings):
     # Wall-clock limit for one chat answer (agent + LLM); the request returns 504 past it.
     CHAT_TIMEOUT_SECONDS: int = 180
 
-    # In-process rate limiting (token bucket per user `sub`, or per client IP when auth is off).
-    # Per worker process: with several workers the effective limit is multiplied.
+    # Rate limiting (token bucket per user `sub`, or per client IP when auth is off).
     RATE_LIMIT_ENABLED: bool = True
     RATE_LIMIT_CHAT_PER_MINUTE: int = 20
     RATE_LIMIT_UPLOAD_PER_MINUTE: int = 30
+    # Bucket store. `memory`: per worker process (N workers/replicas multiply the limit; reset on
+    # restart). `redis`: shared by every process through REDIS_URL (atomic Lua script).
+    RATE_LIMIT_STORE: Literal["memory", "redis"] = "memory"
+    # e.g. redis://:<password>@redis:6379/0, or rediss:// for TLS. Required with the redis store.
+    REDIS_URL: str = ""
+    RATE_LIMIT_REDIS_PREFIX: str = "bi:ratelimit:"
+    # Socket connect/read timeout of every Redis call.
+    RATE_LIMIT_REDIS_TIMEOUT_SECONDS: float = 0.25
+    # After a Redis error Redis is skipped for this long; also the Retry-After when failing closed.
+    RATE_LIMIT_REDIS_RETRY_SECONDS: int = 5
+    # What a limiter does when Redis cannot answer: `open` (allow, log a warning), `closed` (429),
+    # or `auto`: closed for the auth endpoints in staging/prod, open everywhere else.
+    RATE_LIMIT_ON_STORE_ERROR: Literal["auto", "open", "closed"] = "auto"
+    # Number of API processes serving traffic (replicas x uvicorn workers). In staging/prod a value
+    # above 1 with RATE_LIMIT_STORE=memory stops startup (every limit would be multiplied).
+    API_INSTANCES: int = 1
     API_HOST: str = "0.0.0.0"
     API_PORT: int = 8000
     LOG_LEVEL: str = "INFO"
@@ -251,7 +266,13 @@ class Settings(BaseSettings):
         """Connection string used to run migrations (owner role)."""
         return self.DATABASE_MIGRATION_URL or self.DATABASE_URL
 
-    @field_validator("DB_MIGRATE_ON_STARTUP", "AUTH_ENFORCEMENT", mode="before")
+    @field_validator(
+        "DB_MIGRATE_ON_STARTUP",
+        "AUTH_ENFORCEMENT",
+        "RATE_LIMIT_STORE",
+        "RATE_LIMIT_ON_STORE_ERROR",
+        mode="before",
+    )
     @classmethod
     def _normalize_migrate_mode(cls, value: object) -> object:
         return value.strip().lower() if isinstance(value, str) else value
@@ -360,6 +381,18 @@ class Settings(BaseSettings):
             if missing:
                 msg = f"AUTH_ENABLED=true requires: {', '.join(missing)} (or LOCAL_AUTH_ENABLED=true alone)."
                 raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
+    def _check_rate_limit_settings(self) -> Settings:
+        """A Redis store needs a URL; counts and timeouts must be positive."""
+        if self.RATE_LIMIT_STORE == "redis" and not self.REDIS_URL.strip():
+            raise ValueError("RATE_LIMIT_STORE=redis requires REDIS_URL.")
+        if self.RATE_LIMIT_REDIS_TIMEOUT_SECONDS <= 0 or self.RATE_LIMIT_REDIS_RETRY_SECONDS <= 0:
+            msg = "RATE_LIMIT_REDIS_TIMEOUT_SECONDS and RATE_LIMIT_REDIS_RETRY_SECONDS must be positive."
+            raise ValueError(msg)
+        if self.API_INSTANCES < 1:
+            raise ValueError("API_INSTANCES must be at least 1.")
         return self
 
     @property
