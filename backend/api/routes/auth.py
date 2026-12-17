@@ -1,4 +1,4 @@
-"""Local accounts: login, refresh, logout, password change/reset, invitation acceptance.
+"""Local accounts: login (with MFA), refresh, logout, password change/reset, invitations, MFA.
 
 All routes live under `/api/v1/auth` and are off (404) unless LOCAL_AUTH_ENABLED (except
 `GET /config`). They run before a tenant is known; see docs/authentication.md#local-accounts for
@@ -13,6 +13,9 @@ Protections:
   for password changes.
 - Generic errors: login failures are always `401 Invalid email or password.`; reset requests
   always answer `202`.
+- MFA: a login of an account with a TOTP factor answers an `MfaChallengeResponse`; the session
+  opens at `POST /login/mfa`. Codes are limited per challenge (attempts), per user (rate limit)
+  and count towards the account lockout; each TOTP time step is accepted once (replay).
 - Audit: `auth.*` events in the user's tenants (`backend.core.local_auth.audit_for_user`).
 """
 
@@ -34,6 +37,16 @@ from backend.api.schemas.auth import (
     InvitationAccept,
     LocalUser,
     LoginRequest,
+    MfaChallengeResponse,
+    MfaCodeRequest,
+    MfaConfirmRequest,
+    MfaConfirmResponse,
+    MfaDisableRequest,
+    MfaEnrollRequest,
+    MfaEnrollResponse,
+    MfaStatus,
+    MfaVerifyRequest,
+    RecoveryCodesResponse,
     PasswordChangeRequest,
     PasswordReset,
     PasswordResetRequest,
@@ -156,6 +169,22 @@ def token_response(response: Response, session: local_auth.Session, delivery: Li
         refresh_token=body_token,
         user=LocalUser(id=str(session.user_id), email=session.email, display_name=session.display_name),
         tenants=[TenantSummary(id=str(t["id"]), slug=str(t["slug"])) for t in session.tenants],
+        amr=list(session.amr),
+        mfa_enrollment_required=session.mfa_enrollment_required,
+    )
+
+
+def challenge_response(challenge: local_auth.MfaChallenge) -> MfaChallengeResponse:
+    return MfaChallengeResponse(mfa_token=challenge.mfa_token, expires_in=challenge.expires_in, methods=challenge.methods)
+
+
+def _login_audit(conn: RequestConnection, session: local_auth.Session, ip: str) -> None:
+    local_auth.audit_for_user(
+        conn,
+        session.user_id,
+        "auth.login",
+        details={"ip": ip, "session_id": str(session.session_id), "amr": list(session.amr)},
+        tenants=[{"tenant_id": t["id"], "slug": t["slug"]} for t in session.tenants],
     )
 
 
@@ -184,14 +213,16 @@ def get_auth_config(_: Anonymous) -> AuthConfig:
         oidc_enabled=settings.oidc_enabled,
         local_auth_enabled=settings.local_auth_enabled,
         refresh_token_delivery=delivery,
+        mfa_methods=list(local_auth.MFA_METHODS) if settings.local_auth_enabled else [],
     )
 
 
-@router.post("/login", response_model=TokenResponse, dependencies=GUARDS)
+@router.post("/login", response_model=TokenResponse | MfaChallengeResponse, dependencies=GUARDS)
 def login(
     payload: LoginRequest, request: Request, response: Response, conn: RequestConnection, _: Anonymous
-) -> TokenResponse:
-    """Email + password → access token (+ refresh cookie). Any failure: 401, same message."""
+) -> TokenResponse | MfaChallengeResponse:
+    """Email + password → access token (+ refresh cookie), or an MFA challenge when the account
+    has a second factor (no token before `/login/mfa`). Any failure: 401, same message."""
     _check_delivery(payload.token_delivery)
     ip = _limit_ip(request)
     email = normalize_email(payload.email)
@@ -206,13 +237,43 @@ def login(
         else:
             logger.info("Local login failed for an unknown account.")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
-    local_auth.audit_for_user(
-        conn,
-        session.user_id,
-        "auth.login",
-        details={"ip": ip, "session_id": str(session.session_id)},
-        tenants=[{"tenant_id": t["id"], "slug": t["slug"]} for t in session.tenants],
-    )
+    if isinstance(session, local_auth.MfaChallenge):
+        local_auth.audit_for_user(conn, session.user_id, "auth.mfa_challenge", details={"ip": ip})
+        return challenge_response(session)
+    _login_audit(conn, session, ip)
+    return token_response(response, session, payload.token_delivery)
+
+
+def _second_factor_failure(conn: RequestConnection, exc: local_auth.SecondFactorError, action: str, ip: str) -> HTTPException:
+    if exc.user_id is not None:
+        local_auth.audit_for_user(conn, exc.user_id, action, outcome="denied", details={"reason": exc.reason, "ip": ip})
+    return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
+
+
+@router.post("/login/mfa", response_model=TokenResponse, dependencies=GUARDS)
+def login_mfa(
+    payload: MfaVerifyRequest, request: Request, response: Response, conn: RequestConnection, _: Anonymous
+) -> TokenResponse:
+    """Second login step: the challenge token + a TOTP or recovery code → access token.
+
+    `401 Invalid verification code.` for a wrong, replayed or used code and for an unknown,
+    expired or spent challenge (LOCAL_AUTH_MFA_CHALLENGE_MAX_ATTEMPTS); restart at `/login` then.
+    """
+    _check_delivery(payload.token_delivery)
+    ip = _limit_ip(request)
+    try:
+        session = local_auth.verify_mfa_login(
+            conn,
+            payload.mfa_token,
+            payload.code,
+            # Per account, whatever the challenge or client: bounds guessing across challenges.
+            before_check=lambda user_id: enforce_limit(
+                "mfa_verify", settings.RATE_LIMIT_LOGIN_PER_MINUTE, str(user_id)
+            ),
+        )
+    except local_auth.SecondFactorError as exc:
+        raise _second_factor_failure(conn, exc, "auth.mfa_verify", ip) from exc
+    _login_audit(conn, session, ip)
     return token_response(response, session, payload.token_delivery)
 
 
@@ -290,7 +351,9 @@ def change_password(
     enforce_limit("password_change", settings.RATE_LIMIT_LOGIN_PER_MINUTE, user.sub)
     user_id = UUID(user.sub)
     try:
-        session = local_auth.change_password(conn, user_id, payload.current_password, payload.new_password)
+        session = local_auth.change_password(
+            conn, user_id, payload.current_password, payload.new_password, amr=_amr_of(user)
+        )
     except PasswordPolicyError as exc:
         raise _policy_error(exc) from exc
     except local_auth.LocalAccountError as exc:
@@ -334,12 +397,13 @@ def reset_password(payload: PasswordReset, request: Request, conn: RequestConnec
     local_auth.audit_for_user(conn, user_id, "auth.password_reset", details={"ip": ip})
 
 
-@router.post("/invitations/accept", response_model=TokenResponse, dependencies=GUARDS)
+@router.post("/invitations/accept", response_model=TokenResponse | MfaChallengeResponse, dependencies=GUARDS)
 def accept_invitation(
     payload: InvitationAccept, request: Request, response: Response, conn: RequestConnection, _: Anonymous
-) -> TokenResponse:
+) -> TokenResponse | MfaChallengeResponse:
     """Accept an invitation: new email → creates the account with `password`; existing local
-    account → `password` must be its current password. Signs the user in."""
+    account → `password` must be its current password. Signs the user in (an account with MFA
+    gets an MFA challenge to complete at `/login/mfa`)."""
     _check_delivery(payload.token_delivery)
     _limit_ip(request)
     try:
@@ -348,4 +412,108 @@ def accept_invitation(
         raise _policy_error(exc) from exc
     except local_auth.InvalidTokenError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    if isinstance(session, local_auth.MfaChallenge):
+        return challenge_response(session)
     return token_response(response, session, payload.token_delivery)
+
+
+# --------------------------------------------------------------------------- MFA (signed in)
+
+
+def _amr_of(user: CurrentUser) -> list[str]:
+    amr = user.claims.get("amr")
+    return [str(method) for method in amr] if isinstance(amr, list) else []
+
+
+def _limit_mfa_change(request: Request, user: CurrentUser) -> str:
+    ip = _limit_ip(request)
+    enforce_limit("mfa_manage", settings.RATE_LIMIT_LOGIN_PER_MINUTE, user.sub)
+    return ip
+
+
+@router.get("/mfa", response_model=MfaStatus, dependencies=[Depends(require_local_auth)])
+def get_mfa_status(conn: RequestConnection, user: LocalUserDep) -> MfaStatus:
+    """Second-factor state of the signed-in local account and the tenants that require one."""
+    return MfaStatus(**local_auth.mfa_status(conn, UUID(user.sub), _amr_of(user)))
+
+
+@router.post("/mfa/enroll", response_model=MfaEnrollResponse, dependencies=GUARDS)
+def enroll_mfa(payload: MfaEnrollRequest, request: Request, conn: RequestConnection, user: LocalUserDep) -> MfaEnrollResponse:
+    """Start a TOTP enrolment (current password required). The secret is returned once; MFA is
+    not active until `/mfa/enroll/confirm`. Restarting replaces a pending secret."""
+    ip = _limit_mfa_change(request, user)
+    user_id = UUID(user.sub)
+    try:
+        enrollment = local_auth.begin_mfa_enrollment(conn, user_id, payload.password)
+    except local_auth.MfaStateError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except local_auth.LocalAccountError as exc:
+        local_auth.audit_for_user(conn, user_id, "auth.mfa_enroll", outcome="denied", details={"reason": "password", "ip": ip})
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    local_auth.audit_for_user(conn, user_id, "auth.mfa_enroll", details={"ip": ip, "step": "started"})
+    return MfaEnrollResponse(secret=enrollment.secret, otpauth_uri=enrollment.otpauth_uri)
+
+
+@router.post("/mfa/enroll/confirm", response_model=MfaConfirmResponse, dependencies=GUARDS)
+def confirm_mfa(
+    payload: MfaConfirmRequest, request: Request, response: Response, conn: RequestConnection, user: LocalUserDep
+) -> MfaConfirmResponse:
+    """Activate MFA with a code from the app: returns the recovery codes (once) and a new
+    MFA-verified session; every other session of the user ends."""
+    _check_delivery(payload.token_delivery)
+    ip = _limit_mfa_change(request, user)
+    user_id = UUID(user.sub)
+    try:
+        session, codes = local_auth.confirm_mfa_enrollment(conn, user_id, payload.code)
+    except local_auth.MfaStateError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except local_auth.SecondFactorError as exc:
+        local_auth.audit_for_user(conn, user_id, "auth.mfa_enroll", outcome="denied", details={"reason": exc.reason, "ip": ip})
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    local_auth.audit_for_user(
+        conn, user_id, "auth.mfa_enroll", details={"ip": ip, "step": "confirmed", "session_id": str(session.session_id)}
+    )
+    token = token_response(response, session, payload.token_delivery)
+    return MfaConfirmResponse(**token.model_dump(), recovery_codes=codes)
+
+
+@router.post("/mfa/disable", response_model=TokenResponse, dependencies=GUARDS)
+def disable_mfa(
+    payload: MfaDisableRequest, request: Request, response: Response, conn: RequestConnection, user: LocalUserDep
+) -> TokenResponse:
+    """Turn MFA off: current password + a TOTP or recovery code. Ends every session, opens a new one."""
+    _check_delivery(payload.token_delivery)
+    ip = _limit_mfa_change(request, user)
+    user_id = UUID(user.sub)
+    try:
+        session = local_auth.disable_mfa(conn, user_id, payload.password, payload.code)
+    except local_auth.MfaStateError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except local_auth.LocalAccountError as exc:
+        local_auth.audit_for_user(conn, user_id, "auth.mfa_disable", outcome="denied", details={"reason": "password", "ip": ip})
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except local_auth.SecondFactorError as exc:
+        local_auth.audit_for_user(conn, user_id, "auth.mfa_disable", outcome="denied", details={"reason": exc.reason, "ip": ip})
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    local_auth.audit_for_user(conn, user_id, "auth.mfa_disable", details={"ip": ip, "session_id": str(session.session_id)})
+    return token_response(response, session, payload.token_delivery)
+
+
+@router.post("/mfa/recovery-codes", response_model=RecoveryCodesResponse, dependencies=GUARDS)
+def regenerate_recovery_codes(
+    payload: MfaCodeRequest, request: Request, conn: RequestConnection, user: LocalUserDep
+) -> RecoveryCodesResponse:
+    """Replace the recovery codes (a current TOTP code is required); shown once."""
+    ip = _limit_mfa_change(request, user)
+    user_id = UUID(user.sub)
+    try:
+        codes = local_auth.regenerate_recovery_codes(conn, user_id, payload.code)
+    except local_auth.MfaStateError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except local_auth.SecondFactorError as exc:
+        local_auth.audit_for_user(
+            conn, user_id, "auth.mfa_recovery_codes", outcome="denied", details={"reason": exc.reason, "ip": ip}
+        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    local_auth.audit_for_user(conn, user_id, "auth.mfa_recovery_codes", details={"ip": ip})
+    return RecoveryCodesResponse(recovery_codes=codes)

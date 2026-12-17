@@ -35,9 +35,11 @@ from backend.api.dependencies import CurrentUserDep, RequestConnection, TenantDe
 from backend.core import rbac
 from backend.core.auth import CurrentUser
 from backend.core.config import settings
+from backend.core.local_auth import has_second_factor
 from backend.core.rbac import ProjectRole, TenantRole
 from backend.db.audit import record_event
 from backend.db.database import Connection
+from backend.db.local_accounts import get_security_policy
 from backend.db.memberships import get_project_role, sync_tenant_membership
 from backend.db.tenancy import TenantContext, tenant_tx
 
@@ -223,10 +225,15 @@ def get_auth_context(user: CurrentUserDep, tenant: TenantDep, conn: RequestConne
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Unknown user.")
     asserted = None if settings.AUTH_ENABLED else _dev_tenant_role(user.roles)
     local = user.auth_method == "local"
+    mfa_missing = False
     with tenant_tx(conn, tenant):
         row = sync_tenant_membership(
             conn, tenant.user_id, idp_values=[*user.roles, *user.groups], asserted=asserted, provision=not local
         )
+        if local and row is not None and not has_second_factor(user.claims.get("amr")):
+            mfa_missing = bool(get_security_policy(conn)["mfa_required"])
+    if mfa_missing:
+        _refuse_without_mfa(conn, tenant, tenant.user_id)
     if row is None:  # local account without (or removed from) membership: invitations only
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No access to a tenant with this identity.")
     role = rbac.parse_tenant_role(row["tenant_role"]) or TenantRole.MEMBER
@@ -250,6 +257,28 @@ def get_auth_context(user: CurrentUserDep, tenant: TenantDep, conn: RequestConne
             always=True,
         )
     return auth
+
+
+def _refuse_without_mfa(conn: Connection, tenant: TenantContext, user_id: UUID) -> None:
+    """403 `mfa_required`: the tenant's policy requires a second factor this session lacks.
+
+    Local accounts only (OIDC providers enforce their own MFA). The SPA sends the user to the
+    enrolment screen (or the second login step) on this error.
+    """
+    try:
+        with tenant_tx(conn, tenant):
+            record_event(
+                conn, "tenant.access", f"tenant:{tenant.slug}", outcome="denied", details={"reason": "mfa_required"}
+            )
+    except Exception:  # noqa: BLE001 - auditing must not turn the denial into a 500
+        logger.exception("Could not audit an MFA policy denial.")
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={
+            "error": "mfa_required",
+            "message": "This organization requires two-factor authentication. Set it up in your account security settings.",
+        },
+    )
 
 
 AuthDep = Annotated[AuthContext, Depends(get_auth_context)]

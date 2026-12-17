@@ -242,3 +242,118 @@ def mark_invitation_accepted(conn: Connection, invitation_id: UUID, user_id: UUI
     conn.execute(
         "UPDATE tenant_invitations SET accepted_at = now(), accepted_by = %s WHERE id = %s", (user_id, invitation_id)
     )
+
+
+# --------------------------------------------------------------------------- MFA (core/0009)
+
+
+@dataclass(frozen=True)
+class MfaState:
+    secret_ciphertext: str
+    confirmed_at: Any  # datetime | None
+    last_used_step: int | None
+    recovery_codes_remaining: int
+
+    @property
+    def enabled(self) -> bool:
+        return self.confirmed_at is not None
+
+
+def mfa_state(conn: Connection, user_id: UUID) -> MfaState | None:
+    row = conn.execute("SELECT * FROM local_auth_mfa_state(%s)", (user_id,)).fetchone()
+    return MfaState(**row) if row else None
+
+
+def mfa_begin(conn: Connection, user_id: UUID, ciphertext: str) -> bool:
+    """Store a pending secret (replacing a pending one); False when MFA is already active."""
+    return bool(conn.execute("SELECT local_auth_mfa_begin(%s, %s) AS ok", (user_id, ciphertext)).fetchone()["ok"])
+
+
+def mfa_confirm(conn: Connection, user_id: UUID, step: int, code_hashes: list[bytes]) -> bool:
+    return bool(
+        conn.execute(
+            "SELECT local_auth_mfa_confirm(%s, %s, %s) AS ok", (user_id, step, code_hashes)
+        ).fetchone()["ok"]
+    )
+
+
+def mfa_use_step(conn: Connection, user_id: UUID, step: int, new_ciphertext: str | None = None) -> bool:
+    """Record an accepted time step; False when it is not newer than the last one (replay)."""
+    return bool(
+        conn.execute(
+            "SELECT local_auth_mfa_use_step(%s, %s, %s) AS ok", (user_id, step, new_ciphertext)
+        ).fetchone()["ok"]
+    )
+
+
+def mfa_use_recovery_code(conn: Connection, user_id: UUID, code_hash: bytes) -> bool:
+    return bool(
+        conn.execute("SELECT local_auth_mfa_use_recovery_code(%s, %s) AS ok", (user_id, code_hash)).fetchone()["ok"]
+    )
+
+
+def mfa_replace_recovery_codes(conn: Connection, user_id: UUID, code_hashes: list[bytes]) -> bool:
+    return bool(
+        conn.execute(
+            "SELECT local_auth_mfa_replace_recovery_codes(%s, %s) AS ok", (user_id, code_hashes)
+        ).fetchone()["ok"]
+    )
+
+
+def mfa_delete(conn: Connection, user_id: UUID) -> bool:
+    return bool(conn.execute("SELECT local_auth_mfa_delete(%s) AS found", (user_id,)).fetchone()["found"])
+
+
+def mfa_create_challenge(conn: Connection, user_id: UUID, challenge_hash: bytes, *, ttl: int) -> None:
+    conn.execute(
+        "SELECT local_auth_mfa_create_challenge(%s, %s, %s)", (user_id, challenge_hash, timedelta(seconds=ttl))
+    )
+
+
+def mfa_challenge_attempt(conn: Connection, challenge_hash: bytes, *, max_attempts: int) -> UUID | None:
+    """Count an attempt; the challenge's user while it is usable, else None."""
+    row = conn.execute(
+        "SELECT local_auth_mfa_challenge_attempt(%s, %s) AS user_id", (challenge_hash, max_attempts)
+    ).fetchone()
+    return row["user_id"] if row else None
+
+
+def mfa_challenge_consume(conn: Connection, challenge_hash: bytes) -> bool:
+    return bool(
+        conn.execute("SELECT local_auth_mfa_challenge_consume(%s) AS ok", (challenge_hash,)).fetchone()["ok"]
+    )
+
+
+def set_session_amr(conn: Connection, session_id: UUID, user_id: UUID, amr: list[str]) -> None:
+    conn.execute("SELECT local_auth_set_session_amr(%s, %s, %s)", (session_id, user_id, amr))
+
+
+def session_amr(conn: Connection, session_id: UUID) -> list[str]:
+    row = conn.execute("SELECT local_auth_session_amr(%s) AS amr", (session_id,)).fetchone()
+    return list(row["amr"] or ["pwd"]) if row else ["pwd"]
+
+
+def member_tenant_policies(conn: Connection, user_id: UUID) -> list[dict[str, Any]]:
+    """Active memberships (`tenant_id`, `slug`, `mfa_required`) of a user across tenants."""
+    return conn.execute("SELECT * FROM local_auth_member_tenant_policies(%s)", (user_id,)).fetchall()
+
+
+# --------------------------------------------------------------------------- tenant security policy (tenant_tx)
+
+
+def get_security_policy(conn: Connection) -> dict[str, Any]:
+    """The current tenant's policy (defaults when never set)."""
+    row = conn.execute("SELECT mfa_required, updated_by, updated_at FROM tenant_security_policies").fetchone()
+    return row or {"mfa_required": False, "updated_by": None, "updated_at": None}
+
+
+def set_security_policy(conn: Connection, *, mfa_required: bool) -> dict[str, Any]:
+    return conn.execute(
+        """
+        INSERT INTO tenant_security_policies (mfa_required) VALUES (%s)
+        ON CONFLICT (tenant_id) DO UPDATE
+            SET mfa_required = EXCLUDED.mfa_required, updated_by = app_current_user(), updated_at = now()
+        RETURNING mfa_required, updated_by, updated_at
+        """,
+        (mfa_required,),
+    ).fetchone()

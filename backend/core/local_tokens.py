@@ -7,7 +7,7 @@ Access tokens are short-lived JWTs (LOCAL_AUTH_ACCESS_TOKEN_TTL_SECONDS, default
             jti (random), sid (session = refresh token family id), email, name,
             tenants (ids of the active tenants where the user had an active membership when the
             token was issued: candidates only, membership is re-checked on every request),
-            amr = ["pwd"]
+            amr = ["pwd"], or ["pwd", "otp"] once the second factor was verified (MFA)
 
 Keys: the signing key (LOCAL_AUTH_SIGNING_KEY_FILE or LOCAL_AUTH_SIGNING_KEY, Ed25519 or RSA)
 plus previous keys still accepted (LOCAL_AUTH_VERIFICATION_KEY_FILES); all public keys are
@@ -193,6 +193,7 @@ def issue_access_token(
     tenant_ids: list[str],
     email: str | None = None,
     name: str | None = None,
+    amr: list[str] | None = None,
     now: int | None = None,
 ) -> IssuedAccessToken:
     """Sign an access token for a local user (see the module docstring for the claims)."""
@@ -210,7 +211,7 @@ def issue_access_token(
         "jti": jti,
         "sid": str(session_id),
         "tenants": [str(t) for t in tenant_ids],
-        "amr": ["pwd"],
+        "amr": list(amr or ["pwd"]),
     }
     if email:
         claims["email"] = email

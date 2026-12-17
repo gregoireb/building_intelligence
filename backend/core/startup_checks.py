@@ -77,6 +77,11 @@ def _local_auth_problems(config: Settings) -> list[str]:
             "LOCAL_AUTH_SIGNING_KEY_FILE (or LOCAL_AUTH_SIGNING_KEY) must be set: an ephemeral key "
             "invalidates sessions at every restart and differs between workers."
         )
+    if not config.LOCAL_AUTH_MFA_ENCRYPTION_KEY_FILE and not config.LOCAL_AUTH_MFA_ENCRYPTION_KEY.strip():
+        problems.append(
+            "LOCAL_AUTH_MFA_ENCRYPTION_KEY_FILE (or LOCAL_AUTH_MFA_ENCRYPTION_KEY) must be set: TOTP "
+            "secrets are encrypted at rest with it (an ephemeral key loses every enrolled factor at restart)."
+        )
     if not config.LOCAL_AUTH_ISSUER.startswith("https://"):
         problems.append("LOCAL_AUTH_ISSUER must be an https URL (the API's public base URL).")
     if not config.LOCAL_AUTH_REFRESH_COOKIE_SECURE:

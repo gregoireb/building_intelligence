@@ -241,6 +241,25 @@ class Settings(BaseSettings):
     LOCAL_AUTH_NOTIFIER: Literal["console", "none"] = "console"
     # Base URL of the SPA, used to build the links (`<base>/auth/accept-invitation#token=...`).
     LOCAL_AUTH_LINK_BASE_URL: str = "http://localhost:5173"
+    # MFA for local accounts (TOTP, RFC 6238; docs/authentication.md#mfa-for-local-accounts),
+    # always available to local accounts; a tenant may require it (tenant security policy).
+    # AES-256-GCM key encrypting the TOTP secrets at rest: 32 random bytes, base64 (url-safe or
+    # standard), from a file (preferred: a mounted secret) or inline. Required in staging/prod;
+    # dev/test use an ephemeral key (enrolled factors stop working at restart: use recovery codes).
+    LOCAL_AUTH_MFA_ENCRYPTION_KEY_FILE: str = ""
+    LOCAL_AUTH_MFA_ENCRYPTION_KEY: str = ""
+    # Key rotation: previous keys (base64, comma-separated), still accepted for decryption; a
+    # secret is re-encrypted with the current key at its next successful use.
+    LOCAL_AUTH_MFA_PREVIOUS_ENCRYPTION_KEYS: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # `issuer` shown by authenticator apps (otpauth URI).
+    LOCAL_AUTH_MFA_ISSUER_NAME: str = "Building Intelligence"
+    # Lifetime of the token between the password step and the second factor, and the number of
+    # codes it accepts before it is spent.
+    LOCAL_AUTH_MFA_CHALLENGE_TTL_SECONDS: int = 300
+    LOCAL_AUTH_MFA_CHALLENGE_MAX_ATTEMPTS: int = 5
+    # Accepted clock drift, in 30-second steps on each side of the current one.
+    LOCAL_AUTH_MFA_TOTP_VALID_WINDOW: int = 1
+    LOCAL_AUTH_MFA_RECOVERY_CODE_COUNT: int = 10
     # Rate limits of the unauthenticated auth endpoints (per client IP, and per IP + email for
     # login and password-reset requests).
     RATE_LIMIT_AUTH_PER_IP_PER_MINUTE: int = 30
@@ -266,6 +285,7 @@ class Settings(BaseSettings):
         "OIDC_ALGORITHMS",
         "AUTH_DEV_ROLES",
         "LOCAL_AUTH_VERIFICATION_KEY_FILES",
+        "LOCAL_AUTH_MFA_PREVIOUS_ENCRYPTION_KEYS",
         mode="before",
     )
     @classmethod

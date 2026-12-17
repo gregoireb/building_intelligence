@@ -19,7 +19,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, s
 
 from backend.api.authorization import AuthContext, require_permission
 from backend.api.dependencies import RequestConnection
-from backend.api.schemas.auth import Invitation, InvitationCreate
+from backend.api.schemas.auth import Invitation, InvitationCreate, SecurityPolicy, SecurityPolicyUpdate
 from backend.api.schemas.access import (
     AuditEvent,
     ProjectRoleEntry,
@@ -316,3 +316,70 @@ def delete_invitation(invitation_id: str, conn: RequestConnection, auth: ManageU
         record_event(
             conn, "tenant.manage_users", f"invitation:{parsed}", details={"change": "revoke_invitation", "email": row["email"]}
         )
+
+
+# --------------------------------------------------------------------------- MFA (local accounts)
+
+
+@router.delete("/users/{user_id}/mfa", status_code=status.HTTP_204_NO_CONTENT)
+def reset_user_mfa(user_id: str, conn: RequestConnection, auth: ManageUsers) -> None:
+    """Reset a member's second factor (lost device): removes it and ends every session.
+
+    The user then signs in with the password alone and enrols again. Refused (`409`) for the
+    caller's own account (use the account settings) and for a user who is also an active member
+    of another tenant (a tenant admin must not weaken another tenant's protection: use
+    `python -m backend.tenants reset-local-mfa`). `404` for non-members and non-local accounts.
+    """
+    _local_auth_on()
+    parsed = _parse_user_id(user_id)
+    with tenant_tx(conn, auth.tenant, read_only=True):
+        membership = get_tenant_membership(conn, parsed)
+    if membership is None or local_accounts.credential_by_user(conn, parsed) is None:
+        raise HTTPException(status_code=404, detail="User not found.")
+    if parsed == auth.user_id:
+        raise HTTPException(status_code=409, detail="Manage your own two-factor authentication in your account settings.")
+    other_tenants = [row for row in local_accounts.member_tenant_policies(conn, parsed) if row["tenant_id"] != auth.tenant_id]
+    if other_tenants:
+        raise HTTPException(
+            status_code=409,
+            detail="This user is a member of other organizations: an operator must reset their MFA.",
+        )
+    found = local_auth.reset_mfa(conn, parsed)
+    with tenant_tx(conn, auth.tenant):
+        record_event(
+            conn, "tenant.manage_users", f"user:{parsed}", details={"change": "reset_mfa", "had_factor": found}
+        )
+
+
+def _to_policy(row: dict[str, Any]) -> SecurityPolicy:
+    return SecurityPolicy(
+        mfa_required=bool(row["mfa_required"]),
+        updated_by=str(row["updated_by"]) if row.get("updated_by") else None,
+        updated_at=iso_timestamp(row.get("updated_at")) or None,
+    )
+
+
+@router.get("/security-policy", response_model=SecurityPolicy)
+def get_security_policy(conn: RequestConnection, auth: ManageUsers) -> SecurityPolicy:
+    """The tenant's security policy for local accounts."""
+    _local_auth_on()
+    with tenant_tx(conn, auth.tenant, read_only=True):
+        return _to_policy(local_accounts.get_security_policy(conn))
+
+
+@router.put("/security-policy", response_model=SecurityPolicy)
+def put_security_policy(payload: SecurityPolicyUpdate, conn: RequestConnection, auth: ManageUsers) -> SecurityPolicy:
+    """Require (or stop requiring) MFA for the tenant's local accounts. Sessions without a second
+    factor then get `403 mfa_required` on this tenant's routes until the user enrols; OIDC users
+    are not affected (their identity provider enforces MFA)."""
+    _local_auth_on()
+    with tenant_tx(conn, auth.tenant):
+        before = local_accounts.get_security_policy(conn)
+        row = local_accounts.set_security_policy(conn, mfa_required=payload.mfa_required)
+        record_event(
+            conn,
+            "tenant.security_policy",
+            f"tenant:{auth.tenant.slug}",
+            details={"mfa_required": {"from": bool(before["mfa_required"]), "to": payload.mfa_required}},
+        )
+    return _to_policy(row)
