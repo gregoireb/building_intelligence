@@ -291,7 +291,7 @@ def test_failure_mode_resolution(
 
 def test_auth_scopes_match_the_auth_routes() -> None:
     source = (REPO_ROOT / "backend" / "api" / "routes" / "auth.py").read_text()
-    used = set(re.findall(r'enforce_limit\("([a-z_]+)"', source))
+    used = set(re.findall(r'enforce_limit\(\s*"([a-z_]+)"', source))
     assert used == AUTH_SCOPES
 
 

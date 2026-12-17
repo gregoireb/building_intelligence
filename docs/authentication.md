@@ -31,6 +31,8 @@ Browser (SPA)                         Identity provider                Backend (
   reads `GET /api/v1/me/access` through `can(permission, { projectId, ownerId })`
   (`services/permissions.ts`) and the `<Can>` component to hide actions the role cannot perform;
   switching tenant resets the React Query cache. The backend stays authoritative.
+  With [local accounts](#spa-sign-in-local-accounts) the same module routes to the SPA's own
+  sign-in page instead of the provider.
 - **Backend** (`backend/core/auth.py`, `backend/api/dependencies.py`): the `get_current_user`
   dependency is applied to every `/api/v1` router. It validates the JWT signature (RS256 by
   default) with the issuer's public keys and checks `iss`, `aud`, `exp` and `sub`.
@@ -202,6 +204,7 @@ Frontend (Vite, build time; read from the repository-root `.env` or passed as Do
 | Variable | Purpose |
 |----------|---------|
 | `VITE_AUTH_ENABLED` | `true` to enable login |
+| `VITE_AUTH_MODE` | `oidc`, `local` (password accounts of the API) or `both` (password form and an SSO button). Default: `oidc` when `VITE_OIDC_AUTHORITY` is set, else `local` |
 | `VITE_OIDC_AUTHORITY` | Issuer URL (usually the same as `OIDC_ISSUER_URL`) |
 | `VITE_OIDC_CLIENT_ID` | Public (SPA) client ID |
 | `VITE_OIDC_SCOPE` | Requested scopes, space-separated (default `openid profile email offline_access`) |
@@ -280,7 +283,7 @@ issuer differs per tenant and the backend checks one exact issuer.
 
 ## Docker
 
-`docker compose up --build` forwards `VITE_AUTH_ENABLED`, `VITE_OIDC_AUTHORITY`,
+`docker compose up --build` forwards `VITE_AUTH_ENABLED`, `VITE_AUTH_MODE`, `VITE_OIDC_AUTHORITY`,
 `VITE_OIDC_CLIENT_ID` and `VITE_OIDC_SCOPE` from `.env` as frontend build arguments; the backend
 reads the `OIDC_*` settings from `.env` at runtime.
 
@@ -382,13 +385,13 @@ entries) on every `/api/v1` call, exactly as with OIDC tokens.
 | Method and path | Auth | Body | Success | Errors |
 |---|---|---|---|---|
 | `GET /config` | none | — | `200 {"auth_enabled", "oidc_enabled", "local_auth_enabled", "refresh_token_delivery": ["cookie"]}` | — |
-| `POST /login` | none | `{"email", "password", "token_delivery"?: "cookie"\|"body"}` | `200` token response + cookie | `401 {"detail": "Invalid email or password."}` (any failure), `400` body delivery not allowed, `429` + `Retry-After` |
+| `POST /login` | none | `{"email", "password", "token_delivery"?: "cookie"\|"body"}` | `200` token response + cookie; for an account with MFA `200 {"mfa_required": true, "mfa_token", "expires_in", "methods"}` and no cookie ([MFA](#mfa-for-local-accounts)) | `401 {"detail": "Invalid email or password."}` (any failure), `400` body delivery not allowed, `429` + `Retry-After` |
 | `POST /refresh` | refresh cookie (or body `{"refresh_token"}`) | none, or `{"refresh_token"}` | `200` token response + **new** cookie | `401` unknown/expired/revoked/reused (cookie cleared) |
 | `POST /logout` | refresh cookie (or body) | none, or `{"refresh_token"}` | `204`, cookie cleared, session revoked (its access tokens stop working) | — (always `204`) |
 | `POST /password/change` | `Authorization: Bearer` (local token) | `{"current_password", "new_password", "token_delivery"?}` | `200` token response: every other session is ended, a new one starts | `400` wrong current password / same password, `403` not a local account, `422 {"detail": "<policy message>"}`, `401` |
 | `POST /password/reset-request` | none | `{"email"}` | `202 {"detail": "If a local account exists ..."}` (always) | `429` |
 | `POST /password/reset` | none | `{"token", "new_password"}` | `204`; every session ended | `400` invalid/used/expired token, `422` policy |
-| `POST /invitations/accept` | none | `{"token", "password", "display_name"?, "token_delivery"?}` | `200` token response + cookie | `400` invalid/used/expired/revoked invitation, or wrong password for an existing account; `422` policy |
+| `POST /invitations/accept` | none | `{"token", "password", "display_name"?, "token_delivery"?}` | `200` token response + cookie (an existing account with MFA: the MFA challenge, membership already created) | `400` invalid/used/expired/revoked invitation, or wrong password for an existing account; `422` policy |
 
 Tenant administration (bearer token of a `tenant_admin`, `tenant.manage_users`; `404` while local
 accounts are off):
@@ -484,12 +487,32 @@ Sending happens in a background task after the response, so it never delays or f
 and the exception class (plus the SMTP code), never the link, the token or the message; the
 client is not told. `SMTP_TIMEOUT_SECONDS` (10) bounds each attempt; there is no retry queue.
 
-**SPA guidance.** Keep the access token in memory only. On page load call `POST /refresh` (the
-cookie restores the session); on a `401` from the API refresh once and replay. Serialize refreshes
-(one in flight across tabs, e.g. the Web Locks API): two concurrent refreshes present the same
-token and the second one is treated as reuse, which ends the session. `GET /api/v1/me` returns
-`auth_method: "local"` for local users (show "change password"); `GET /api/v1/auth/config` tells
-whether to show the password form, the SSO button, or both.
+### SPA sign-in (local accounts)
+
+Ticket #208. Build with `VITE_AUTH_ENABLED=true` and `VITE_AUTH_MODE=local` (or `both` next to
+OIDC). Files: `frontend/src/services/session.ts` (in-memory session store),
+`services/localAuth.ts` (flows), `services/auth.ts` (facade used by `api.ts` and the guard),
+`services/api.ts` (every HTTP call, including `/api/v1/auth/*` with `withCredentials` and
+`X-Requested-With`).
+
+- **Tokens**: the access token lives in memory only (never `localStorage`/`sessionStorage`); the
+  refresh token stays in the HttpOnly cookie. A reload restores the session with `POST /refresh`.
+- **Refresh**: on page load (route guard), shortly before the access token expires, and on a
+  `401` from the API (the request is replayed once). Refreshes are single-flight: one request per
+  tab shared by every caller, serialized across tabs with the Web Locks API (`navigator.locks`),
+  because two concurrent refreshes would present the same rotating token and the second would
+  revoke the session as reuse. A refused refresh clears the session and opens `/login`.
+- **Routes**: `/login` (email + password, then the second factor when the account has MFA;
+  `?returnTo=` accepts same-origin paths only), `/auth/accept-invitation#token=...`,
+  `/auth/forgot-password`, `/auth/reset-password#token=...`, and `/account` (change password,
+  two-factor authentication) inside the app. Everything else is behind `RequireAuth`.
+- **Logout**: `POST /logout` revokes the session server-side, the token is dropped, and other tabs
+  are told through a `BroadcastChannel`.
+- **MFA policy**: a `403 mfa_required` (or `mfa_enrollment_required` in the token response) shows
+  the "two-factor authentication required" screen linking to `/account`, which works without a
+  tenant.
+- `both` mode remembers per tab that the user chose single sign-on; OIDC sessions keep the
+  `oidc-client-ts` behaviour described above.
 
 ### Bootstrap
 
@@ -553,10 +576,88 @@ should refetch on an unknown `kid`.
 | `RATE_LIMIT_AUTH_PER_IP_PER_MINUTE` | `30` | Auth endpoints, per client IP |
 | `RATE_LIMIT_LOGIN_PER_MINUTE` | `5` | Login and reset requests per IP + email; password changes per user |
 
+## MFA for local accounts
+
+Ticket #209. TOTP (RFC 6238: HMAC-SHA1, 6 digits, 30-second steps, the settings every
+authenticator app supports; codes computed with `pyotp`, `backend/core/mfa.py`) with recovery
+codes. OIDC users are out of scope: their identity provider enforces MFA. **WebAuthn / passkeys
+are a follow-up.**
+
+### Design
+
+| Concern | Choice |
+|---------|--------|
+| Secret | 160-bit random, shown once at enrolment (QR code of the `otpauth://` URI + manual key) |
+| Storage | `local_mfa_totp` (migration `core/0009`, no privilege for the runtime role, `local_auth_mfa_*` functions like `0008`). The secret is AES-256-GCM encrypted by the application: `v1.<key id>.<nonce+ciphertext>`, the user id as associated data (a ciphertext moved to another row does not decrypt). Key from `LOCAL_AUTH_MFA_ENCRYPTION_KEY_FILE` (required in staging/prod); previous keys in `LOCAL_AUTH_MFA_PREVIOUS_ENCRYPTION_KEYS` still decrypt, and a secret is re-encrypted with the current key at its next successful use |
+| Enrolment | `POST /mfa/enroll` needs the current password (a stolen access token cannot bind another authenticator) and stores a *pending* secret; the factor becomes active only after `POST /mfa/enroll/confirm` with a valid code, which creates the recovery codes, ends every other session and returns a new MFA-verified one |
+| Verification | ±`LOCAL_AUTH_MFA_TOTP_VALID_WINDOW` steps (1: about ±30 s of drift), constant-time comparison; **each time step is accepted once** (`last_used_step`: a code cannot be replayed, even inside its window) |
+| Recovery codes | `LOCAL_AUTH_MFA_RECOVERY_CODE_COUNT` (10) codes `xxxx-xxxx-xxxx-xxxx` (~78 bits, no ambiguous characters), shown once, SHA-256 at rest, single use; regenerating needs a TOTP code (not a recovery code) |
+| Two-step login | `POST /login` with a correct password answers a challenge (`mfa_token`: 256-bit opaque, SHA-256 at rest, `LOCAL_AUTH_MFA_CHALLENGE_TTL_SECONDS` = 5 min, single use, at most `LOCAL_AUTH_MFA_CHALLENGE_MAX_ATTEMPTS` = 5 codes) and **no access token or cookie**. `POST /login/mfa` with a TOTP or recovery code opens the session |
+| Abuse limits | Per IP (all auth routes), per account on `/login/mfa` (`RATE_LIMIT_LOGIN_PER_MINUTE`), per challenge (attempts), and wrong codes count towards the account lockout. For MFA accounts the password step does not reset the failure counter (only a complete sign-in does), so alternating a known password with guesses cannot escape the lockout. Every failure is the same `401 Invalid verification code.` |
+| Session methods | `refresh_token_families.amr`, copied into the `amr` claim of every access token of the session and kept by refreshes: `["pwd"]`, `["pwd", "otp", "mfa"]` (TOTP) or `["pwd", "mfa"]` (recovery code). A password change keeps the methods of the session that made it |
+| Disable | Password + TOTP or recovery code; ends every session and opens a password-only one. A pending (unconfirmed) enrolment is dropped with the password alone |
+| Admin reset | `DELETE /api/v1/admin/users/{user_id}/mfa` (`tenant.manage_users`, audited as `tenant.manage_users` / `reset_mfa`): removes the factor and ends every session; the user signs in with the password and enrols again. Refused (`409`) for the caller's own account and for a user who is an active member of **another tenant** (one tenant's admin must not weaken another tenant's protection): the operator runs `python -m backend.tenants reset-local-mfa --email ...` |
+| Tenant policy | `tenant_security_policies.mfa_required` (tenant-owned, RLS). When on, every tenant route answers `403 {"detail": {"error": "mfa_required", "message"}}` to a local session without `mfa` in its `amr` (audited as a denied `tenant.access`); `/api/v1/me` and `/api/v1/auth/*` keep working so the user can enrol. Token responses carry `mfa_enrollment_required: true` and `GET /auth/mfa` lists `required_by_tenants` |
+
+### API
+
+Same conventions as above (`X-Requested-With` on every `POST`, `Authorization: Bearer` with a
+**local** access token for the `/mfa` routes, `404` while local accounts are off, `403` for OIDC
+users).
+
+| Method and path | Body | Success | Errors |
+|---|---|---|---|
+| `POST /api/v1/auth/login/mfa` | `{"mfa_token", "code", "token_delivery"?}` | `200` token response + cookie | `401 Invalid verification code.` (wrong, replayed or used code; unknown, expired or spent challenge; locked account: restart at `/login`), `429` |
+| `GET /api/v1/auth/mfa` | — | `200 {"enabled", "pending", "recovery_codes_remaining", "session_verified", "required_by_tenants"}` | `401` |
+| `POST /api/v1/auth/mfa/enroll` | `{"password"}` | `200 {"secret", "otpauth_uri"}` (once) | `400` wrong password, `409` already enabled, `429` |
+| `POST /api/v1/auth/mfa/enroll/confirm` | `{"code", "token_delivery"?}` | `200` token response + `"recovery_codes": [...]` (once), cookie; other sessions ended | `400` invalid code, `409` nothing pending |
+| `POST /api/v1/auth/mfa/disable` | `{"password", "code", "token_delivery"?}` | `200` token response (password-only session), other sessions ended | `400` wrong password or code, `409` not enabled |
+| `POST /api/v1/auth/mfa/recovery-codes` | `{"code"}` (TOTP) | `200 {"recovery_codes": [...]}` | `400` invalid code, `409` not enabled |
+| `DELETE /api/v1/admin/users/{user_id}/mfa` | — | `204` | `404` not a member / not a local account, `409` own account or member of other tenants |
+| `GET /api/v1/admin/security-policy` | — | `200 {"mfa_required", "updated_by", "updated_at"}` | `403` |
+| `PUT /api/v1/admin/security-policy` | `{"mfa_required"}` | `200` policy (audited `tenant.security_policy`) | `403` |
+
+`GET /api/v1/auth/config` adds `"mfa_methods": ["totp", "recovery_code"]`. Audit (no secret, code
+or challenge token ever): `auth.mfa_challenge`, `auth.mfa_verify` (denied, `reason` = `invalid`,
+`replayed`, `challenge`, `locked`, ...), `auth.login` (with `amr`), `auth.mfa_enroll` (`started`,
+`confirmed`, denied), `auth.mfa_disable`, `auth.mfa_recovery_codes`, `auth.mfa_reset` (CLI),
+`tenant.manage_users` (`reset_mfa`), `tenant.security_policy`, `tenant.access` (denied,
+`mfa_required`).
+
+Operator commands (owner role):
+
+```bash
+openssl rand -base64 32 > /run/secrets/mfa.key   # LOCAL_AUTH_MFA_ENCRYPTION_KEY_FILE
+python -m backend.tenants reset-local-mfa --email ada@example.com
+python -m backend.tenants mfa-policy acme --required      # or --not-required
+```
+
+**Key rotation**: write a new key file, point `LOCAL_AUTH_MFA_ENCRYPTION_KEY_FILE` at it and put
+the old key in `LOCAL_AUTH_MFA_PREVIOUS_ENCRYPTION_KEYS`; restart. Secrets move to the new key as
+users sign in. Losing every key makes enrolled authenticators unusable (recovery codes still work,
+then disable and re-enrol, or reset). In dev/test without a key, an ephemeral one is used (a
+restart has the same effect): set one even locally if you keep enrolled accounts.
+
+### MFA settings
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `LOCAL_AUTH_MFA_ENCRYPTION_KEY_FILE` / `LOCAL_AUTH_MFA_ENCRYPTION_KEY` | — | 32 random bytes, base64 (file preferred). Required in staging/prod when local accounts are on |
+| `LOCAL_AUTH_MFA_PREVIOUS_ENCRYPTION_KEYS` | — | Previous keys (rotation), comma-separated base64 |
+| `LOCAL_AUTH_MFA_ISSUER_NAME` | `Building Intelligence` | Name shown by authenticator apps |
+| `LOCAL_AUTH_MFA_CHALLENGE_TTL_SECONDS` | `300` | Lifetime of the login challenge |
+| `LOCAL_AUTH_MFA_CHALLENGE_MAX_ATTEMPTS` | `5` | Codes accepted per challenge |
+| `LOCAL_AUTH_MFA_TOTP_VALID_WINDOW` | `1` | Accepted drift, in 30-second steps on each side |
+| `LOCAL_AUTH_MFA_RECOVERY_CODE_COUNT` | `10` | Recovery codes per set |
+
 ### Limitations and follow-ups
 
-- **MFA** (TOTP / WebAuthn) is not implemented: add it as a second step of `/login` before the
-  session is opened.
+- **WebAuthn / passkeys** are not implemented (phishing-resistant second factor): add them as
+  another method of the challenge (`methods`) and another `amr` value (`hwk`/`swk`).
+- No "remember this device" and no step-up authentication for sensitive actions (the `amr` claim
+  is there to build on).
+- The admin UI does not expose the MFA reset, the tenant MFA policy or a member's sessions yet
+  (API and CLI only).
 - No self-service sign-up (invitations only). No retry queue for emails: a failed delivery is
   logged and the user asks again (reset) or the admin re-invites.
 - No "new sign-in" email yet (the `security_notice` template exists; sending it needs a hook at
@@ -565,3 +666,4 @@ should refetch on an unknown `kid`.
   membership instead (immediate effect) and can revoke the user's sessions.
 - Rate limits are per worker process with the default `memory` store; set `RATE_LIMIT_STORE=redis` for several workers or replicas (auth endpoints then fail closed when Redis is down in staging/prod; see [security.md](security.md#bucket-store-rate_limit_store)).
 - A user removed from every tenant can still sign in (and call `/me`), but reaches no data.
+- Expired MFA challenges are only purged per user at their next sign-in (not by the periodic purge).

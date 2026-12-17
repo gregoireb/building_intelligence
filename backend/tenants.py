@@ -39,6 +39,11 @@ Modules (ADR 0003): list a tenant's modules, enable or disable a non-core one (a
     python -m backend.tenants disable-module acme cadastre
     python -m backend.tenants enable-module acme cadastre
 
+MFA of local accounts (operator actions, audited in the user's tenants):
+
+    python -m backend.tenants reset-local-mfa --email ada@example.com   # lost device, any tenant
+    python -m backend.tenants mfa-policy acme --required                 # or --not-required
+
 `--issuer` is the exact token `iss` (OIDC_ISSUER_URL); `--external-id` is the value of the tenant
 claim (Entra `tid`, Keycloak organization alias, `OIDC_TENANT_CLAIM`, ...). A user reaches a
 tenant only when the token's (issuer, tenant claim value) pair is mapped here.
@@ -53,6 +58,7 @@ import psycopg
 
 from backend.core.config import settings
 from backend.core.rbac import TenantRole
+from backend.db.audit import record_event
 from backend.db.database import Connection, get_connection
 from backend.db.memberships import list_tenant_members, upsert_role_mapping, upsert_tenant_membership
 from backend.db.tenancy import (
@@ -122,6 +128,17 @@ def _parser() -> argparse.ArgumentParser:
     local.add_argument("--role", required=True, choices=_TENANT_ROLES)
     local.add_argument("--can-create-projects", action="store_true")
 
+    reset_mfa = sub.add_parser(
+        "reset-local-mfa", help="Remove the second factor of a local account and end its sessions."
+    )
+    reset_mfa.add_argument("--email", required=True)
+
+    policy = sub.add_parser("mfa-policy", help="Require MFA for a tenant's local accounts (or not).")
+    policy.add_argument("slug")
+    required = policy.add_mutually_exclusive_group(required=True)
+    required.add_argument("--required", dest="mfa_required", action="store_true")
+    required.add_argument("--not-required", dest="mfa_required", action="store_false")
+
     members = sub.add_parser("members", help="List a tenant's members and their roles.")
     members.add_argument("slug")
 
@@ -171,6 +188,33 @@ def _add_local_user(conn: Connection, args: argparse.Namespace) -> int:
     print("One-time link (set the password there; do not share it elsewhere):")
     print(f"  {notification.link}")
     print(f"Token (for POST /api/v1/auth/invitations/accept): {token}")
+    return 0
+
+
+def _reset_local_mfa(conn: Connection, args: argparse.Namespace) -> int:
+    from backend.core import local_auth
+    from backend.db import local_accounts
+
+    credential = local_accounts.credential_by_email(conn, args.email)
+    if credential is None:
+        raise ValueError(f"No local account with email '{args.email}'.")
+    found = local_auth.reset_mfa(conn, credential.user_id)
+    local_auth.audit_for_user(conn, credential.user_id, "auth.mfa_reset", details={"by": "cli", "had_factor": found})
+    state = "removed" if found else "not set (sessions ended anyway)"
+    print(f"Second factor of {credential.email} {state}; every session of the account was ended.")
+    return 0
+
+
+def _mfa_policy(conn: Connection, args: argparse.Namespace) -> int:
+    from backend.db import local_accounts
+
+    tenant = tenant_context_for_slug(conn, args.slug)
+    with tenant_tx(conn, tenant):
+        local_accounts.set_security_policy(conn, mfa_required=args.mfa_required)
+        record_event(
+            conn, "tenant.security_policy", f"tenant:{args.slug}", details={"mfa_required": args.mfa_required, "by": "cli"}
+        )
+    print(f"MFA is {'required' if args.mfa_required else 'not required'} for local accounts of tenant '{args.slug}'.")
     return 0
 
 
@@ -257,6 +301,10 @@ def main(argv: list[str] | None = None) -> int:
                 row = set_tenant_name(conn, args.slug, args.name)
                 print(f"Tenant '{row['slug']}' is now named '{row['name']}'.")
                 return 0
+            if args.command == "reset-local-mfa":
+                return _reset_local_mfa(conn, args)
+            if args.command == "mfa-policy":
+                return _mfa_policy(conn, args)
             if args.command == "add-identity":
                 add_tenant_identity(conn, args.slug, args.issuer, args.external_id)
                 print(f"Mapped ({args.issuer}, {args.external_id}) to tenant '{args.slug}'.")

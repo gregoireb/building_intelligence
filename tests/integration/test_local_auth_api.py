@@ -464,7 +464,8 @@ def test_audit_events_contain_no_secrets(env: Env) -> None:
 
 def test_auth_config_and_disabled_local_auth(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     config = env.client.get("/api/v1/auth/config").json()
-    assert config == {"auth_enabled": True, "oidc_enabled": True, "local_auth_enabled": True, "refresh_token_delivery": ["cookie"]}
+    assert config == {"auth_enabled": True, "oidc_enabled": True, "local_auth_enabled": True, "refresh_token_delivery": ["cookie"],
+                      "mfa_methods": ["totp", "recovery_code"]}
     jwks = env.client.get("/.well-known/jwks.json").json()
     assert [k["kid"] for k in jwks["keys"]] == [_kid()]
     monkeypatch.setattr(settings, "LOCAL_AUTH_ENABLED", False)

@@ -75,6 +75,7 @@ def _upload() -> dict[str, Any]:
 
 LOCAL_AUTH_TESTS = "tests.integration.test_local_auth_api"
 SESSION_TESTS = "tests.integration.test_auth_sessions_api"
+MFA_TESTS = "tests.integration.test_local_mfa_api"
 ISOLATION_CASES: dict[tuple[str, str], Case] = {
     ("GET", "/api/v1/me"): Case("identity"),
     ("GET", "/api/v1/me/access"): Case("tenant"),
@@ -117,6 +118,9 @@ ISOLATION_CASES: dict[tuple[str, str], Case] = {
     ("DELETE", "/api/v1/admin/users/{user_id}"): Case("tenant_object"),
     ("GET", "/api/v1/admin/users/{user_id}/sessions"): Case("tenant_object"),
     ("POST", "/api/v1/admin/users/{user_id}/sessions/revoke"): Case("tenant_object", {"json": {}}),
+    ("DELETE", "/api/v1/admin/users/{user_id}/mfa"): Case("tenant_object"),
+    ("GET", "/api/v1/admin/security-policy"): Case("tenant"),
+    ("PUT", "/api/v1/admin/security-policy"): Case("tenant", {"json": {"mfa_required": False}}),
     ("GET", "/api/v1/admin/role-mappings"): Case("tenant"),
     ("POST", "/api/v1/admin/role-mappings"): Case(
         "tenant", {"json": {"idp_value": "a-only-group", "tenant_role": "member"}}
@@ -138,6 +142,23 @@ ISOLATION_CASES: dict[tuple[str, str], Case] = {
     ),
     ("POST", "/api/v1/auth/sessions/revoke-others"): Case(
         "pre_login", covered_by=(f"{SESSION_TESTS}::test_revoke_others_keeps_the_current_session",)
+    ),
+    # MFA of the signed-in local account and the second login step (no tenant yet).
+    ("POST", "/api/v1/auth/login/mfa"): Case(
+        "pre_login", covered_by=(f"{MFA_TESTS}::test_login_is_two_step_and_codes_cannot_be_replayed",)
+    ),
+    ("GET", "/api/v1/auth/mfa"): Case("pre_login", covered_by=(f"{MFA_TESTS}::test_mfa_routes_need_a_local_session",)),
+    ("POST", "/api/v1/auth/mfa/enroll"): Case(
+        "pre_login", covered_by=(f"{MFA_TESTS}::test_enrolment_requires_password_and_a_valid_code",)
+    ),
+    ("POST", "/api/v1/auth/mfa/enroll/confirm"): Case(
+        "pre_login", covered_by=(f"{MFA_TESTS}::test_enrolment_requires_password_and_a_valid_code",)
+    ),
+    ("POST", "/api/v1/auth/mfa/disable"): Case(
+        "pre_login", covered_by=(f"{MFA_TESTS}::test_disable_requires_password_and_code",)
+    ),
+    ("POST", "/api/v1/auth/mfa/recovery-codes"): Case(
+        "pre_login", covered_by=(f"{MFA_TESTS}::test_recovery_codes_can_be_regenerated_with_a_totp_code",)
     ),
     ("GET", "/api/v1/auth/config"): Case("pre_login", covered_by=(f"{LOCAL_AUTH_TESTS}::test_auth_config_and_disabled_local_auth",)),
     ("POST", "/api/v1/auth/login"): Case(

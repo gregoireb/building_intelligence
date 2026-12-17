@@ -1,30 +1,47 @@
 import { useEffect, useState, type ReactNode } from 'react'
+import { Navigate, useLocation } from 'react-router-dom'
 
-import { authEnabled, getSignedInUser, login } from '../../services/auth'
+import { getAuthMode, getSignedInUser, login, loginPageUrl, oidcSignInEnabled } from '../../services/auth'
+import { restoreLocalSession } from '../../services/localAuth'
+import { getLocalSession } from '../../services/session'
 
 interface RequireAuthProps {
   children: ReactNode
 }
 
-type GateState = 'checking' | 'ready' | 'redirecting' | 'error'
+type GateState = 'checking' | 'ready' | 'login' | 'redirecting' | 'error'
 
-/** Render children only for a signed-in user; start the OIDC login otherwise. */
+/** Whether a session exists or can be restored: the in-memory local session, the refresh cookie
+ * (local accounts) or the stored OIDC user. */
+async function hasSession(): Promise<'ready' | 'login' | 'oidc-login'> {
+  const mode = getAuthMode()
+  if (mode === 'oidc') return (await getSignedInUser()) ? 'ready' : 'oidc-login'
+  if (getLocalSession() || (await restoreLocalSession())) return 'ready'
+  if (mode === 'both' && oidcSignInEnabled() && (await getSignedInUser())) return 'ready'
+  return 'login'
+}
+
+/** Render children only for a signed-in user; send others to the sign-in (page or provider). */
 export function RequireAuth({ children }: RequireAuthProps): JSX.Element {
-  const [state, setState] = useState<GateState>(authEnabled ? 'checking' : 'ready')
+  const location = useLocation()
+  const enabled = getAuthMode() !== 'none'
+  const [state, setState] = useState<GateState>(enabled ? 'checking' : 'ready')
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    if (!authEnabled) return
+    if (!enabled) return
     let cancelled = false
-    getSignedInUser()
-      .then(async (user) => {
+    hasSession()
+      .then(async (result) => {
         if (cancelled) return
-        if (user) {
+        if (result === 'ready') {
           setState('ready')
-          return
+        } else if (result === 'login') {
+          setState('login')
+        } else {
+          setState('redirecting')
+          await login()
         }
-        setState('redirecting')
-        await login()
       })
       .catch((err: unknown) => {
         if (cancelled) return
@@ -34,10 +51,13 @@ export function RequireAuth({ children }: RequireAuthProps): JSX.Element {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [enabled])
 
   if (state === 'ready') {
     return <>{children}</>
+  }
+  if (state === 'login') {
+    return <Navigate to={loginPageUrl(`${location.pathname}${location.search}`)} replace />
   }
 
   return (
@@ -50,13 +70,13 @@ export function RequireAuth({ children }: RequireAuthProps): JSX.Element {
             <button
               type="button"
               className="rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-white"
-              onClick={() => void login()}
+              onClick={() => window.location.reload()}
             >
               Try again
             </button>
           </>
         ) : (
-          <p className="text-sm text-slate-600">Redirecting to sign-in…</p>
+          <p className="text-sm text-slate-600">{state === 'checking' ? 'Checking your session…' : 'Redirecting to sign-in…'}</p>
         )}
       </div>
     </div>

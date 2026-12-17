@@ -60,7 +60,8 @@ backend/db/migrations/<module_key>/NNNN_<snake_case_name>.sql
   `default` tenant, composite foreign keys), `core/0004_row_level_security`,
   `core/0005_file_storage_key`: see [Tenancy](#tenancy). `core/0006`/`0007`: RBAC and the audit
   log; `core/0008_local_accounts`: local password accounts (private credential tables, functions,
-  `tenant_invitations`); `core/0010_auth_sessions_housekeeping`: session client metadata
+  `tenant_invitations`); `core/0009_local_mfa`: MFA of local accounts (private TOTP, recovery-code
+  and challenge tables, session `amr`, `tenant_security_policies`); `core/0010_auth_sessions_housekeeping`: session client metadata
   (User-Agent, truncated IP prefix) and the session listing/revocation and purge functions; `core/0011_tenant_display_names`: tenant display names (trigger
   defaulting `name` to the slug, `tenant_set_name()`); `core/0012_tenant_modules`: per-tenant module
   enablement ([modules.md](modules.md)). `core/0013_file_content_hash`: `files.sha256`, the
@@ -106,10 +107,12 @@ Shared schema, `tenant_id` on every tenant-owned row, PostgreSQL row-level secur
 | `tenant_identities` | shared, read-only for `bi_app` | `(issuer, external_id) -> tenant_id`: maps the token tenant claim of an issuer (Entra `tid`, Keycloak organization, ...) to a tenant. |
 | `users`, `user_identities` | shared, no tenant data | JIT-provisioned on the first request: `(issuer, subject) -> user`. A local password account is one identity under `LOCAL_AUTH_ISSUER` (subject = user id) plus a credential. |
 | `local_credentials`, `refresh_token_families`, `refresh_tokens`, `password_reset_tokens` | shared, **no privilege for `bi_app`** | Migration `0008` ([local accounts](authentication.md#local-accounts)): argon2id hash and lockout counters, refresh token families (SHA-256 of rotating tokens, revocation; `0010` adds `user_agent` and the truncated `ip_prefix`), reset tokens. Reached only through the `SECURITY DEFINER` functions `local_auth_*` (owner, not executable by `PUBLIC`); startup and `roles.sql` enforce the grants. |
+| `local_mfa_totp`, `local_mfa_recovery_codes`, `local_mfa_challenges` | shared, **no privilege for `bi_app`** | Migration `0009` ([MFA](authentication.md#mfa-for-local-accounts)): TOTP secret (AES-256-GCM ciphertext, encrypted by the application, last accepted time step), SHA-256 of recovery codes, SHA-256 of login challenges (attempts, expiry). Same `local_auth_*` function-only access as `0008`. `refresh_token_families.amr` records the methods of each session. |
 | `projects`, `files`, `chunks`, `chunk_embeddings`, `chat_messages`, `carbon_reports`, `pipeline_runs` | tenant-owned, RLS forced | `tenant_id uuid NOT NULL DEFAULT app_current_tenant()`; `projects.created_by`, `files.uploaded_by`, `chat_messages.user_id` default to `app_current_user()`. |
 | `tenant_memberships`, `project_memberships`, `tenant_role_mappings` | tenant-owned, RLS forced | RBAC (ADR 0002, migration `0006`): `(tenant, user) -> tenant_role, can_create_projects, managed_by app/idp, status`; `(tenant, project, user) -> project_role` with composite FKs to `projects` and `tenant_memberships`; `(tenant, idp_value) -> tenant_role`. `0006` makes existing project creators project managers. See [authentication.md](authentication.md#roles-and-permissions). |
 | `tenant_invitations` | tenant-owned, RLS forced | Migration `0008`: invitations of local accounts (email, tenant role, SHA-256 of the one-time token, expiry, accepted/revoked). |
 | `tenant_modules` | tenant-owned, RLS forced | Migration `0012` ([modules.md](modules.md)): `(tenant, module_key) -> enabled, settings`. No row: the module's `default_enabled`; existing tenants get explicit `carbon` / `cadastre` rows. |
+| `tenant_security_policies` | tenant-owned, RLS forced | Migration `0009`: one row per tenant (`tenant_id` primary key), `mfa_required` for local accounts, `updated_by`/`updated_at`. |
 | `audit_events` | tenant-owned, RLS forced, **append-only** | Migration `0007`. `bi_app` has `INSERT`/`SELECT` only (startup check); a trigger refuses `UPDATE`/`DELETE`/`TRUNCATE` for every role, the owner included. |
 
 Children reference their project with composite foreign keys `(tenant_id, project_id) ->

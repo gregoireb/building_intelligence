@@ -38,6 +38,13 @@ IDENTITY_ONLY_ROUTES = {
     "/api/v1/auth/sessions",
     "/api/v1/auth/sessions/{session_id}",
     "/api/v1/auth/sessions/revoke-others",
+    # MFA management of the signed-in local account (no tenant: it must work before enrolment
+    # when a tenant's policy requires MFA).
+    "/api/v1/auth/mfa",
+    "/api/v1/auth/mfa/enroll",
+    "/api/v1/auth/mfa/enroll/confirm",
+    "/api/v1/auth/mfa/disable",
+    "/api/v1/auth/mfa/recovery-codes",
 }
 # Pre-login local-account routes (anonymous requirement); covered by tests/integration/test_local_auth_api.py.
 AUTH_PREFIX = "/api/v1/auth/"
@@ -234,6 +241,8 @@ def _request_kwargs(method: str, path: str, w: World) -> dict[str, Any]:
         return {"json": {"email": "matrix@example.com", "tenant_role": "member"}}
     if method == "PUT" and path == "/api/v1/admin/modules/{module_key}":
         return {"json": {"enabled": True}}  # already enabled: a no-op that keeps the world intact
+    if path == "/api/v1/admin/security-policy" and method == "PUT":
+        return {"json": {"mfa_required": False}}
     if path == "/api/v1/admin/role-mappings" and method == "DELETE":
         return {"params": {"idp_value": "matrix-group"}}  # created earlier in the run
     return {}
@@ -247,7 +256,11 @@ def _expected(requirement: RbacRequirement, method: str, path: str, role: str, w
         return None
     if requirement.scope == "tenant":
         perms = rbac.tenant_permissions(tenant_role)
-        return None if any(rbac.has_grant(perms, p) for p in requirement.permissions) else 403
+        if not any(rbac.has_grant(perms, p) for p in requirement.permissions):
+            return 403
+        if (method, path) == ("DELETE", "/api/v1/admin/users/{user_id}/mfa"):
+            return 404  # allowed, but the matrix users are OIDC accounts (no local factor)
+        return None
     if not rbac.can_see_project(tenant_role, project_role):
         return 404
     perms = rbac.permissions_for(tenant_role, project_role)

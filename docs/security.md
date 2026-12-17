@@ -29,7 +29,7 @@ OWASP API Security Top 10 (2023) status:
 | Risk | Status |
 |------|--------|
 | API1 Broken object level authorization | **Across tenants: mitigated** (tenant resolved from the token, PostgreSQL RLS forced on every tenant table, tenant-scoped storage, cross-tenant API test suite; see [Tenant isolation](#tenant-isolation)). **Within a tenant: mitigated** (project roles: users only see projects they are members of, `404` otherwise; `:own` checks on file deletion; per-user chat threads; see [Role-based access control](#role-based-access-control)). Project membership is enforced in the API layer, not yet by RLS (ADR 0002 "Optional hardening"). |
-| API2 Broken authentication | OIDC JWT validation (signature, `iss`, `aud`, `exp`); exact issuer allow-list when local accounts issue their own tokens (per-issuer keys and algorithms); local accounts: argon2id, lockout, rate limits, generic errors, rotating refresh tokens with reuse detection, server-side session revocation; startup guard refuses `AUTH_ENABLED=false` in staging/prod. MFA is not implemented yet. |
+| API2 Broken authentication | OIDC JWT validation (signature, `iss`, `aud`, `exp`); exact issuer allow-list when local accounts issue their own tokens (per-issuer keys and algorithms); local accounts: argon2id, lockout, rate limits, generic errors, rotating refresh tokens with reuse detection, server-side session revocation; startup guard refuses `AUTH_ENABLED=false` in staging/prod. TOTP MFA for local accounts (secrets encrypted at rest, replay-proof, attempt- and rate-limited second step, optional per-tenant requirement); WebAuthn is a follow-up. |
 | API3 Broken object property level authorization | Response models are explicit Pydantic schemas; raw token claims are never serialised. |
 | API4 Unrestricted resource consumption | Body size caps, upload size cap, chat timeout, input length limits, per-user rate limits on chat and uploads. List endpoints are not paginated yet. |
 | API5 Broken function level authorization | **Mitigated**: every `/api/v1` route declares one permission from the matrix in `backend/core/rbac.py`; a test fails on any unguarded route and a role x endpoint test checks every route for the seven roles; `AUTH_ENFORCEMENT=enforce` is required in staging/prod. Denials and writes are recorded in an append-only audit log. |
@@ -53,8 +53,9 @@ refuses to start when:
 - `OIDC_ISSUER_URL` is not `https`;
 - with `LOCAL_AUTH_ENABLED`: no signing key file/secret (ephemeral key), `LOCAL_AUTH_ISSUER` not
   `https`, `LOCAL_AUTH_REFRESH_COOKIE_SECURE=false`, access tokens longer than 15 minutes, a
-  minimum password length under 12, or neither lockout nor rate limits. An unreadable or
-  unsupported signing key stops startup in every environment. `LOCAL_AUTH_NOTIFIER` must be
+  minimum password length under 12, neither lockout nor rate limits, or no MFA encryption key
+  (`LOCAL_AUTH_MFA_ENCRYPTION_KEY_FILE`). An unreadable or unsupported signing key, or a malformed
+  MFA key, stops startup in every environment. `LOCAL_AUTH_NOTIFIER` must be
   `smtp` (with `SMTP_TLS` `starttls` or `ssl`) or `none`: `console` would write one-time links to
   the server output. `none` and a disabled periodic purge (`AUTH_PURGE_INTERVAL_SECONDS=0`) are
   warnings.
@@ -219,6 +220,16 @@ Details and API contract: [authentication.md](authentication.md#local-accounts).
 - **Email**: `LOCAL_AUTH_NOTIFIER=smtp` sends links over STARTTLS or implicit TLS with certificate
   verification, from a background task; failures are logged without links or tokens and never
   reach the client.
+- **MFA (TOTP, RFC 6238)**: enrolment needs the current password and a valid code before the
+  factor is active. Secrets are AES-256-GCM encrypted with a key from settings (user id as
+  associated data, key id for rotation) in a table the runtime role cannot read; recovery codes
+  (~78 bits, single use) are stored as SHA-256. A login of an MFA account issues no token until
+  the second step: a short-lived (5 min), single-use challenge with at most 5 attempts, a per-account
+  rate limit, the shared lockout counter (a correct password does not reset it), and each time
+  step accepted once (replay). Disabling needs password + code; a tenant admin can reset a
+  member's factor (audited, sessions revoked) but not that of a user who belongs to other tenants
+  (operator CLI). A tenant can require MFA: sessions without a second factor get `403
+  mfa_required` on its routes. Sessions carry `amr` (`pwd`, `otp`, `mfa`) from login through refresh.
 - **Audit**: `auth.*` events and invitation changes in `audit_events`, without secrets (tested).
 - **Tests**: `tests/unit/test_passwords.py`, `tests/unit/test_local_tokens.py` (claims, header and
   algorithm confusion, wrong issuer/audience/expiry, key rotation and JWKS, both issuers side by
@@ -229,7 +240,11 @@ Details and API contract: [authentication.md](authentication.md#local-accounts).
   `tests/integration/test_auth_sessions_api.py` (session listing, metadata, revocation, admin
   revocation across tenants, purge and its lock), `tests/unit/test_notifier.py` (templates, SMTP
   against a stub server with STARTTLS/TLS/AUTH, certificate verification, failures without secrets,
-  startup guard).
+  startup guard),
+  `tests/unit/test_mfa.py` (RFC 6238 vectors, drift window, encryption binding and rotation,
+  recovery codes), `tests/integration/test_local_mfa_api.py` (enrolment, two-step login, replay,
+  challenge expiry and attempts, lockout, rate limit, recovery codes, disable, tenant policy,
+  admin reset scope, secrets at rest and in the audit log, CLI).
 
 ### Rate limiting (`backend/core/rate_limit.py`, `backend/api/dependencies.py`)
 
@@ -265,7 +280,7 @@ the API never crashes and never surfaces a 500. `RATE_LIMIT_ON_STORE_ERROR` deci
 
 | Value | Behaviour |
 |-------|-----------|
-| `auto` (default) | Fail **closed** on the auth endpoints (`auth_ip`, `login`, `password_change`, `password_reset_request` scopes) in staging/prod; fail **open** everywhere else, and on every endpoint in dev/test. |
+| `auto` (default) | Fail **closed** on the auth endpoints (`auth_ip`, `login`, `mfa_verify`, `mfa_manage`, `password_change`, `password_reset_request` scopes) in staging/prod; fail **open** everywhere else, and on every endpoint in dev/test. |
 | `open` | Allow the request; log a warning. Availability first. |
 | `closed` | Answer `429` with `Retry-After: RATE_LIMIT_REDIS_RETRY_SECONDS`. |
 
@@ -337,8 +352,10 @@ as blobs, never through plain links.
    `AUTH_ENFORCEMENT=enforce` (the default); bootstrap the first tenant admin with
    `python -m backend.tenants add-member`, an IdP role mapping, or `add-local-user`. With local
    accounts, serve the SPA and the API on the same site (SameSite=Strict refresh cookie), set
-   `LOCAL_AUTH_NOTIFIER=smtp` with the `SMTP_*` relay, and schedule the purge
-   (`AUTH_PURGE_INTERVAL_SECONDS` or a `python -m backend.auth_maintenance purge` cron job).
+   `LOCAL_AUTH_NOTIFIER=smtp` with the `SMTP_*` relay, schedule the purge
+   (`AUTH_PURGE_INTERVAL_SECONDS` or a `python -m backend.auth_maintenance purge` cron job), mount
+   `LOCAL_AUTH_MFA_ENCRYPTION_KEY_FILE` (`openssl rand -base64 32`, kept out of backups of the
+   database) and consider `python -m backend.tenants mfa-policy <slug> --required`.
 2. Random `POSTGRES_PASSWORD` (12+ characters) in both `POSTGRES_PASSWORD` and `DATABASE_URL`; do
    not publish the database port.
 3. `CORS_ORIGINS` = the exact SPA origin(s); `CSP_API_ORIGIN` / `CSP_OIDC_ORIGIN` set.
@@ -354,7 +371,7 @@ as blobs, never through plain links.
 |------|-----------|
 | Hardening of tenant isolation: RLS (or `SECURITY DEFINER` lookups) on the tenant registry, break-glass `bi_ops` role | [ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md) |
 | Project-membership RLS policies (defence in depth behind the API checks); verification module using the sign-off hook | [ADR 0002](adr/0002-role-based-access-control.md) |
-| Local accounts: MFA (TOTP / WebAuthn), "new sign-in" security emails, email retry queue | [authentication.md](authentication.md#limitations-and-follow-ups) |
+| Local accounts: WebAuthn / passkeys, "new sign-in" security emails, email retry queue, admin UI for MFA reset / MFA policy / member sessions | [authentication.md](authentication.md#limitations-and-follow-ups) |
 | Audit log retention policy and export | ADR 0002 |
 | Per-module enablement so disabled features are unreachable | [ADR 0003](adr/0003-module-registry.md) |
 | Pagination on list endpoints | - |

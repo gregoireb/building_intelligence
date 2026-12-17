@@ -37,7 +37,9 @@ FailureMode = Literal["open", "closed"]
 # Scopes of the unauthenticated / credential endpoints (backend/api/routes/auth.py). With
 # RATE_LIMIT_ON_STORE_ERROR=auto they fail closed in staging/prod: whoever can take the shared
 # store down must not get unlimited password guesses.
-AUTH_SCOPES = frozenset({"auth_ip", "login", "password_change", "password_reset_request"})
+AUTH_SCOPES = frozenset(
+    {"auth_ip", "login", "mfa_manage", "mfa_verify", "password_change", "password_reset_request"}
+)
 
 
 class RateLimitStoreError(RuntimeError):

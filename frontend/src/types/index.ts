@@ -292,3 +292,58 @@ export interface UserSession {
   /** The session of this browser. */
   current: boolean
 }
+
+// --------------------------------------------------------------------------- local accounts (docs/authentication.md)
+
+export interface AuthConfig {
+  auth_enabled: boolean
+  oidc_enabled: boolean
+  local_auth_enabled: boolean
+  refresh_token_delivery: string[]
+  mfa_methods?: string[]
+}
+
+export interface LocalUser {
+  id: string
+  email: string
+  display_name?: string | null
+}
+
+/** A signed-in local session (the refresh token stays in the HttpOnly cookie). */
+export interface TokenResponse {
+  access_token: string
+  token_type: 'Bearer'
+  expires_in: number
+  refresh_expires_in: number
+  user: LocalUser
+  tenants: { id: string; slug: string }[]
+  amr?: string[]
+  mfa_enrollment_required?: boolean
+}
+
+/** Password accepted; the second factor is still needed (`POST /auth/login/mfa`). */
+export interface MfaChallenge {
+  mfa_required: true
+  mfa_token: string
+  expires_in: number
+  methods: ('totp' | 'recovery_code')[]
+}
+
+export type LoginResult = TokenResponse | MfaChallenge
+
+export interface MfaStatus {
+  enabled: boolean
+  pending: boolean
+  recovery_codes_remaining: number
+  session_verified: boolean
+  required_by_tenants: string[]
+}
+
+export interface MfaEnrollment {
+  secret: string
+  otpauth_uri: string
+}
+
+export interface MfaConfirmation extends TokenResponse {
+  recovery_codes: string[]
+}

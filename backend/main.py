@@ -16,6 +16,7 @@ from backend.api.routes import admin_sessions_router, auth_router, sessions_rout
 from backend.core.auth_housekeeping import run_periodic_purge
 from backend.core.config import settings
 from backend.core.local_tokens import get_keyring
+from backend.core.mfa import get_mfa_keyring
 from backend.db.bootstrap import prepare_database
 from backend.core.log_config import configure_logging
 from backend.core.rate_limit import check_store_at_startup
@@ -32,6 +33,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     enforce_security_baseline(settings)
     if settings.local_auth_enabled:
         get_keyring()  # fail fast on an unreadable or unsupported signing key
+        get_mfa_keyring()  # and on an unreadable or malformed MFA encryption key
     prepare_database()
     check_store_at_startup()  # logs only: an unreachable Redis never stops the API
     purge_task = None

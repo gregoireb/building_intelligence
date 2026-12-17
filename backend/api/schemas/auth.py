@@ -27,6 +27,9 @@ class AuthConfig(BaseModel):
     oidc_enabled: bool
     local_auth_enabled: bool
     refresh_token_delivery: list[Literal["cookie", "body"]]
+    mfa_methods: list[Literal["totp", "recovery_code"]] = Field(
+        default_factory=list, description="Second factors local accounts can use (empty when local accounts are off)."
+    )
 
 
 class LoginRequest(BaseModel):
@@ -55,6 +58,86 @@ class TokenResponse(BaseModel):
     refresh_token: str | None = Field(default=None, description="Only with token_delivery=body.")
     user: LocalUser
     tenants: list[TenantSummary] = Field(description="Tenants the user may select with X-Tenant.")
+    amr: list[str] = Field(
+        default_factory=lambda: ["pwd"],
+        description="Authentication methods of the session: `pwd`, plus `mfa` (and `otp` for TOTP) after a second factor.",
+    )
+    mfa_enrollment_required: bool = Field(
+        default=False,
+        description="A tenant of the user requires MFA and this session has none: enrol first "
+        "(tenant routes answer 403 `mfa_required` until then).",
+    )
+
+
+class MfaChallengeResponse(BaseModel):
+    """Password accepted; send a TOTP or recovery code to `/login/mfa` with `mfa_token`."""
+
+    mfa_required: Literal[True] = True
+    mfa_token: str = Field(description="Short-lived, single-use; not an access token.")
+    expires_in: int
+    methods: list[Literal["totp", "recovery_code"]]
+
+
+class MfaVerifyRequest(BaseModel):
+    mfa_token: str = Field(min_length=1, max_length=512)
+    code: str = Field(min_length=1, max_length=64, description="6-digit TOTP code or a recovery code.")
+    token_delivery: Literal["cookie", "body"] = "cookie"
+
+
+class MfaStatus(BaseModel):
+    enabled: bool
+    pending: bool = Field(description="An enrolment was started and not confirmed yet.")
+    recovery_codes_remaining: int
+    session_verified: bool = Field(description="This session passed a second factor.")
+    required_by_tenants: list[str] = Field(description="Slugs of the user's tenants whose policy requires MFA.")
+
+
+class MfaEnrollRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=1024, description="Current password (re-authentication).")
+
+
+class MfaEnrollResponse(BaseModel):
+    """Shown once: the authenticator app reads `otpauth_uri` (QR code) or `secret` (manual entry)."""
+
+    secret: str
+    otpauth_uri: str
+
+
+class MfaConfirmRequest(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+    token_delivery: Literal["cookie", "body"] = "cookie"
+
+
+class MfaConfirmResponse(TokenResponse):
+    """MFA is on: a new session (others ended) and the recovery codes, shown once."""
+
+    recovery_codes: list[str]
+
+
+class MfaDisableRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=1024)
+    code: str = Field(default="", max_length=64, description="TOTP or recovery code (not needed for a pending enrolment).")
+    token_delivery: Literal["cookie", "body"] = "cookie"
+
+
+class MfaCodeRequest(BaseModel):
+    code: str = Field(min_length=1, max_length=64)
+
+
+class RecoveryCodesResponse(BaseModel):
+    recovery_codes: list[str]
+
+
+class SecurityPolicy(BaseModel):
+    """Tenant security policy (local accounts)."""
+
+    mfa_required: bool
+    updated_by: str | None = None
+    updated_at: str | None = None
+
+
+class SecurityPolicyUpdate(BaseModel):
+    mfa_required: bool
 
 
 class RefreshRequest(BaseModel):

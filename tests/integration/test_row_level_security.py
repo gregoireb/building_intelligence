@@ -68,6 +68,9 @@ def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
         ).fetchone()["id"]
         module_key = "seed_" + tenant.slug.replace("-", "_")
         conn.execute("INSERT INTO tenant_modules (module_key, enabled) VALUES (%s, false)", (module_key,))
+        policy = conn.execute(
+            "INSERT INTO tenant_security_policies (mfa_required) VALUES (true) RETURNING tenant_id"
+        ).fetchone()["tenant_id"]
     return {
         "projects": project,
         "files": file_id,
@@ -83,6 +86,7 @@ def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
         "audit_events": audit,
         "tenant_invitations": invitation,
         "tenant_modules": module_key,
+        "tenant_security_policies": policy,
     }
 
 
@@ -144,6 +148,10 @@ def _foreign_insert(table: str, other: dict[str, int], tenant_id: Any) -> tuple[
             "INSERT INTO tenant_modules (tenant_id, module_key, enabled) VALUES (%s, 'smuggled', true)",
             (tenant_id,),
         ),
+        "tenant_security_policies": (
+            "INSERT INTO tenant_security_policies (tenant_id, mfa_required) VALUES (%s, false)",
+            (tenant_id,),
+        ),
     }
     return statements[table]
 
@@ -155,12 +163,19 @@ def _id_column(table: str) -> str:
         "project_memberships": "user_id",
         "tenant_role_mappings": "idp_value",
         "tenant_modules": "module_key",
+        "tenant_security_policies": "tenant_id",
     }.get(table, "id")
 
 
 # Tables whose parents are shared (users) or that have none: no cross-tenant parent to point at.
 NO_TENANT_PARENT = {
-    "projects", "tenant_memberships", "tenant_role_mappings", "audit_events", "tenant_invitations", "tenant_modules"
+    "projects",
+    "tenant_memberships",
+    "tenant_role_mappings",
+    "audit_events",
+    "tenant_invitations",
+    "tenant_modules",
+    "tenant_security_policies",
 }
 # Tables the app role cannot UPDATE or DELETE at all (audit log).
 REWRITABLE_TENANT_TABLES = [t for t in TENANT_TABLE_NAMES if t not in APPEND_ONLY_TABLE_NAMES]

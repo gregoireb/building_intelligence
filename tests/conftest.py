@@ -384,6 +384,7 @@ def local_auth(monkeypatch: pytest.MonkeyPatch) -> Iterator[LocalAuth]:
 
     from backend.core import notifier
     from backend.core.local_tokens import LocalKeyRing, make_local_key, reset_keyring
+    from backend.core.mfa import MfaKeyRing, key_id, reset_mfa_keyring
 
     key = ed25519.Ed25519PrivateKey.generate()
     signing = make_local_key(key)
@@ -399,8 +400,11 @@ def local_auth(monkeypatch: pytest.MonkeyPatch) -> Iterator[LocalAuth]:
     recorder = type("RecordingNotifier", (), {"send": lambda self, notification: sent.append(notification)})()
     notifier.set_notifier(recorder)
     reset_keyring(LocalKeyRing(signing=signing, keys={signing.kid: signing}))
+    mfa_key = os.urandom(32)
+    reset_mfa_keyring(MfaKeyRing(current=mfa_key, keys={key_id(mfa_key): mfa_key}))
     try:
         yield LocalAuth(private_key=key, notifications=sent)
     finally:
         reset_keyring()
+        reset_mfa_keyring()
         notifier.set_notifier(None)

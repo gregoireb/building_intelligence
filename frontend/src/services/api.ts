@@ -9,8 +9,13 @@ import type {
   ChatResponse,
   ChatScope,
   ProvenanceBundleFormat,
+  AuthConfig,
   CurrentUser,
   FileResponse,
+  LoginResult,
+  MfaConfirmation,
+  MfaEnrollment,
+  MfaStatus,
   MeAccess,
   ModuleInfo,
   PipelineStatus,
@@ -26,14 +31,18 @@ import type {
   TenantOption,
   TenantSettings,
   UserSession,
+  TokenResponse,
 } from '../types'
-import { authEnabled, getAccessToken, login, renewToken } from './auth'
+import { getAccessToken, isAuthEnabled, login, renewToken } from './auth'
+import { setMfaRequired } from './session'
 import { getActiveTenant, setActiveTenant } from './tenant'
 
 declare module 'axios' {
   interface AxiosRequestConfig {
     /** Do not send the X-Tenant header (used to discover the tenants available to the user). */
     skipTenant?: boolean
+    /** No bearer token and no 401 handling (pre-login local-account endpoints). */
+    skipAuth?: boolean
   }
 }
 
@@ -51,7 +60,7 @@ export const api = axios.create({
 
 // Attach the OIDC access token (no-op when auth is disabled) and the selected tenant.
 api.interceptors.request.use(async (config) => {
-  const token = await getAccessToken()
+  const token = config.skipAuth ? null : await getAccessToken()
   if (token) {
     config.headers.Authorization = `Bearer ${token}`
   }
@@ -83,8 +92,13 @@ api.interceptors.response.use(undefined, async (error: AxiosError) => {
     setActiveTenant(null)
     return api.request(config)
   }
+  // Tenant policy: this local session has no second factor (enrolment screen).
+  if (status === 403 && isMfaRequiredError(error)) {
+    setMfaRequired(true)
+    throw error
+  }
   // On 401: renew the token once and replay the request; otherwise send the user to sign in.
-  if (!authEnabled || status !== 401) {
+  if (!isAuthEnabled() || status !== 401 || config.skipAuth) {
     throw error
   }
   if (!config._authRetried) {
@@ -95,8 +109,7 @@ api.interceptors.response.use(undefined, async (error: AxiosError) => {
       return api.request(config)
     }
   }
-  // TODO(local-accounts): when the local password login lands (branch feat/local-accounts),
-  // route to it here instead of the OIDC redirect when the session is a local one.
+  // OIDC: redirect to the provider; local accounts: the /login page.
   await login()
   throw error
 })
@@ -158,6 +171,13 @@ export function getTenantSelection(error: unknown): TenantOption[] | null {
 /** Label of a tenant in selectors: its display name, or the slug when it has none. */
 export function tenantLabel(tenant: TenantOption): string {
   return tenant.name.trim() || tenant.slug
+}
+
+/** True for the 403 `mfa_required` of a tenant whose policy requires MFA (local accounts). */
+export function isMfaRequiredError(error: unknown): boolean {
+  if (!isAxiosError(error) || error.response?.status !== 403) return false
+  const detail = errorDetail(error) as { error?: unknown } | undefined
+  return Boolean(detail && typeof detail === 'object' && detail.error === 'mfa_required')
 }
 
 /** True when the backend answered 404 (e.g. unknown project id). */
@@ -403,4 +423,92 @@ export async function revokeMySession(sessionId: string): Promise<void> {
 export async function revokeOtherSessions(): Promise<number> {
   const { data } = await api.post<{ revoked: number }>('/api/v1/auth/sessions/revoke-others')
   return data.revoked
+}
+
+// --------------------------------------------------------------------------- local accounts (/api/v1/auth)
+// The refresh token travels in an HttpOnly cookie scoped to /api/v1/auth: these calls send
+// credentials and the CSRF header the backend requires on every POST.
+
+const AUTH_BASE = '/api/v1/auth'
+const CSRF_HEADERS = { 'X-Requested-With': 'XMLHttpRequest' }
+const PRE_LOGIN = { withCredentials: true, skipAuth: true, skipTenant: true, headers: CSRF_HEADERS }
+const SIGNED_IN = { withCredentials: true, skipTenant: true, headers: CSRF_HEADERS }
+
+export async function getAuthConfig(): Promise<AuthConfig> {
+  const { data } = await api.get<AuthConfig>(`${AUTH_BASE}/config`, { skipAuth: true, skipTenant: true })
+  return data
+}
+
+export async function postLogin(email: string, password: string): Promise<LoginResult> {
+  const { data } = await api.post<LoginResult>(`${AUTH_BASE}/login`, { email, password }, PRE_LOGIN)
+  return data
+}
+
+export async function postLoginMfa(mfaToken: string, code: string): Promise<TokenResponse> {
+  const { data } = await api.post<TokenResponse>(`${AUTH_BASE}/login/mfa`, { mfa_token: mfaToken, code }, PRE_LOGIN)
+  return data
+}
+
+export async function postRefresh(): Promise<TokenResponse> {
+  const { data } = await api.post<TokenResponse>(`${AUTH_BASE}/refresh`, undefined, PRE_LOGIN)
+  return data
+}
+
+export async function postLogout(): Promise<void> {
+  await api.post(`${AUTH_BASE}/logout`, undefined, PRE_LOGIN)
+}
+
+export async function postPasswordChange(currentPassword: string, newPassword: string): Promise<TokenResponse> {
+  const { data } = await api.post<TokenResponse>(
+    `${AUTH_BASE}/password/change`,
+    { current_password: currentPassword, new_password: newPassword },
+    SIGNED_IN,
+  )
+  return data
+}
+
+export async function postPasswordResetRequest(email: string): Promise<void> {
+  await api.post(`${AUTH_BASE}/password/reset-request`, { email }, PRE_LOGIN)
+}
+
+export async function postPasswordReset(token: string, newPassword: string): Promise<void> {
+  await api.post(`${AUTH_BASE}/password/reset`, { token, new_password: newPassword }, PRE_LOGIN)
+}
+
+export async function postInvitationAccept(
+  token: string,
+  password: string,
+  displayName?: string,
+): Promise<LoginResult> {
+  const { data } = await api.post<LoginResult>(
+    `${AUTH_BASE}/invitations/accept`,
+    { token, password, display_name: displayName || undefined },
+    PRE_LOGIN,
+  )
+  return data
+}
+
+export async function getMfaStatus(): Promise<MfaStatus> {
+  const { data } = await api.get<MfaStatus>(`${AUTH_BASE}/mfa`, { skipTenant: true })
+  return data
+}
+
+export async function postMfaEnroll(password: string): Promise<MfaEnrollment> {
+  const { data } = await api.post<MfaEnrollment>(`${AUTH_BASE}/mfa/enroll`, { password }, SIGNED_IN)
+  return data
+}
+
+export async function postMfaConfirm(code: string): Promise<MfaConfirmation> {
+  const { data } = await api.post<MfaConfirmation>(`${AUTH_BASE}/mfa/enroll/confirm`, { code }, SIGNED_IN)
+  return data
+}
+
+export async function postMfaDisable(password: string, code: string): Promise<TokenResponse> {
+  const { data } = await api.post<TokenResponse>(`${AUTH_BASE}/mfa/disable`, { password, code }, SIGNED_IN)
+  return data
+}
+
+export async function postRecoveryCodes(code: string): Promise<string[]> {
+  const { data } = await api.post<{ recovery_codes: string[] }>(`${AUTH_BASE}/mfa/recovery-codes`, { code }, SIGNED_IN)
+  return data.recovery_codes
 }
