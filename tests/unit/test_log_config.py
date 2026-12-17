@@ -34,3 +34,11 @@ def test_filter_adds_request_id_and_masks_message_args() -> None:
 
     assert record.request_id == "req-12345678"
     assert JWT not in record.getMessage()
+
+
+def test_redacts_redis_url_passwords() -> None:
+    redacted = redact("redis://:p4ss@redis:6379/0 and rediss://app:t0ken@cache:6380")
+    assert "p4ss" not in redacted
+    assert "t0ken" not in redacted
+    assert "redis://:[REDACTED]@redis:6379/0" in redacted
+    assert "rediss://app:[REDACTED]@cache:6380" in redacted
