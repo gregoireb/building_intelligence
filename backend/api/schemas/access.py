@@ -37,6 +37,9 @@ class MeAccess(BaseModel):
     enforcement: Literal["off", "log", "enforce"]
     permissions: list[str] = Field(description="Tenant-level permissions (e.g. projects.create, audit.read).")
     projects: list[ProjectPermissions] = Field(description="Every project visible to the caller.")
+    modules: list[str] = Field(
+        default_factory=list, description="Module keys enabled for the tenant (core included), ADR 0003."
+    )
 
 
 class ProjectMember(BaseModel):

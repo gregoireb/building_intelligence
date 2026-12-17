@@ -13,10 +13,12 @@ from fastapi.testclient import TestClient
 from backend.api import authorization
 from backend.api.authorization import AuthContext, ProjectAccess, get_auth_context
 from backend.api.dependencies import get_request_connection, get_tenant_context
+from backend.api.modules import get_enabled_modules
 from backend.api.middleware import API_CSP, SecurityMiddleware
 from backend.core.config import settings
 from backend.core.rate_limit import reset_limiters
 from backend.core.rbac import TenantRole, tenant_permissions
+from backend.modules.registry import all_keys as all_module_keys
 from backend.core.startup_checks import InsecureConfigurationError
 from backend.db.tenancy import TenantContext
 from backend.main import app
@@ -45,10 +47,11 @@ def client(monkeypatch: pytest.MonkeyPatch):
     app.dependency_overrides[get_request_connection] = lambda: None
     app.dependency_overrides[get_tenant_context] = lambda: tenant
     app.dependency_overrides[get_auth_context] = lambda: admin
+    app.dependency_overrides[get_enabled_modules] = all_module_keys
     try:
         yield TestClient(app)
     finally:
-        for dependency in (get_request_connection, get_tenant_context, get_auth_context):
+        for dependency in (get_request_connection, get_tenant_context, get_auth_context, get_enabled_modules):
             app.dependency_overrides.pop(dependency, None)
 
 

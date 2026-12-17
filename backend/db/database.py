@@ -18,7 +18,8 @@ from backend.core.embedding_constants import embedding_dimension_for_model
 Connection = psycopg.Connection
 
 # Tenant-owned tables: `tenant_id` column, row-level security forced (migrations 0003, 0004,
-# 0006 for the RBAC memberships, 0007 for the audit log, 0008 for local-account invitations).
+# 0006 for the RBAC memberships, 0007 for the audit log, 0008 for local-account invitations,
+# 0012 for module enablement).
 TENANT_TABLE_NAMES: tuple[str, ...] = (
     "projects",
     "files",
@@ -32,6 +33,7 @@ TENANT_TABLE_NAMES: tuple[str, ...] = (
     "tenant_role_mappings",
     "audit_events",
     "tenant_invitations",
+    "tenant_modules",
 )
 # Tenant tables the runtime role may only INSERT into and SELECT from (migration 0007).
 APPEND_ONLY_TABLE_NAMES: tuple[str, ...] = ("audit_events",)
