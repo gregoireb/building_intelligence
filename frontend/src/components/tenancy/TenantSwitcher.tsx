@@ -7,22 +7,16 @@ interface TenantSwitcherProps {
   current: string
 }
 
-/** Tenant name in the top bar; a selector when the user's token grants several tenants. */
-export function TenantSwitcher({ current }: TenantSwitcherProps): JSX.Element {
+/** Tenant selector in the top bar, shown only when the user's token grants several tenants. */
+export function TenantSwitcher({ current }: TenantSwitcherProps): JSX.Element | null {
   const id = useId()
   const user = useCurrentUser().data
   const tenantsQuery = useAvailableTenants((user?.tenant_ids?.length ?? 0) > 1)
   const switchTenant = useSwitchTenant()
   const tenants = tenantsQuery.data ?? []
 
-  if (tenants.length < 2) {
-    return (
-      <p className="text-sm text-slate-600">
-        <span className="sr-only">Tenant: </span>
-        <span className="font-medium text-ink">{current}</span>
-      </p>
-    )
-  }
+  // With a single tenant there is nothing to choose, so the slug is just noise.
+  if (tenants.length < 2) return null
 
   return (
     <div className="flex items-center gap-2 text-sm">

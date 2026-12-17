@@ -178,7 +178,7 @@ describe('app shell', () => {
     renderWithProviders(<Layout />)
     expect(await screen.findByText('Tenant admin', { selector: 'span' })).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Admin' })).toBeInTheDocument()
-    expect(screen.getByText('acme')).toBeInTheDocument()
+    expect(screen.queryByText('acme')).not.toBeInTheDocument()
   })
 
   it('hides Admin from a plain member', async () => {
@@ -201,7 +201,7 @@ describe('app shell', () => {
 
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
     expect(window.localStorage.getItem('bi.activeTenant')).toBe('globex')
-    expect(await screen.findByText('globex')).toBeInTheDocument()
+    expect(await screen.findByText('Member', { selector: 'span' })).toBeInTheDocument()
   })
 
   it('explains a disabled membership', async () => {
