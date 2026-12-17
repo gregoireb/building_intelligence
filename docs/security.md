@@ -139,7 +139,16 @@ refresh cookie) for the same explicit origins (`ScopedCORSMiddleware`); `*` is t
   rejected), `tests/integration/test_tenant_isolation_api.py` (every project route enumerated
   from `app.routes`, called by tenant A with tenant B's ids → `404`, a canary string never
   appears, B's data intact; agent tools and the grounded fallback with B's project id),
+  `tests/integration/test_tenant_isolation_routes.py` (ticket #178: **every** `/api/v1` route
+  must declare an isolation case in `ISOLATION_CASES`, else the test fails; tenant A's admin,
+  with an OIDC and with a local-account token, calls each route with B's projects, files,
+  users, invitations and role mappings (`404`), with `X-Tenant: tenant-b` (`403`), and A's
+  lists show only A; afterwards a digest of every tenant-owned row of B, B's registry row and
+  B's stored files is unchanged; catalog check that every table with a `tenant_id` column
+  except the shared `tenant_identities` registry has RLS enabled, forced and a policy),
   `tests/integration/test_tenant_resolution.py`, `tests/integration/test_vector_search_recall.py`.
+  CI runs the isolation tests as their own step, with `REQUIRE_TEST_DATABASE=1` so database
+  tests fail instead of being skipped when PostgreSQL is missing.
 
 ### Role-based access control
 
