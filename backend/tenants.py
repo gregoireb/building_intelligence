@@ -9,6 +9,7 @@ From the repository root (or `backend/` with `PYTHONPATH=..`):
     python -m backend.tenants create acme --name "Acme Inspections" \\
         --issuer https://sso.example.com/realms/building --external-id acme
     python -m backend.tenants add-identity acme --issuer <iss> --external-id <tenant claim value>
+    python -m backend.tenants rename acme --name "Acme Inspections SA"   # display name only
     python -m backend.tenants suspend acme      # every request of the tenant gets 403
     python -m backend.tenants activate acme
 
@@ -55,6 +56,7 @@ from backend.db.tenancy import (
     find_users_by_email,
     list_tenants,
     provision_user,
+    set_tenant_name,
     set_tenant_status,
     tenant_context_for_slug,
     tenant_tx,
@@ -74,7 +76,7 @@ def _parser() -> argparse.ArgumentParser:
 
     create = sub.add_parser("create", help="Create a tenant, optionally with one identity mapping.")
     create.add_argument("slug", help="Tenant slug: lowercase letters, digits, inner hyphens (X-Tenant value).")
-    create.add_argument("--name", required=True, help="Display name.")
+    create.add_argument("--name", help="Display name (default: the slug).")
     create.add_argument("--issuer", help="Token issuer (exact `iss`).")
     create.add_argument("--external-id", help="Tenant claim value asserted by that issuer.")
 
@@ -82,6 +84,10 @@ def _parser() -> argparse.ArgumentParser:
     identity.add_argument("slug")
     identity.add_argument("--issuer", required=True)
     identity.add_argument("--external-id", required=True)
+
+    rename = sub.add_parser("rename", help="Set a tenant's display name (the slug never changes).")
+    rename.add_argument("slug")
+    rename.add_argument("--name", required=True, help="New display name.")
 
     for name, help_text in (("suspend", "Suspend a tenant (403 on every request)."), ("activate", "Re-activate a tenant.")):
         command = sub.add_parser(name, help=help_text)
@@ -201,6 +207,10 @@ def main(argv: list[str] | None = None) -> int:
                 return _membership_command(conn, args)
             if args.command == "add-local-user":
                 return _add_local_user(conn, args)
+            if args.command == "rename":
+                row = set_tenant_name(conn, args.slug, args.name)
+                print(f"Tenant '{row['slug']}' is now named '{row['name']}'.")
+                return 0
             if args.command == "add-identity":
                 add_tenant_identity(conn, args.slug, args.issuer, args.external_id)
                 print(f"Mapped ({args.issuer}, {args.external_id}) to tenant '{args.slug}'.")
