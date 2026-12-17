@@ -28,6 +28,7 @@ from uuid import UUID
 
 import psycopg
 
+from backend.core.auth_housekeeping import record_session_client
 from backend.core.config import settings
 from backend.core.local_tokens import issue_access_token, new_opaque_token, token_hash
 from backend.core.notifier import Notification, link_for
@@ -182,6 +183,7 @@ def open_session(conn: Connection, user_id: UUID, email: str, display_name: str 
         token_ttl=settings.LOCAL_AUTH_REFRESH_TOKEN_TTL_SECONDS,
         session_ttl=settings.LOCAL_AUTH_SESSION_MAX_SECONDS,
     )
+    record_session_client(conn, session_id)
     return _access_session(
         conn, user_id=user_id, session_id=session_id, refresh_token=refresh, email=email, display_name=display_name
     )
@@ -205,6 +207,7 @@ def refresh(conn: Connection, refresh_token: str) -> Session:
     credential = db.credential_by_user(conn, rotation.user_id)
     if credential is None:  # pragma: no cover - the rotation already checked the credential
         raise RefreshError("revoked", rotation.user_id, rotation.family_id)
+    record_session_client(conn, rotation.family_id)
     return _access_session(
         conn,
         user_id=rotation.user_id,

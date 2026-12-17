@@ -245,6 +245,13 @@ class Settings(BaseSettings):
     # login and password-reset requests).
     RATE_LIMIT_AUTH_PER_IP_PER_MINUTE: int = 30
     RATE_LIMIT_LOGIN_PER_MINUTE: int = 5
+    # Housekeeping (backend/core/auth_housekeeping.py): expired or revoked sessions, used reset
+    # tokens and finished invitations are deleted AUTH_PURGE_RETENTION_DAYS after they ended.
+    # AUTH_PURGE_INTERVAL_SECONDS > 0 runs the purge periodically inside the API (an advisory
+    # lock keeps replicas from running it concurrently); 0 leaves it to
+    # `python -m backend.auth_maintenance purge` (cron).
+    AUTH_PURGE_INTERVAL_SECONDS: int = 0
+    AUTH_PURGE_RETENTION_DAYS: int = 7
 
     @property
     def migration_database_url(self) -> str:
@@ -360,6 +367,13 @@ class Settings(BaseSettings):
             if missing:
                 msg = f"AUTH_ENABLED=true requires: {', '.join(missing)} (or LOCAL_AUTH_ENABLED=true alone)."
                 raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
+    def _check_housekeeping_settings(self) -> Settings:
+        """Purge interval and retention are non-negative."""
+        if self.AUTH_PURGE_INTERVAL_SECONDS < 0 or self.AUTH_PURGE_RETENTION_DAYS < 0:
+            raise ValueError("AUTH_PURGE_INTERVAL_SECONDS and AUTH_PURGE_RETENTION_DAYS must be >= 0.")
         return self
 
     @property

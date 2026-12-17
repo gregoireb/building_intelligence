@@ -9,8 +9,11 @@ from backend.api.routes.files import router as files_router
 from backend.api.routes.me import router as me_router
 from backend.api.routes.members import router as members_router
 from backend.api.routes.projects import router as projects_router
+from backend.api.routes.sessions import admin_router as admin_sessions_router
+from backend.api.routes.sessions import router as sessions_router
 
 __all__ = [
+    "admin_sessions_router",
     "admin_router",
     "auth_router",
     "cadastre_router",
@@ -20,4 +23,5 @@ __all__ = [
     "me_router",
     "members_router",
     "projects_router",
+    "sessions_router",
 ]
