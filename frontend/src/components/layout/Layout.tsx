@@ -21,7 +21,7 @@ export function Layout(): JSX.Element {
   const can = useCan()
   const switchTenant = useSwitchTenant()
   const tenantChoices = getTenantSelection(accessQuery.error)
-  const showAdmin = can('tenant.manage_users') || can('audit.read')
+  const showAdmin = can('tenant.manage_users') || can('tenant.manage_settings') || can('audit.read')
 
   function renderContent(): JSX.Element {
     if (tenantChoices) {

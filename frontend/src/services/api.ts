@@ -21,6 +21,8 @@ import type {
   RoleMappingResponse,
   TenantMember,
   TenantMemberUpdate,
+  TenantOption,
+  TenantSettings,
 } from '../types'
 import { authEnabled, getAccessToken, login, renewToken } from './auth'
 import { getActiveTenant, setActiveTenant } from './tenant'
@@ -112,14 +114,17 @@ export async function getMyAccess(): Promise<MeAccess> {
 }
 
 /**
- * Slugs of the tenants the caller may select (several only when the token asserts several).
- * Asks the backend without X-Tenant: it answers with the single tenant, or 400
- * `tenant_selection_required` listing the candidates.
+ * Tenants the caller may select, with their display names (several only when the token
+ * asserts several). Read from `GET /api/v1/me`, which needs no X-Tenant. Backends without
+ * `available_tenants` are asked `/me/access` without X-Tenant instead: it answers with the
+ * single tenant, or 400 `tenant_selection_required` listing the candidates.
  */
-export async function getAvailableTenants(): Promise<string[]> {
+export async function getAvailableTenants(): Promise<TenantOption[]> {
+  const { data: me } = await api.get<CurrentUser>('/api/v1/me', { skipTenant: true })
+  if (Array.isArray(me.available_tenants)) return me.available_tenants.map(toTenantOption)
   try {
     const { data } = await api.get<MeAccess>('/api/v1/me/access', { skipTenant: true })
-    return [data.tenant.slug]
+    return [{ slug: data.tenant.slug, name: data.tenant.name || data.tenant.slug }]
   } catch (error) {
     const tenants = getTenantSelection(error)
     if (tenants) return tenants
@@ -127,14 +132,29 @@ export async function getAvailableTenants(): Promise<string[]> {
   }
 }
 
+function toTenantOption(value: unknown): TenantOption {
+  if (value && typeof value === 'object' && 'slug' in value) {
+    const { slug, name } = value as { slug: unknown; name?: unknown }
+    return { slug: String(slug), name: name ? String(name) : String(slug) }
+  }
+  return { slug: String(value), name: String(value) }
+}
+
 /** Tenants to choose from when the backend answered 400 `tenant_selection_required`, else null. */
-export function getTenantSelection(error: unknown): string[] | null {
+export function getTenantSelection(error: unknown): TenantOption[] | null {
   if (!isAxiosError(error) || error.response?.status !== 400) return null
-  const detail = errorDetail(error) as { error?: unknown; tenants?: unknown } | undefined
+  const detail = errorDetail(error) as { error?: unknown; tenants?: unknown; available_tenants?: unknown } | undefined
   if (detail && typeof detail === 'object' && detail.error === 'tenant_selection_required') {
-    return Array.isArray(detail.tenants) ? detail.tenants.map(String) : []
+    // `available_tenants` carries display names; older backends only send the slugs.
+    const list = Array.isArray(detail.available_tenants) ? detail.available_tenants : detail.tenants
+    return Array.isArray(list) ? list.map(toTenantOption) : []
   }
   return null
+}
+
+/** Label of a tenant in selectors: its display name, or the slug when it has none. */
+export function tenantLabel(tenant: TenantOption): string {
+  return tenant.name.trim() || tenant.slug
 }
 
 /** True when the backend answered 404 (e.g. unknown project id). */
@@ -290,6 +310,16 @@ export async function removeProjectMember(projectId: number, userId: string): Pr
 }
 
 // --------------------------------------------------------------------------- tenant administration
+
+export async function getTenantSettings(): Promise<TenantSettings> {
+  const { data } = await api.get<TenantSettings>('/api/v1/admin/tenant')
+  return data
+}
+
+export async function renameTenant(name: string): Promise<TenantSettings> {
+  const { data } = await api.patch<TenantSettings>('/api/v1/admin/tenant', { name })
+  return data
+}
 
 export async function getTenantUsers(): Promise<TenantMember[]> {
   const { data } = await api.get<TenantMember[]>('/api/v1/admin/users')

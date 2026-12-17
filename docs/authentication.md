@@ -25,7 +25,9 @@ Browser (SPA)                         Identity provider                Backend (
   token. `frontend/src/services/api.ts` adds the bearer token to every request; on `401` it renews
   the token once and replays the request, otherwise it restarts the login.
   It also sends `X-Tenant` with the tenant picked in the top bar (kept in `localStorage`; a
-  picker opens on `400 tenant_selection_required`, a stale choice is dropped on `403`). The UI
+  picker opens on `400 tenant_selection_required`, a stale choice is dropped on `403`; both show
+  tenant display names from `available_tenants`, and the switcher stays hidden for a user with a
+  single tenant; a tenant admin renames the tenant under Admin > Tenant). The UI
   reads `GET /api/v1/me/access` through `can(permission, { projectId, ownerId })`
   (`services/permissions.ts`) and the `<Can>` component to hide actions the role cannot perform;
   switching tenant resets the React Query cache. The backend stays authoritative.
