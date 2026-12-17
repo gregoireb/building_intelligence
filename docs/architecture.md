@@ -27,10 +27,10 @@ AI assistant for building inspectors and asset managers. A user creates a projec
 ```text
 question
   -> LLM reasons
-  -> tool call(s)
-     - vector_search
-     - sql_query
-     - carbon_summary
+  -> tool call(s), from the tenant's enabled modules (docs/modules.md)
+     - vector_search   (core)
+     - sql_query       (core)
+     - carbon_summary  (carbon)
   -> tool outputs returned to LLM
   -> LLM reasons again (optionally calls another tool)
   -> final sourced response
@@ -46,6 +46,7 @@ This loop supports multi-intent questions in one answer.
 
 ```text
 project created
+  -> on_project_created hooks of enabled modules (cadastre)
   -> address provided
   -> Geoportail geocode lookup (apiv4)
   -> parcel lookup (features.geoportail.lu)
@@ -62,6 +63,7 @@ file uploaded
   -> extract -> validate -> to_chunks
   -> chunks persisted in PostgreSQL
   -> embeddings stored in chunk_embeddings
+  -> on_chunks_persisted hooks of enabled modules (carbon: carbon_reports for IFC)
   -> chat and analytics can query both file chunks and API chunks
 ```
 

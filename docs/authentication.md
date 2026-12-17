@@ -151,7 +151,8 @@ Then manage everything through the API (tenant admins):
 
 | Endpoint | Permission |
 |----------|------------|
-| `GET /api/v1/me/access` | any member: tenant role, tenant permissions, per-project permissions (for a frontend `can()` helper) |
+| `GET /api/v1/me/access` | any member: tenant role, tenant permissions, per-project permissions (for a frontend `can()` helper), enabled modules |
+| `GET /api/v1/modules`, `PUT /api/v1/admin/modules/{module_key}` | any member (list) / `tenant.manage_modules` (enable or disable, audited); see [modules.md](modules.md) |
 | `GET/POST /api/v1/projects/{id}/members`, `PATCH/DELETE .../members/{user_id}` | `projects.read` (list) / `projects.manage_members` (POST takes `user_id` or the member's `email`) |
 | `GET /api/v1/admin/users[/{user_id}]`, `DELETE /api/v1/admin/users/{user_id}` | `tenant.manage_users` |
 | `PATCH /api/v1/admin/users/{user_id}` (`tenant_role`, `can_create_projects`, `status`) | `tenant.manage_roles` |

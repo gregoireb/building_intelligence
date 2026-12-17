@@ -60,7 +60,8 @@ backend/db/migrations/<module_key>/NNNN_<snake_case_name>.sql
   `default` tenant, composite foreign keys), `core/0004_row_level_security`,
   `core/0005_file_storage_key`: see [Tenancy](#tenancy). `core/0006`/`0007`: RBAC and the audit
   log; `core/0008_local_accounts`: local password accounts (private credential tables, functions,
-  `tenant_invitations`).
+  `tenant_invitations`); `core/0012_tenant_modules`: per-tenant module enablement
+  ([modules.md](modules.md)).
 - Module migrations (ADR 0003, plan step 14): add a `MigrationSource(key, directory)` to
   `MIGRATION_SOURCES` (the directory may live under `backend/modules/<key>/migrations`). Every
   new table must be tenant-owned: `tenant_id uuid NOT NULL DEFAULT app_current_tenant()`, RLS
@@ -105,6 +106,7 @@ Shared schema, `tenant_id` on every tenant-owned row, PostgreSQL row-level secur
 | `projects`, `files`, `chunks`, `chunk_embeddings`, `chat_messages`, `carbon_reports`, `pipeline_runs` | tenant-owned, RLS forced | `tenant_id uuid NOT NULL DEFAULT app_current_tenant()`; `projects.created_by`, `files.uploaded_by`, `chat_messages.user_id` default to `app_current_user()`. |
 | `tenant_memberships`, `project_memberships`, `tenant_role_mappings` | tenant-owned, RLS forced | RBAC (ADR 0002, migration `0006`): `(tenant, user) -> tenant_role, can_create_projects, managed_by app/idp, status`; `(tenant, project, user) -> project_role` with composite FKs to `projects` and `tenant_memberships`; `(tenant, idp_value) -> tenant_role`. `0006` makes existing project creators project managers. See [authentication.md](authentication.md#roles-and-permissions). |
 | `tenant_invitations` | tenant-owned, RLS forced | Migration `0008`: invitations of local accounts (email, tenant role, SHA-256 of the one-time token, expiry, accepted/revoked). |
+| `tenant_modules` | tenant-owned, RLS forced | Migration `0012` ([modules.md](modules.md)): `(tenant, module_key) -> enabled, settings`. No row: the module's `default_enabled`; existing tenants get explicit `carbon` / `cadastre` rows. |
 | `audit_events` | tenant-owned, RLS forced, **append-only** | Migration `0007`. `bi_app` has `INSERT`/`SELECT` only (startup check); a trigger refuses `UPDATE`/`DELETE`/`TRUNCATE` for every role, the owner included. |
 
 Children reference their project with composite foreign keys `(tenant_id, project_id) ->
@@ -157,6 +159,9 @@ uv run --project backend python -m backend.tenants suspend acme    # or: activat
 # first tenant admin (RBAC): by token sub, or by email after a first sign-in
 uv run --project backend python -m backend.tenants add-member acme --sub <sub> --role tenant_admin
 uv run --project backend python -m backend.tenants map-role acme --idp-value <group> --role tenant_admin
+# modules (ADR 0003): list, enable or disable a non-core module (audited)
+uv run --project backend python -m backend.tenants modules acme
+uv run --project backend python -m backend.tenants disable-module acme cadastre
 ```
 
 ### Audit log retention
