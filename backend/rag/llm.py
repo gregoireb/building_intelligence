@@ -26,15 +26,35 @@ def _require_key(value: str, env_name: str) -> str:
     return value
 
 
+def _mistral_model_class() -> type[BaseChatModel]:
+    """ChatMistralAI that reports the model id returned by the API, not the configured name.
+
+    langchain-mistralai sets `model_name` in the response metadata to the configured model
+    (e.g. the `mistral-large-latest` alias). The provenance of answers needs the exact model the
+    provider says it used, which the API returns in the response's `model` field.
+    """
+    from langchain_core.outputs import ChatResult
+    from langchain_mistralai import ChatMistralAI
+
+    class ChatMistralAIWithModelId(ChatMistralAI):
+        def _create_chat_result(self, response: dict) -> ChatResult:  # type: ignore[override]
+            result = super()._create_chat_result(response)
+            returned = response.get("model") if isinstance(response, dict) else None
+            if isinstance(returned, str) and returned and result.llm_output is not None:
+                result.llm_output["model_name"] = returned
+                result.llm_output["model"] = returned
+            return result
+
+    return ChatMistralAIWithModelId
+
+
 @lru_cache(maxsize=1)
 def get_chat_model() -> BaseChatModel:
     """Return the configured chat model as a process-wide singleton."""
     provider = settings.LLM_PROVIDER
 
     if provider == "mistral":
-        from langchain_mistralai import ChatMistralAI
-
-        return ChatMistralAI(
+        return _mistral_model_class()(
             model_name=settings.LLM_MODEL,
             api_key=_require_key(settings.MISTRAL_API_KEY, "MISTRAL_API_KEY"),
             temperature=settings.LLM_TEMPERATURE,

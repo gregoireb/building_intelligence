@@ -54,6 +54,8 @@ class Settings(BaseSettings):
     # Hard limits for agent tool queries (read-only transaction, per-statement timeout, row cap).
     AGENT_TOOL_STATEMENT_TIMEOUT_MS: int = 5000
     AGENT_TOOL_MAX_ROWS: int = 5000
+    # Chunks returned by one vector search (agent tool and grounded fallback); in answer provenance.
+    AGENT_RETRIEVAL_TOP_K: int = Field(default=8, ge=1, le=100)
     EMBEDDING_MODEL: str = DEFAULT_EMBEDDING_MODEL
     EMBEDDING_BATCH_SIZE: int = 32
     # pgvector HNSW settings applied (transaction-local) to every similarity search. The global

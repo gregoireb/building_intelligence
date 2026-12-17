@@ -60,7 +60,8 @@ backend/db/migrations/<module_key>/NNNN_<snake_case_name>.sql
   `default` tenant, composite foreign keys), `core/0004_row_level_security`,
   `core/0005_file_storage_key`: see [Tenancy](#tenancy). `core/0006`/`0007`: RBAC and the audit
   log; `core/0008_local_accounts`: local password accounts (private credential tables, functions,
-  `tenant_invitations`).
+  `tenant_invitations`). `core/0013_file_content_hash`: `files.sha256`, the SHA-256 of the
+  stored bytes computed at upload (answer provenance bundles; NULL for older rows).
 - Module migrations (ADR 0003, plan step 14): add a `MigrationSource(key, directory)` to
   `MIGRATION_SOURCES` (the directory may live under `backend/modules/<key>/migrations`). Every
   new table must be tenant-owned: `tenant_id uuid NOT NULL DEFAULT app_current_tenant()`, RLS
@@ -188,6 +189,10 @@ uv run --project backend python -m backend.db.relocate_files
 
 It moves `data/projects/<p>/files/<name>` to the new layout, sets `storage_key`, is idempotent and
 reports missing or invalid rows (exit code 1 if any row is invalid).
+
+Uploads record `files.sha256` (hex SHA-256 of the bytes, computed while streaming). Answer
+provenance bundles cite it; for rows uploaded before `0013` the bundle hashes the stored file on
+export and reports `sha256_source: computed_at_export`.
 
 ### Upgrading an existing database to tenancy
 

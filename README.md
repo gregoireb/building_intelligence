@@ -190,6 +190,7 @@ DELETE /api/v1/projects/{id}/files/{file_id}
 POST   /api/v1/projects/{id}/chat
 GET    /api/v1/projects/{id}/chat
 GET    /api/v1/projects/{id}/chat/export
+GET    /api/v1/projects/{id}/chat/{message_id}/provenance
 DELETE /api/v1/projects/{id}/chat
 
 GET    /api/v1/projects/{id}/carbon

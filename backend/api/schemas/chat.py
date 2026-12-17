@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -34,20 +35,48 @@ class GeneratedBy(BaseModel):
     """AI model that produced a piece of content."""
 
     provider: str = Field(description="LLM provider, e.g. `mistral` or `anthropic`.")
-    model: str = Field(description="LLM model identifier, e.g. `mistral-large-latest`.")
+    model: str = Field(description="Configured LLM model, e.g. `mistral-large-latest` (may be an alias).")
+    model_version: str | None = Field(
+        default=None,
+        description="Exact model id the provider reported for the completion (null when not reported or legacy).",
+    )
 
 
 class AIProvenance(BaseModel):
     """Machine-readable marker of AI-generated content (EU AI Act Art. 50(2))."""
 
-    ai_generated: bool = Field(default=True, description="Always true for assistant answers.")
+    schema_version: int = Field(default=1, description="Provenance record schema (1: before model/trace details).")
+    ai_generated: bool = Field(
+        default=True,
+        description="True when a language model wrote the text; false for fixed system messages "
+        "(no data found, refusal, error).",
+    )
+    reply_kind: Literal["llm_answer", "canned", "refusal", "error"] = Field(
+        default="llm_answer",
+        description="`llm_answer`: model text. `canned`: fixed text. `refusal`: the model refused. "
+        "`error`: timeout or internal error.",
+    )
+    error: str | None = Field(default=None, description="Error reason for `error` replies (e.g. `timeout`).")
     generated_by: GeneratedBy | None = Field(
         default=None,
-        description="Provider and model that generated the content (null for legacy messages).",
+        description="Provider and model that generated the content (null for legacy and non-AI replies).",
     )
     generated_at: str | None = Field(default=None, description="ISO-8601 generation timestamp.")
     system: str = Field(description="Name of the AI system that produced the content.")
     system_version: str | None = Field(default=None, description="Version of the AI system.")
+    llm: dict[str, Any] | None = Field(
+        default=None,
+        description="LLM calls made for the reply: provider, configured model, models reported, "
+        "call count, finish reason, token usage, temperature.",
+    )
+    prompts: list[dict[str, Any]] = Field(
+        default_factory=list, description="Prompt templates used (template, version, sha256)."
+    )
+    retrieval: dict[str, Any] | None = Field(
+        default=None,
+        description="Retrieval parameters and the chunks retrieved (id, sha256 of the text at answer time, distance).",
+    )
+    tool_calls: list[dict[str, Any]] = Field(default_factory=list, description="Agent tool calls (name, args).")
 
 
 class ChatResponse(BaseModel):

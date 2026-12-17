@@ -19,7 +19,17 @@ from backend.db.database import Connection, json_value, search_similar_chunks
 from backend.db.tenancy import TenantContext, tenant_tx
 from backend.rag.embedder import embed_text
 from backend.rag.llm import get_chat_model
-from backend.rag.prompts import AGENT_SYSTEM_PROMPT
+from backend.rag.prompts import (
+    AGENT_SYSTEM_PROMPT,
+    EMPTY_COMPLETION_REPLY,
+    GROUNDED_FALLBACK_SYSTEM_PROMPT,
+    GROUNDED_FALLBACK_TEMPLATE,
+    MODEL_REFUSAL_REPLY,
+    NO_PROJECT_DATA_REPLY,
+    agent_prompt_info,
+    grounded_fallback_prompt_info,
+)
+from backend.rag.trace import ReplyKind, add_messages, add_retrieved_rows, is_refusal, new_trace
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +41,11 @@ def run_chat_graph(
     tenant: TenantContext,
     permissions: frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    """Run a tool-calling ReAct agent and return response plus sources.
+    """Run a tool-calling ReAct agent and return response, sources and a generation trace.
+
+    `generation` describes how the reply was produced (reply kind, models reported by the
+    provider, LLM calls, tool calls, prompt versions, retrieved chunk hashes); the API turns it
+    into the answer's provenance record.
 
     `tenant` and `project_id` come from the authenticated request. No transaction is held while
     the model runs: each tool call opens its own short read-only `tenant_tx`. `permissions` are
@@ -47,6 +61,14 @@ def run_chat_graph(
     result = agent.invoke(agent_input, {"recursion_limit": int(settings.AGENT_RECURSION_LIMIT)})
 
     messages = result.get("messages", [])
+    trace = new_trace()
+    trace["prompts"].append(agent_prompt_info())
+    add_messages(trace, messages)
+    final_ai = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
+    if final_ai is not None and is_refusal(final_ai):
+        return _with_generation(
+            {"route": "refusal", "response": MODEL_REFUSAL_REPLY, "sources": []}, trace, "refusal"
+        )
     response = ""
     for message in reversed(messages):
         if isinstance(message, AIMessage) and _message_text(message).strip():
@@ -88,7 +110,12 @@ def run_chat_graph(
         "response": response,
         "sources": deduped_sources,
     }
-    return _apply_grounded_response_guard(conn, tenant, project_id, question, output)
+    return _apply_grounded_response_guard(conn, tenant, project_id, question, output, trace)
+
+
+def _with_generation(output: dict[str, Any], trace: dict[str, Any], reply_kind: ReplyKind) -> dict[str, Any]:
+    """Attach the generation trace and how the reply text was produced."""
+    return {**output, "generation": {**trace, "reply_kind": reply_kind}}
 
 
 def _apply_grounded_response_guard(
@@ -97,14 +124,16 @@ def _apply_grounded_response_guard(
     project_id: int,
     question: str,
     output: dict[str, Any],
+    trace: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Use a generic fallback when the initial answer is ungrounded or lacks sources."""
+    trace = trace if trace is not None else new_trace()
     answer = str(output.get("response") or "").strip()
     sources = output.get("sources")
     has_sources = isinstance(sources, list) and len(sources) > 0
     if answer and has_sources and not _looks_hallucinated(answer):
-        return output
-    return _build_grounded_fallback_answer(conn, tenant, project_id, question)
+        return _with_generation(output, trace, "llm_answer")
+    return _build_grounded_fallback_answer(conn, tenant, project_id, question, trace)
 
 
 def _looks_hallucinated(answer: str) -> bool:
@@ -125,19 +154,24 @@ def _looks_hallucinated(answer: str) -> bool:
 
 
 def _build_grounded_fallback_answer(
-    conn: Connection, tenant: TenantContext, project_id: int, question: str
+    conn: Connection,
+    tenant: TenantContext,
+    project_id: int,
+    question: str,
+    trace: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    trace = trace if trace is not None else new_trace()
     query_embedding = embed_text(question)
     with _read_only_tool_tx(conn, tenant):
-        rows, _ = _search_project_chunks(conn, project_id, query_embedding, limit=8)
+        rows, _ = _search_project_chunks(conn, project_id, query_embedding, limit=int(settings.AGENT_RETRIEVAL_TOP_K))
         facts = _project_grounding_facts(conn, project_id)
     # The transaction is closed before the LLM call below.
+    add_retrieved_rows(trace, rows)
     if not rows:
-        return {
-            "route": "grounded_fallback",
-            "response": "I could not find enough project data to answer this question confidently.",
-            "sources": [],
-        }
+        # Fixed text: no language model wrote this reply.
+        return _with_generation(
+            {"route": "grounded_fallback", "response": NO_PROJECT_DATA_REPLY, "sources": []}, trace, "canned"
+        )
 
     context_blocks: list[str] = []
     source_refs: list[dict[str, Any]] = []
@@ -148,24 +182,24 @@ def _build_grounded_fallback_answer(
         if text:
             context_blocks.append(f"[chunk {chunk_id}] {text}")
 
-    prompt = (
-        "You are answering a construction project question.\n"
-        "Use only the provided chunk context.\n"
-        "Use structured facts when available.\n"
-        "If context is insufficient, say so clearly.\n"
-        "Do not invent APIs, tools, URLs, or external references.\n"
-        "Keep the answer concise and factual.\n\n"
-        f"Question: {question}\n\n"
-        f"Structured facts:\n{facts}\n\n"
-        "Context:\n"
-        + "\n\n".join(context_blocks)
+    prompt = GROUNDED_FALLBACK_TEMPLATE.format(
+        question=question, facts=facts, context="\n\n".join(context_blocks)
     )
+    trace["prompts"].append(grounded_fallback_prompt_info())
     completion = get_chat_model().invoke(
-        [SystemMessage(content="Answer strictly from context."), HumanMessage(content=prompt)]
+        [SystemMessage(content=GROUNDED_FALLBACK_SYSTEM_PROMPT), HumanMessage(content=prompt)]
     )
+    if isinstance(completion, AIMessage):
+        add_messages(trace, [completion])
+        if is_refusal(completion):
+            return _with_generation(
+                {"route": "refusal", "response": MODEL_REFUSAL_REPLY, "sources": []}, trace, "refusal"
+            )
     grounded_answer = _message_text(completion).strip()
+    reply_kind: ReplyKind = "llm_answer"
     if not grounded_answer:
-        grounded_answer = "I could not derive a reliable answer from the available project context."
+        grounded_answer = EMPTY_COMPLETION_REPLY
+        reply_kind = "canned"
 
     deduped_sources: list[dict[str, Any]] = []
     seen = set()
@@ -175,11 +209,11 @@ def _build_grounded_fallback_answer(
             seen.add(key)
             deduped_sources.append(item)
 
-    return {
-        "route": "grounded_fallback",
-        "response": grounded_answer,
-        "sources": deduped_sources,
-    }
+    return _with_generation(
+        {"route": "grounded_fallback", "response": grounded_answer, "sources": deduped_sources},
+        trace,
+        reply_kind,
+    )
 
 
 def _project_grounding_facts(conn: Connection, project_id: int) -> str:
@@ -351,7 +385,9 @@ def _build_tools(
         query_embedding = embed_text(query)  # before the transaction: no DB work while encoding
         rows: list[dict[str, Any]] = []
         with _read_only_tool_tx(conn, tenant):
-            result, distances_available = _search_project_chunks(conn, bound_project_id, query_embedding, limit=8)
+            result, distances_available = _search_project_chunks(
+                conn, bound_project_id, query_embedding, limit=int(settings.AGENT_RETRIEVAL_TOP_K)
+            )
         for row in result:
             rows.append(
                 {

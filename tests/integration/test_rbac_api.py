@@ -127,6 +127,13 @@ class World:
                 metadata={"cadastral_reference": "C-1", "parcel_geometry": [[[6.1, 49.6], [6.2, 49.6], [6.1, 49.7]]]},
             )
 
+    def pam_answer_id(self) -> int:
+        """An answer in pam's thread (provenance bundle route needs chat.read_all for others)."""
+        base = f"/api/v1/projects/{self.project}/chat"
+        assert self.client.post(base, json={"question": "Q?"}, headers=self.pam).status_code == 200
+        history = self.client.get(base, headers=self.pam).json()
+        return next(m["id"] for m in history if m["role"] == "assistant")
+
     def user_id(self, headers: dict[str, str]) -> str:
         response = self.client.get("/api/v1/me/access", headers=headers)
         assert response.status_code == 200, response.text
@@ -192,6 +199,7 @@ def _fill(path: str, w: World, subject_id: str) -> str:
         "file_id": str(w.pam_file),
         "user_id": w.pam_id,
         "invitation_id": w.invitation_id,
+        "message_id": str(w.pam_answer),
     }
     return re.sub(r"\{(\w+)\}", lambda m: values[m.group(1)], path)
 
@@ -236,11 +244,14 @@ def _expected(requirement: RbacRequirement, method: str, path: str, role: str, w
         return 403
     if (method, path) == ("DELETE", "/api/v1/projects/{project_id}/files/{file_id}"):
         return None if rbac.can(perms, "files.delete", owner_id=w.pam_id, user_id=subject_id) else 403
+    if (method, path) == ("GET", "/api/v1/projects/{project_id}/chat/{message_id}/provenance"):
+        return None if subject_id == w.pam_id or rbac.has_grant(perms, "chat.read_all") else 403
     return None
 
 
 @pytest.mark.parametrize("role", ROLES)
 def test_role_endpoint_matrix(world: World, role: str) -> None:
+    world.pam_answer = world.pam_answer_id()
     headers, subject_id = world.subject(role)
     results = []
     for method, path, requirement in sorted(_endpoints(), key=lambda e: (_phase(e[0], e[1]), e[1], e[0])):

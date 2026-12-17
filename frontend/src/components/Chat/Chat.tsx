@@ -3,8 +3,16 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { useAccess, useCan } from '../../hooks/useAccess'
 import { downloadBlob } from '../../services/export'
-import { clearChat, getChatExport, getChatHistory, getErrorMessage, getProjectMembers, sendMessage } from '../../services/api'
-import type { ChatMessage, ChatScope, ProjectMember } from '../../types'
+import {
+  clearChat,
+  getAnswerProvenance,
+  getChatExport,
+  getChatHistory,
+  getErrorMessage,
+  getProjectMembers,
+  sendMessage,
+} from '../../services/api'
+import type { ChatMessage, ChatScope, ProjectMember, ProvenanceBundleFormat } from '../../types'
 import { AIDisclosureBanner } from './AIDisclosureBanner'
 import { MessageBubble } from './MessageBubble'
 
@@ -65,6 +73,13 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
   const exportMutation = useMutation({
     mutationFn: () => getChatExport(projectId, scope),
     onSuccess: (blob) => downloadBlob(blob, `project-${projectId}-chat${scope === 'all' ? '-all' : ''}.json`),
+  })
+
+  const provenanceMutation = useMutation({
+    mutationFn: ({ messageId, format }: { messageId: number; format: ProvenanceBundleFormat }) =>
+      getAnswerProvenance(projectId, messageId, format),
+    onSuccess: (blob, { messageId, format }) =>
+      downloadBlob(blob, `project-${projectId}-answer-${messageId}-provenance.${format}`),
   })
 
   const messages = useMemo<ChatMessage[]>(() => historyQuery.data ?? [], [historyQuery.data])
@@ -149,6 +164,12 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
             message={message}
             routeUsed={message.id === latestAssistantMessageId ? latestRouteUsed : undefined}
             author={scope === 'all' ? authorName(message.user_id, myId, membersQuery.data ?? []) : undefined}
+            onDownloadProvenance={
+              message.role === 'assistant'
+                ? (format) => provenanceMutation.mutate({ messageId: message.id, format })
+                : undefined
+            }
+            provenancePending={provenanceMutation.isPending && provenanceMutation.variables?.messageId === message.id}
           />
         ))}
         {sendMutation.isPending && (
@@ -178,6 +199,11 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
       {exportMutation.isError && (
         <p role="alert" className="text-sm font-medium text-red-600">
           Unable to export the conversation. Please retry.
+        </p>
+      )}
+      {provenanceMutation.isError && (
+        <p role="alert" className="text-sm font-medium text-red-600">
+          Unable to download the provenance of this answer. {getErrorMessage(provenanceMutation.error)}
         </p>
       )}
       {clearMutation.isError && (
