@@ -90,16 +90,28 @@ def _local_auth_problems(config: Settings) -> list[str]:
         problems.append("LOCAL_AUTH_PASSWORD_MIN_LENGTH must be at least 12.")
     if config.LOCAL_AUTH_LOCKOUT_THRESHOLD <= 0 and not config.RATE_LIMIT_ENABLED:
         problems.append("Local accounts need a lockout (LOCAL_AUTH_LOCKOUT_THRESHOLD) or rate limits.")
+    if config.LOCAL_AUTH_NOTIFIER == "console":
+        problems.append(
+            "LOCAL_AUTH_NOTIFIER must be 'smtp' (or 'none' to disable delivery explicitly): 'console' "
+            "writes one-time invitation and password-reset links to the server's stderr."
+        )
+    if config.LOCAL_AUTH_NOTIFIER == "smtp" and config.SMTP_TLS == "none":
+        problems.append("SMTP_TLS must be 'starttls' or 'ssl': one-time links must not cross the network in clear.")
     return problems
 
 
 def security_warnings(config: Settings) -> list[str]:
     """Settings tolerated in staging/prod but worth a warning."""
     warnings: list[str] = []
-    if config.LOCAL_AUTH_ENABLED and config.LOCAL_AUTH_NOTIFIER == "console":
+    if config.LOCAL_AUTH_ENABLED and config.LOCAL_AUTH_NOTIFIER == "none":
         warnings.append(
-            "LOCAL_AUTH_NOTIFIER=console writes one-time invitation and password-reset links to the "
-            "server's stderr; restrict access to the logs until email delivery exists."
+            "LOCAL_AUTH_NOTIFIER=none: invitation and password-reset links are not delivered "
+            "(use `python -m backend.tenants add-local-user` to bootstrap accounts)."
+        )
+    if config.LOCAL_AUTH_ENABLED and config.AUTH_PURGE_INTERVAL_SECONDS == 0:
+        warnings.append(
+            "AUTH_PURGE_INTERVAL_SECONDS=0: schedule `python -m backend.auth_maintenance purge` "
+            "to delete expired sessions and used tokens."
         )
     return warnings
 

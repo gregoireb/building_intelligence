@@ -236,9 +236,20 @@ class Settings(BaseSettings):
     LOCAL_AUTH_LOCKOUT_SECONDS: int = 900
     LOCAL_AUTH_INVITATION_TTL_SECONDS: int = 604_800
     LOCAL_AUTH_RESET_TOKEN_TTL_SECONDS: int = 1_800
-    # How invitation and password-reset links are delivered: `console` writes them to the
-    # server's stderr (development; no email infrastructure yet), `none` drops them.
-    LOCAL_AUTH_NOTIFIER: Literal["console", "none"] = "console"
+    # How invitation and password-reset links (and security notices) are delivered: `smtp`
+    # emails them (SMTP_* below), `console` writes them to the server's stderr (development
+    # only; refused in staging/prod), `none` drops them (explicitly disabled).
+    LOCAL_AUTH_NOTIFIER: Literal["console", "smtp", "none"] = "console"
+    # SMTP relay for LOCAL_AUTH_NOTIFIER=smtp (stdlib smtplib). SMTP_TLS: `starttls` (port 587),
+    # `ssl` (implicit TLS, port 465) or `none` (plain, local relays in development only).
+    # The server certificate is always verified against the system trust store.
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = 587
+    SMTP_USERNAME: str = ""
+    SMTP_PASSWORD: str = ""
+    SMTP_FROM: str = ""
+    SMTP_TLS: Literal["starttls", "ssl", "none"] = "starttls"
+    SMTP_TIMEOUT_SECONDS: int = 10
     # Base URL of the SPA, used to build the links (`<base>/auth/accept-invitation#token=...`).
     LOCAL_AUTH_LINK_BASE_URL: str = "http://localhost:5173"
     # Rate limits of the unauthenticated auth endpoints (per client IP, and per IP + email for
@@ -258,7 +269,7 @@ class Settings(BaseSettings):
         """Connection string used to run migrations (owner role)."""
         return self.DATABASE_MIGRATION_URL or self.DATABASE_URL
 
-    @field_validator("DB_MIGRATE_ON_STARTUP", "AUTH_ENFORCEMENT", mode="before")
+    @field_validator("DB_MIGRATE_ON_STARTUP", "AUTH_ENFORCEMENT", "LOCAL_AUTH_NOTIFIER", "SMTP_TLS", mode="before")
     @classmethod
     def _normalize_migrate_mode(cls, value: object) -> object:
         return value.strip().lower() if isinstance(value, str) else value
@@ -367,6 +378,15 @@ class Settings(BaseSettings):
             if missing:
                 msg = f"AUTH_ENABLED=true requires: {', '.join(missing)} (or LOCAL_AUTH_ENABLED=true alone)."
                 raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
+    def _check_notifier_settings(self) -> Settings:
+        """The SMTP notifier needs a relay and a sender address."""
+        if self.LOCAL_AUTH_NOTIFIER == "smtp":
+            missing = [name for name in ("SMTP_HOST", "SMTP_FROM") if not str(getattr(self, name)).strip()]
+            if missing:
+                raise ValueError(f"LOCAL_AUTH_NOTIFIER=smtp requires: {', '.join(missing)}.")
         return self
 
     @model_validator(mode="after")
