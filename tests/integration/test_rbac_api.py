@@ -174,7 +174,7 @@ def world(database_url: str, two_tenants: SeededTenants, oidc_provider: FakeOIDC
 
     monkeypatch.setattr("backend.api.routes.chat.run_chat_graph", _fake_chat)
     monkeypatch.setattr("backend.api.routes.files._run_ingestion_task", _no_ingestion)
-    monkeypatch.setattr("backend.api.routes.projects.ingest_project_address", lambda **_kw: {"status": "skipped"})
+    monkeypatch.setattr("backend.modules.cadastre.hooks.ingest_project_address", lambda **_kw: {"status": "skipped"})
     with TestClient(app) as client:
         w = World(client, oidc_provider, two_tenants, database_url)
         w.chat_calls = calls
@@ -200,6 +200,7 @@ def _fill(path: str, w: World, subject_id: str) -> str:
         "user_id": w.pam_id,
         "invitation_id": w.invitation_id,
         "message_id": str(w.pam_answer),
+        "module_key": "carbon",
     }
     return re.sub(r"\{(\w+)\}", lambda m: values[m.group(1)], path)
 
@@ -225,6 +226,8 @@ def _request_kwargs(method: str, path: str, w: World) -> dict[str, Any]:
         return {"json": {"idp_value": "matrix-group", "tenant_role": "member"}}
     if path == "/api/v1/admin/invitations" and method == "POST":
         return {"json": {"email": "matrix@example.com", "tenant_role": "member"}}
+    if method == "PUT" and path == "/api/v1/admin/modules/{module_key}":
+        return {"json": {"enabled": True}}  # already enabled: a no-op that keeps the world intact
     if path == "/api/v1/admin/role-mappings" and method == "DELETE":
         return {"params": {"idp_value": "matrix-group"}}  # created earlier in the run
     return {}

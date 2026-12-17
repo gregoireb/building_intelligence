@@ -184,7 +184,7 @@ def test_vector_search_fallback_stays_in_project(monkeypatch, tenant_connection,
     def _boom(*_args, **_kwargs):
         raise psycopg.errors.InternalError("simulated vector failure")
 
-    monkeypatch.setattr(chain_module, "search_similar_chunks", _boom)
+    monkeypatch.setattr("backend.rag.tooling.search_similar_chunks", _boom)
     payload = json.loads(_tools(connection, default_tenant, project_a)["vector_search"].invoke({"query": "crack"}))
     ids = {item["id"] for item in payload["results"]}
     assert ids and not ids & _b_chunk_ids(connection, project_b)

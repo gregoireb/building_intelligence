@@ -16,13 +16,13 @@ from backend.api.authorization import (
     require_tenant_member,
 )
 from backend.api.dependencies import RequestConnection
+from backend.api.modules import EnabledModules
 from backend.api.schemas import ProjectCreate, ProjectResponse, ProjectUpdate
 from backend.core.config import settings
 from backend.core.rbac import ProjectRole
 from backend.core.storage import delete_project as delete_project_files
 from backend.db.database import (
     create_project,
-    get_db_connection,
     get_project_with_file_count,
     iso_timestamp,
     list_projects,
@@ -30,8 +30,9 @@ from backend.db.database import (
 )
 from backend.db.audit import record_event
 from backend.db.memberships import add_project_member
-from backend.db.tenancy import TenantContext, tenant_tx
-from backend.pipeline.orchestrator import embed_project_chunks, ingest_project_address
+from backend.db.tenancy import tenant_tx
+from backend.modules import registry
+from backend.modules.base import ProjectCreatedEvent
 
 router = APIRouter(prefix="/api/v1/projects", tags=["projects"])
 logger = logging.getLogger(__name__)
@@ -47,20 +48,6 @@ def _project_with_file_count(row: dict) -> ProjectResponse:
         created_at=iso_timestamp(row["created_at"]),
         file_count=file_count,
     )
-
-
-def _embed_project_address_chunks(tenant: TenantContext, project_id: int) -> None:
-    """Background job: embed the API chunks created during project creation.
-
-    Receives the tenant explicitly (captured at enqueue time); the request is already over.
-    """
-    conn = get_db_connection()
-    try:
-        embed_project_chunks(project_id=project_id, conn=conn, tenant=tenant)
-    except Exception as exc:
-        logger.warning("Geoportail embedding failed for project %s: %s", project_id, exc)
-    finally:
-        conn.close()
 
 
 @router.get("", response_model=list[ProjectResponse])
@@ -84,8 +71,12 @@ def post_project(
     background_tasks: BackgroundTasks,
     conn: RequestConnection,
     auth: Annotated[AuthContext, Depends(require_permission("projects.create"))],
+    modules: EnabledModules,
 ) -> ProjectResponse:
-    """Create a new project; the creator becomes its project manager."""
+    """Create a new project; the creator becomes its project manager.
+
+    Then fires the enabled modules' `on_project_created` hooks (cadastre: Geoportail enrichment).
+    """
     tenant = auth.tenant
     with tenant_tx(conn, tenant):
         project_id = create_project(
@@ -96,20 +87,18 @@ def post_project(
         )
         add_project_member(conn, project_id, auth.user_id, ProjectRole.PROJECT_MANAGER)
         record_event(conn, "projects.create", f"project:{project_id}", details={"name": payload.name})
-    if payload.address and payload.address.strip():
-        try:
-            # Calls Geoportail outside any transaction; persists in its own tenant transaction.
-            enrichment_result = ingest_project_address(
-                project_id=project_id,
-                address=payload.address,
-                conn=conn,
-                tenant=tenant,
-                embed_vectors=False,
-            )
-            if enrichment_result.get("status") == "success" and int(enrichment_result.get("chunk_count", 0)) > 0:
-                background_tasks.add_task(_embed_project_address_chunks, tenant, project_id)
-        except Exception as exc:
-            logger.warning("Geoportail enrichment failed for project %s: %s", project_id, exc)
+    # Module side effects (cadastre enrichment of the address), outside any transaction; a
+    # failing hook is logged and never fails the creation.
+    registry.dispatch_project_created(
+        ProjectCreatedEvent(
+            conn=conn,
+            tenant=tenant,
+            project_id=project_id,
+            address=payload.address,
+            defer=background_tasks.add_task,
+        ),
+        modules,
+    )
     with tenant_tx(conn, tenant):
         with_count = get_project_with_file_count(conn, project_id)
     if with_count is None:

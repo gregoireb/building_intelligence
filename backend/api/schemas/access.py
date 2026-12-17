@@ -60,6 +60,9 @@ class MeAccess(BaseModel):
     available_tenants: list[TenantOption] = Field(
         default_factory=list, description="Tenants the caller may switch to (the active one included)."
     )
+    modules: list[str] = Field(
+        default_factory=list, description="Module keys enabled for the tenant (core included), ADR 0003."
+    )
 
 
 class ProjectMember(BaseModel):

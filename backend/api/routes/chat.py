@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 
 from backend.api.authorization import ProjectAccess, project_resource, require_project_permission
 from backend.api.dependencies import RequestConnection, chat_rate_limit
+from backend.api.modules import EnabledModules
 
 from backend.api.schemas import (
     AIProvenance,
@@ -82,13 +83,22 @@ def _to_source_chunk(item: dict[str, Any]) -> SourceChunk:
 
 
 def _run_chat_graph_with_dedicated_connection(
-    tenant: TenantContext, project_id: int, question: str, permissions: frozenset[str] | None = None
+    tenant: TenantContext,
+    project_id: int,
+    question: str,
+    permissions: frozenset[str] | None = None,
+    modules: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Run the chat graph with a thread-local DB connection (tools open their own tenant_tx)."""
     conn = get_db_connection()
     try:
         return run_chat_graph(
-            conn=conn, project_id=project_id, question=question, tenant=tenant, permissions=permissions
+            conn=conn,
+            project_id=project_id,
+            question=question,
+            tenant=tenant,
+            permissions=permissions,
+            modules=modules,
         )
     finally:
         conn.close()
@@ -120,11 +130,13 @@ async def ask_project_chat(
     payload: ChatRequest,
     conn: RequestConnection,
     access: Annotated[ProjectAccess, Depends(require_project_permission("chat.ask"))],
+    modules: EnabledModules,
 ) -> ChatResponse:
     """Run RAG chat for one project and persist user/assistant messages in the caller's thread.
 
     Two short tenant transactions (question, answer) around the agent run: no transaction is
-    open while the LLM works. The agent only gets the tools the caller's permissions allow.
+    open while the LLM works. The agent only gets the tools of the tenant's enabled modules that
+    the caller's permissions allow.
     """
     tenant, project_id = access.tenant, access.project_id
     tool_permissions = access.permissions if settings.AUTH_ENFORCEMENT == "enforce" else None
@@ -133,7 +145,12 @@ async def ask_project_chat(
     try:
         result = await asyncio.wait_for(
             asyncio.to_thread(
-                _run_chat_graph_with_dedicated_connection, tenant, project_id, payload.question, tool_permissions
+                _run_chat_graph_with_dedicated_connection,
+                tenant,
+                project_id,
+                payload.question,
+                tool_permissions,
+                modules,
             ),
             timeout=settings.CHAT_TIMEOUT_SECONDS,
         )

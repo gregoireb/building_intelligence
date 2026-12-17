@@ -10,23 +10,15 @@ from fastapi import Depends, FastAPI, HTTPException
 
 from backend.api.dependencies import get_current_user
 from backend.api.middleware import ScopedCORSMiddleware, SecurityMiddleware
-from backend.api.routes import (
-    admin_router,
-    auth_router,
-    cadastre_router,
-    carbon_router,
-    chat_router,
-    files_router,
-    me_router,
-    members_router,
-    projects_router,
-)
+from backend.api.modules import require_module
+from backend.api.routes import auth_router
 from backend.core.config import settings
 from backend.core.local_tokens import get_keyring
 from backend.db.bootstrap import prepare_database
 from backend.core.log_config import configure_logging
 from backend.core.rate_limit import check_store_at_startup
 from backend.core.startup_checks import enforce_security_baseline
+from backend.modules.registry import get_modules
 
 configure_logging(settings.LOG_LEVEL, settings.LOG_FORMAT)
 logger = logging.getLogger(__name__)
@@ -57,21 +49,16 @@ app = FastAPI(
 app.add_middleware(SecurityMiddleware, settings=settings)
 app.add_middleware(ScopedCORSMiddleware, settings=settings)
 
-# Every /api/v1 router requires an authenticated user; /health stays open. Each route also
-# declares one RBAC requirement (backend/api/authorization.py; tests/integration/test_rbac_api.py
-# fails on an unguarded route).
-API_V1_ROUTERS = (
-    me_router,
-    projects_router,
-    members_router,
-    files_router,
-    chat_router,
-    carbon_router,
-    cadastre_router,
-    admin_router,
-)
-for api_router in API_V1_ROUTERS:
-    app.include_router(api_router, dependencies=[Depends(get_current_user)])
+# Routers come from the module registry (ADR 0003, backend/modules/registry.py). Every /api/v1
+# router requires an authenticated user; /health stays open. Each route also declares one RBAC
+# requirement (backend/api/authorization.py; tests/integration/test_rbac_api.py fails on an
+# unguarded route). Routers of non-core modules answer 404 to tenants that disabled the module.
+for module in get_modules():
+    module_dependencies = [Depends(get_current_user)]
+    if not module.core:
+        module_dependencies.append(Depends(require_module(module.key)))
+    for api_router in module.routers:
+        app.include_router(api_router, dependencies=module_dependencies)
 # Local accounts (/api/v1/auth): login and friends run before authentication; each route declares
 # its own requirement (anonymous or local identity).
 app.include_router(auth_router)

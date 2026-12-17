@@ -33,6 +33,12 @@ It creates an invitation and prints a one-time link (and its token): opening it 
 signs the user in. If the email already has a local account, the link adds it to the tenant
 (its current password is required). The link expires after LOCAL_AUTH_INVITATION_TTL_SECONDS.
 
+Modules (ADR 0003): list a tenant's modules, enable or disable a non-core one (audited).
+
+    python -m backend.tenants modules acme
+    python -m backend.tenants disable-module acme cadastre
+    python -m backend.tenants enable-module acme cadastre
+
 `--issuer` is the exact token `iss` (OIDC_ISSUER_URL); `--external-id` is the value of the tenant
 claim (Entra `tid`, Keycloak organization alias, `OIDC_TENANT_CLAIM`, ...). A user reaches a
 tenant only when the token's (issuer, tenant claim value) pair is mapped here.
@@ -118,6 +124,16 @@ def _parser() -> argparse.ArgumentParser:
 
     members = sub.add_parser("members", help="List a tenant's members and their roles.")
     members.add_argument("slug")
+
+    modules = sub.add_parser("modules", help="List the modules and their state for a tenant.")
+    modules.add_argument("slug")
+    for name, help_text in (
+        ("enable-module", "Enable a module for a tenant."),
+        ("disable-module", "Disable a module for a tenant (its data is kept)."),
+    ):
+        command = sub.add_parser(name, help=help_text)
+        command.add_argument("slug")
+        command.add_argument("module", help="Module key (see the `modules` command).")
     return parser
 
 
@@ -184,6 +200,34 @@ def _membership_command(conn: Connection, args: argparse.Namespace) -> int:
     return 0
 
 
+def _module_command(conn: Connection, args: argparse.Namespace) -> int:
+    from backend.db.audit import record_event
+    from backend.db.modules import enabled_module_keys, module_overrides, set_module_enabled
+    from backend.modules import registry
+
+    tenant = tenant_context_for_slug(conn, args.slug)
+    if args.command == "modules":
+        with tenant_tx(conn, tenant, read_only=True):
+            enabled, overrides = enabled_module_keys(conn), module_overrides(conn)
+        for spec in registry.get_modules():
+            source = "core" if spec.core else ("tenant" if spec.key in overrides else "default")
+            state = "enabled" if spec.key in enabled else "disabled"
+            print(f"{spec.key:<16}{state:<10}{source:<9}{spec.version:<9}{spec.name}")
+        return 0
+    wanted = args.command == "enable-module"
+    with tenant_tx(conn, tenant):
+        spec, previous = set_module_enabled(conn, args.module, wanted)
+        if previous != wanted:
+            record_event(
+                conn,
+                "tenant.manage_modules",
+                f"module:{spec.key}",
+                details={"enabled": wanted, "previous": previous, "via": "cli"},
+            )
+    print(f"Module '{spec.key}' is {'enabled' if wanted else 'disabled'} for tenant '{args.slug}'.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     url = args.database_url or settings.migration_database_url
@@ -205,6 +249,8 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.command in {"add-member", "map-role", "members"}:
                 return _membership_command(conn, args)
+            if args.command in {"modules", "enable-module", "disable-module"}:
+                return _module_command(conn, args)
             if args.command == "add-local-user":
                 return _add_local_user(conn, args)
             if args.command == "rename":

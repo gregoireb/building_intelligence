@@ -189,6 +189,21 @@ export interface MeAccess {
   projects: ProjectPermissions[]
   /** Tenants the caller may switch to, the active one included. */
   available_tenants?: TenantOption[]
+  /** Module keys enabled for the tenant (core included); absent from older backends. */
+  modules?: string[]
+}
+
+/** A platform module and its state for the current tenant (`GET /api/v1/modules`). */
+export interface ModuleInfo {
+  key: string
+  name: string
+  version: string
+  description: string
+  core: boolean
+  default_enabled: boolean
+  depends_on: string[]
+  enabled: boolean
+  tools: string[]
 }
 
 export interface ProjectMember {

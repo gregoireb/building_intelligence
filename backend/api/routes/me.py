@@ -17,6 +17,7 @@ from backend.core.config import settings
 from backend.core.tenant_resolution import available_tenants
 from backend.db.database import Connection, get_db_connection
 from backend.db.local_accounts import session_active
+from backend.db.modules import enabled_module_keys
 from backend.db.memberships import project_roles_for_user
 from backend.db.tenancy import tenant_tx
 
@@ -62,7 +63,7 @@ def get_my_access(
     user: CurrentUserDep,
     auth: Annotated[AuthContext, Depends(require_tenant_member())],
 ) -> MeAccess:
-    """Tenant role, tenant-level permissions and per-project permissions of the caller.
+    """Tenant role, tenant-level and per-project permissions, and enabled modules of the caller.
 
     Lists every project visible to the caller (all projects for tenant admins and auditors),
     and the tenants the caller may switch to. Built from `backend.core.rbac`, the same matrix
@@ -76,6 +77,7 @@ def get_my_access(
             if auth.sees_all_projects
             else sorted(roles)
         )
+        modules = enabled_module_keys(conn)
     current_name = next((t.name for t in tenants if t.slug == auth.tenant.slug), auth.tenant.slug)
     return MeAccess(
         user_id=str(auth.user_id),
@@ -94,4 +96,5 @@ def get_my_access(
             for project_id in project_ids
         ],
         available_tenants=tenants,
+        modules=sorted(modules),
     )

@@ -13,25 +13,30 @@ import { FileList } from '../components/FileList/FileList'
 import { FileUpload } from '../components/FileList/FileUpload'
 import { useAccess } from '../hooks/useAccess'
 import { getErrorMessage, getFileStatus, getFiles, getProject, isForbiddenError, isNotFoundError } from '../services/api'
+import { isModuleEnabled } from '../services/modules'
 import { projectRoleLabel, projectRoleOf, tenantRoleLabel } from '../services/permissions'
 import type { PipelineStatus } from '../types'
 
 type DetailTab = 'cadastre' | 'files' | 'chat' | 'carbon' | 'members'
 
-const TAB_LABELS: Record<DetailTab, string> = {
-  cadastre: 'Cadastre',
-  files: 'Files',
-  chat: 'Chat',
-  carbon: 'Carbon',
-  members: 'Members',
-}
+/** Project tabs; `module` names the backend module (ADR 0003) a tab belongs to, none for core tabs. */
+const TABS: { id: DetailTab; label: string; module?: string }[] = [
+  { id: 'cadastre', label: 'Cadastre', module: 'cadastre' },
+  { id: 'files', label: 'Files' },
+  { id: 'chat', label: 'Chat' },
+  { id: 'carbon', label: 'Carbon', module: 'carbon' },
+  { id: 'members', label: 'Members' },
+]
 
 export function ProjectDetail(): JSX.Element {
   const params = useParams<{ projectId: string }>()
   const projectId = Number(params.projectId)
-  const [activeTab, setActiveTab] = useState<DetailTab>('cadastre')
+  const [selectedTab, setSelectedTab] = useState<DetailTab | null>(null)
   const [refreshTick, setRefreshTick] = useState(0)
   const access = useAccess().data
+  // Tabs of modules disabled for the tenant are not shown (their API answers 404).
+  const tabs = TABS.filter((tab) => isModuleEnabled(access, tab.module))
+  const activeTab = tabs.find((tab) => tab.id === selectedTab)?.id ?? tabs[0].id
   const projectRole = projectRoleOf(access, projectId)
 
   const projectQuery = useQuery({
@@ -101,17 +106,17 @@ export function ProjectDetail(): JSX.Element {
       )}
 
       <nav aria-label="Project sections" className="flex flex-wrap gap-2">
-        {(Object.keys(TAB_LABELS) as DetailTab[]).map((tab) => (
+        {tabs.map((tab) => (
           <button
-            key={tab}
+            key={tab.id}
             type="button"
-            aria-pressed={activeTab === tab}
-            onClick={() => setActiveTab(tab)}
+            aria-pressed={activeTab === tab.id}
+            onClick={() => setSelectedTab(tab.id)}
             className={`rounded-xl px-4 py-2 text-sm font-semibold ${
-              activeTab === tab ? 'bg-accent text-white' : 'bg-slate-100 text-slate-700'
+              activeTab === tab.id ? 'bg-accent text-white' : 'bg-slate-100 text-slate-700'
             }`}
           >
-            {TAB_LABELS[tab]}
+            {tab.label}
           </button>
         ))}
       </nav>

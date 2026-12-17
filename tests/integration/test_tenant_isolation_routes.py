@@ -99,12 +99,15 @@ ISOLATION_CASES: dict[tuple[str, str], Case] = {
     ("POST", "/api/v1/projects/{project_id}/chat"): Case("project", {"json": {"question": f"Show {CANARY}"}}),
     ("GET", "/api/v1/projects/{project_id}/chat"): Case("project"),
     ("GET", "/api/v1/projects/{project_id}/chat/export"): Case("project"),
+    ("GET", "/api/v1/projects/{project_id}/chat/{message_id}/provenance"): Case("project"),
     ("DELETE", "/api/v1/projects/{project_id}/chat"): Case("project"),
     # carbon, cadastre
     ("GET", "/api/v1/projects/{project_id}/carbon"): Case("project"),
     ("GET", "/api/v1/projects/{project_id}/cadastre"): Case("project"),
     ("GET", "/api/v1/projects/{project_id}/cadastre/kml"): Case("project"),
     # tenant administration
+    ("GET", "/api/v1/modules"): Case("tenant"),
+    ("PUT", "/api/v1/admin/modules/{module_key}"): Case("tenant", {"json": {"enabled": True}}),
     ("GET", "/api/v1/admin/tenant"): Case("tenant"),
     ("PATCH", "/api/v1/admin/tenant"): Case("tenant", {"json": {"name": "Tenant A renamed"}}),
     ("GET", "/api/v1/admin/users"): Case("tenant"),
@@ -217,7 +220,7 @@ def world(
 
     monkeypatch.setattr("backend.api.routes.chat.run_chat_graph", _fake_chat)
     monkeypatch.setattr("backend.api.routes.files._run_ingestion_task", _no_ingestion)
-    monkeypatch.setattr("backend.api.routes.projects.ingest_project_address", lambda **_kw: {"status": "skipped"})
+    monkeypatch.setattr("backend.modules.cadastre.hooks.ingest_project_address", lambda **_kw: {"status": "skipped"})
     with get_connection(empty_database.owner_url) as owner:
         set_tenant_name(owner, "tenant-b", f"Tenant B {CANARY}")
 
@@ -241,6 +244,9 @@ def world(
         upload = {"files": {"uploaded_file": (f"{CANARY}.pdf", PDF_BYTES, "application/pdf")}}
         ids["file_id"] = str(_ok(client.post(f"/api/v1/projects/{ids['project_id']}/files", headers=bob, **upload))["id"])
         _ok(client.post(f"/api/v1/projects/{ids['project_id']}/chat", json={"question": f"About {CANARY}?"}, headers=bob))
+        history = _ok(client.get(f"/api/v1/projects/{ids['project_id']}/chat", headers=bob))
+        ids["message_id"] = str(next(m["id"] for m in history if m["role"] == "assistant"))
+        ids["module_key"] = "carbon"
         _ok(client.post(
             f"/api/v1/projects/{ids['project_id']}/members",
             json={"user_id": ids["b_member_id"], "project_role": "inspector"},
@@ -346,7 +352,7 @@ def test_tenant_a_cannot_reach_tenant_b_through_any_route(world: World) -> None:
                 # B's project (and B's file, member).
                 check(method, path, case, {404}, headers)
                 # A's own project addressing B's file or member.
-                if "{file_id}" in path or "{user_id}" in path:
+                if "{file_id}" in path or "{user_id}" in path or "{message_id}" in path:
                     check(method, path, case, {404}, headers, project_id=world.ids["a_project"])
             elif case.kind == "tenant_object":
                 check(method, path, case, {404}, headers)
