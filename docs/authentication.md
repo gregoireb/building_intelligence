@@ -342,8 +342,9 @@ characters, not a common password or the email address, optionally not in a publ
 tokens or hashes): `auth.login` (allowed / denied with `reason` = `password`, `locked_now`,
 `locked`, `disabled`), `auth.refresh_reuse` (denied), `auth.logout`, `auth.password_change`,
 `auth.password_reset_request`, `auth.password_reset`, `tenant.invitation_accept`, and
-`tenant.manage_users` for invitation creation/revocation. Details carry the client IP and the
-session id. Failures on unknown emails have no tenant: they are only logged (without the email).
+`tenant.manage_users` for invitation creation/revocation, `auth.session_revoke` (own sessions)
+and `tenant.manage_users` with `change: revoke_sessions` (an admin revoking a member's sessions).
+Details carry the client IP and the session id. Failures on unknown emails have no tenant: they are only logged (without the email).
 Successful refreshes are not audited (one row per user every 10 minutes); reuse is.
 
 ### API contract
@@ -392,6 +393,19 @@ accounts are off):
 
 `Invitation`: `{"id", "email", "tenant_role", "can_create_projects", "status": "pending"|"accepted"|"revoked"|"expired", "invited_by", "created_at", "expires_at", "accepted_at", "accepted_by"}`.
 
+Sessions (see [Sessions](#sessions)): bearer token, no cookie or CSRF header needed; `404` while
+local accounts are off.
+
+| Method and path | Auth | Body | Success | Errors |
+|---|---|---|---|---|
+| `GET /api/v1/auth/sessions` | local token | — | `200 [UserSession]`, most recently used first | `403` not a local account, `401` session ended |
+| `DELETE /api/v1/auth/sessions/{id}` | local token | — | `204`; the session ends at once (also the current one) | `404` unknown, someone else's or already ended |
+| `POST /api/v1/auth/sessions/revoke-others` | local token | — | `200 {"revoked": n}`; every session but the current one ends | — |
+| `GET /api/v1/admin/users/{user_id}/sessions` | `tenant.manage_users` | — | `200 [UserSession]` (`current` always false; empty for OIDC users) | `404` not a member of the admin's tenant |
+| `POST /api/v1/admin/users/{user_id}/sessions/revoke` | `tenant.manage_users` | none (all sessions) or `{"session_id"}` | `200 {"revoked": n}`, audited in the tenant | `404` unknown member or session |
+
+`UserSession`: `{"id", "created_at", "last_used_at", "expires_at", "user_agent", "ip_prefix", "current"}`.
+
 **Links** sent by the notifier (SPA routes to implement), token in the URL *fragment* (never sent
 to servers, absent from logs and `Referer`):
 
@@ -400,6 +414,67 @@ to servers, absent from logs and `Referer`):
   asks for its current password instead of a new one (the API decides: a wrong password is `400`).
 - `<LOCAL_AUTH_LINK_BASE_URL>/auth/reset-password#token=<token>` → form → `POST /password/reset`,
   then the login page.
+
+### Sessions
+
+Ticket #211. Each sign-in (login, invitation acceptance, password change) opens a session: a
+refresh-token family with `created_at`, `last_used_at` (last refresh) and its absolute
+`expires_at`. The API records the client of the sign-in and of every refresh on it:
+
+- the `User-Agent` header, cleaned (printable characters) and truncated to 256 characters;
+- a **truncated IP prefix** only: `/24` for IPv4 (`203.0.113.0/24`), `/48` for IPv6. The full
+  address is never stored with the session (the audit log keeps the client IP of auth events, as
+  before). Behind a reverse proxy, run uvicorn with `--proxy-headers --forwarded-allow-ips
+  <proxy address>` so the address is the client's, not the proxy's.
+
+Listed sessions are the open ones: not revoked, within their absolute lifetime and with a current
+refresh token (not idle-expired). Revoking a session sets `revoked_at` on its family: the refresh
+token is refused at once and its access tokens fail the per-request session check (`sid`), so
+the device is signed out within one request, not at token expiry. Users manage their own sessions
+in the SPA (user menu → **Sessions**, local accounts only: sign out one device, or "sign out
+everywhere else"). Tenant admins can list and revoke a member's sessions; sessions belong to the
+user, not to a tenant, so an admin revocation signs the user out of every tenant (the action is
+audited in the admin's tenant). The runtime role still has no privilege on the session tables:
+everything goes through `SECURITY DEFINER` functions (`local_auth_list_sessions`,
+`local_auth_revoke_user_session`, `local_auth_revoke_other_sessions`,
+`local_auth_set_session_client`; migration `core/0010`).
+
+### Housekeeping
+
+`python -m backend.auth_maintenance purge [--retention-days N]` deletes what has been dead for
+longer than `AUTH_PURGE_RETENTION_DAYS` (7):
+
+- sessions that were revoked, passed their absolute lifetime, or whose every refresh token expired
+  (with their tokens), and rotated refresh tokens of live sessions once expired;
+- used or expired password-reset tokens;
+- accepted, revoked or expired invitations (every tenant, under row-level security; the audit log
+  keeps their history).
+
+It runs with the runtime role (`DATABASE_URL`; `--database-url` to override) and can be scheduled
+(cron, Kubernetes CronJob). Alternatively `AUTH_PURGE_INTERVAL_SECONDS > 0` runs it inside the API
+every N seconds (first run after a random delay of up to 5 minutes). A PostgreSQL advisory lock
+lets only one purge run at a time, so several replicas and a CLI run can coexist: the others skip.
+Within the retention window a replayed, already rotated refresh token is still detected as reuse;
+after the purge it is simply unknown (`401`).
+
+### Email delivery
+
+Ticket #210. `LOCAL_AUTH_NOTIFIER` selects how invitation and password-reset links (and future
+security notices) reach users:
+
+| Value | Behaviour |
+|---|---|
+| `smtp` | Email through the `SMTP_*` relay (stdlib `smtplib`): `starttls` (port 587, default), `ssl` (implicit TLS, port 465) or `none` (plain, local relays in development only). The certificate is verified against the system trust store; `SMTP_USERNAME`/`SMTP_PASSWORD` enable `AUTH` when set. |
+| `console` | Development default: the link is printed to the backend's stderr. Refused in staging/prod (and the link is withheld there anyway). |
+| `none` | Explicitly disabled: nothing is delivered (bootstrap accounts with `python -m backend.tenants add-local-user`, which prints the link). |
+
+Messages are plain text with an HTML alternative (`backend/core/email_templates.py`, English):
+invitation, password reset, MFA reset and a generic security notice (`Notification.kind`
+`mfa_reset` / `security_notice` with a `message`, ready for the MFA and "new sign-in" notices).
+Sending happens in a background task after the response, so it never delays or fails the request
+(a reset request answers `202` whatever happens). Failures are logged with the notification kind
+and the exception class (plus the SMTP code), never the link, the token or the message; the
+client is not told. `SMTP_TIMEOUT_SECONDS` (10) bounds each attempt; there is no retry queue.
 
 **SPA guidance.** Keep the access token in memory only. On page load call `POST /refresh` (the
 cookie restores the session); on a `401` from the API refresh once and replay. Serialize refreshes
@@ -428,10 +503,10 @@ python -m backend.tenants add-local-user acme --email ada@example.com --role ten
 
 The admin then invites the other users from the API. In development, leave
 `LOCAL_AUTH_SIGNING_KEY_FILE` empty (ephemeral key, sessions end at restart) and read the
-invitation and reset links on the backend's stderr (`LOCAL_AUTH_NOTIFIER=console`); in production
-the console notifier logs a warning at startup because it writes one-time links to the server
-output. A real notifier (email) implements `backend.core.notifier.Notifier` and is installed with
-`set_notifier(...)`.
+invitation and reset links on the backend's stderr (`LOCAL_AUTH_NOTIFIER=console`); in staging and
+production set `LOCAL_AUTH_NOTIFIER=smtp` (see [Email delivery](#email-delivery)) or `none`: the
+console notifier is refused there. Other channels implement `backend.core.notifier.Notifier` and
+are installed with `set_notifier(...)`.
 
 **Key rotation.** Generate a new key, point `LOCAL_AUTH_SIGNING_KEY_FILE` at it and add the old
 key file to `LOCAL_AUTH_VERIFICATION_KEY_FILES`; restart. Remove the old key after at least one
@@ -458,7 +533,14 @@ should refetch on an unknown `kid`.
 | `LOCAL_AUTH_LOCKOUT_THRESHOLD` / `LOCAL_AUTH_LOCKOUT_SECONDS` | `5` / `900` | Lockout after consecutive failures (0 disables) |
 | `LOCAL_AUTH_INVITATION_TTL_SECONDS` | `604800` | Invitation link lifetime (7 days) |
 | `LOCAL_AUTH_RESET_TOKEN_TTL_SECONDS` | `1800` | Reset link lifetime (30 minutes) |
-| `LOCAL_AUTH_NOTIFIER` | `console` | `console` (stderr) or `none` |
+| `LOCAL_AUTH_NOTIFIER` | `console` | `smtp`, `console` (stderr, dev/test only) or `none` |
+| `SMTP_HOST` / `SMTP_PORT` | — / `587` | SMTP relay (`SMTP_HOST` and `SMTP_FROM` required with `smtp`) |
+| `SMTP_USERNAME` / `SMTP_PASSWORD` | — | SMTP `AUTH` credentials (optional) |
+| `SMTP_FROM` | — | Sender address, e.g. `Building Intelligence <no-reply@example.com>` |
+| `SMTP_TLS` | `starttls` | `starttls`, `ssl` or `none` (`none` refused in staging/prod) |
+| `SMTP_TIMEOUT_SECONDS` | `10` | Connection and command timeout |
+| `AUTH_PURGE_RETENTION_DAYS` | `7` | Days dead sessions, used tokens and finished invitations are kept |
+| `AUTH_PURGE_INTERVAL_SECONDS` | `0` | Periodic purge inside the API (`0`: off, use the CLI) |
 | `LOCAL_AUTH_LINK_BASE_URL` | `http://localhost:5173` | SPA base URL in the links |
 | `RATE_LIMIT_AUTH_PER_IP_PER_MINUTE` | `30` | Auth endpoints, per client IP |
 | `RATE_LIMIT_LOGIN_PER_MINUTE` | `5` | Login and reset requests per IP + email; password changes per user |
@@ -467,10 +549,11 @@ should refetch on an unknown `kid`.
 
 - **MFA** (TOTP / WebAuthn) is not implemented: add it as a second step of `/login` before the
   session is opened.
-- No email delivery yet (console notifier); no self-service sign-up (invitations only).
-- No admin endpoint to disable a user account globally (`users.status`) or to list/revoke a
-  user's sessions; tenant admins disable the membership instead (immediate effect).
+- No self-service sign-up (invitations only). No retry queue for emails: a failed delivery is
+  logged and the user asks again (reset) or the admin re-invites.
+- No "new sign-in" email yet (the `security_notice` template exists; sending it needs a hook at
+  session opening).
+- No admin endpoint to disable a user account globally (`users.status`); tenant admins disable the
+  membership instead (immediate effect) and can revoke the user's sessions.
 - Rate limits are per worker process (as for chat/uploads); use a shared store for several replicas.
 - A user removed from every tenant can still sign in (and call `/me`), but reaches no data.
-- Expired refresh tokens, families and reset tokens are not purged yet (a periodic `DELETE` as the
-  owner role is enough).

@@ -54,8 +54,10 @@ refuses to start when:
 - with `LOCAL_AUTH_ENABLED`: no signing key file/secret (ephemeral key), `LOCAL_AUTH_ISSUER` not
   `https`, `LOCAL_AUTH_REFRESH_COOKIE_SECURE=false`, access tokens longer than 15 minutes, a
   minimum password length under 12, or neither lockout nor rate limits. An unreadable or
-  unsupported signing key stops startup in every environment. `LOCAL_AUTH_NOTIFIER=console` is
-  only a warning (it writes one-time links to the server output).
+  unsupported signing key stops startup in every environment. `LOCAL_AUTH_NOTIFIER` must be
+  `smtp` (with `SMTP_TLS` `starttls` or `ssl`) or `none`: `console` would write one-time links to
+  the server output. `none` and a disabled periodic purge (`AUTH_PURGE_INTERVAL_SECONDS=0`) are
+  warnings.
 
 In `dev`/`test` the same problems are logged as warnings. A missing `HSTS_ENABLED` is only a warning
 in prod (the TLS proxy may already send the header). The error message names the setting, never
@@ -196,13 +198,27 @@ Details and API contract: [authentication.md](authentication.md#local-accounts).
   delivered in URL fragments; invitations are tenant-owned under RLS and can only be created by
   tenant admins (`tenant.manage_users`). Tenant membership of local users comes only from accepted
   invitations, is re-checked on every request and never provisioned just in time.
+- **Sessions**: users list and revoke their sessions (user menu → Sessions); tenant admins list and
+  revoke a member's (audited). Revocation is immediate (refresh refused, access tokens fail the
+  `sid` check). Sessions store a cleaned User-Agent and a truncated IP prefix (/24, /48), never the
+  full address.
+- **Housekeeping**: `python -m backend.auth_maintenance purge` or `AUTH_PURGE_INTERVAL_SECONDS`
+  delete dead sessions, used reset tokens and finished invitations after
+  `AUTH_PURGE_RETENTION_DAYS`; an advisory lock serializes replicas.
+- **Email**: `LOCAL_AUTH_NOTIFIER=smtp` sends links over STARTTLS or implicit TLS with certificate
+  verification, from a background task; failures are logged without links or tokens and never
+  reach the client.
 - **Audit**: `auth.*` events and invitation changes in `audit_events`, without secrets (tested).
 - **Tests**: `tests/unit/test_passwords.py`, `tests/unit/test_local_tokens.py` (claims, header and
   algorithm confusion, wrong issuer/audience/expiry, key rotation and JWKS, both issuers side by
   side, settings and startup checks), `tests/integration/test_local_auth_api.py` (invitation,
   login, lockout, generic errors, refresh rotation and reuse, logout, password change and reset,
   CSRF, CORS scope, rate limits, cross-tenant isolation, audit without secrets, CLI bootstrap),
-  `tests/integration/test_row_level_security.py` (credential tables unreadable by the runtime role).
+  `tests/integration/test_row_level_security.py` (credential tables unreadable by the runtime role),
+  `tests/integration/test_auth_sessions_api.py` (session listing, metadata, revocation, admin
+  revocation across tenants, purge and its lock), `tests/unit/test_notifier.py` (templates, SMTP
+  against a stub server with STARTTLS/TLS/AUTH, certificate verification, failures without secrets,
+  startup guard).
 
 ### Rate limiting (`backend/core/rate_limit.py`, `backend/api/dependencies.py`)
 
@@ -262,7 +278,9 @@ as blobs, never through plain links.
    a mounted `LOCAL_AUTH_SIGNING_KEY_FILE` and an https `LOCAL_AUTH_ISSUER`), `VITE_AUTH_ENABLED=true`,
    `AUTH_ENFORCEMENT=enforce` (the default); bootstrap the first tenant admin with
    `python -m backend.tenants add-member`, an IdP role mapping, or `add-local-user`. With local
-   accounts, serve the SPA and the API on the same site (SameSite=Strict refresh cookie).
+   accounts, serve the SPA and the API on the same site (SameSite=Strict refresh cookie), set
+   `LOCAL_AUTH_NOTIFIER=smtp` with the `SMTP_*` relay, and schedule the purge
+   (`AUTH_PURGE_INTERVAL_SECONDS` or a `python -m backend.auth_maintenance purge` cron job).
 2. Random `POSTGRES_PASSWORD` (12+ characters) in both `POSTGRES_PASSWORD` and `DATABASE_URL`; do
    not publish the database port.
 3. `CORS_ORIGINS` = the exact SPA origin(s); `CSP_API_ORIGIN` / `CSP_OIDC_ORIGIN` set.
@@ -276,7 +294,7 @@ as blobs, never through plain links.
 |------|-----------|
 | Hardening of tenant isolation: RLS (or `SECURITY DEFINER` lookups) on the tenant registry, break-glass `bi_ops` role | [ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md) |
 | Project-membership RLS policies (defence in depth behind the API checks); verification module using the sign-off hook | [ADR 0002](adr/0002-role-based-access-control.md) |
-| Local accounts: MFA (TOTP / WebAuthn), email delivery of invitation/reset links, purge of expired refresh/reset tokens, admin session listing/revocation | [authentication.md](authentication.md#limitations-and-follow-ups) |
+| Local accounts: MFA (TOTP / WebAuthn), "new sign-in" security emails, email retry queue | [authentication.md](authentication.md#limitations-and-follow-ups) |
 | Audit log retention policy and export | ADR 0002 |
 | Per-module enablement so disabled features are unreachable | [ADR 0003](adr/0003-module-registry.md) |
 | Shared rate-limit store (Redis) for multi-instance deployments; pagination on list endpoints | - |
