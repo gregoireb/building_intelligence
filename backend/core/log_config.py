@@ -22,6 +22,7 @@ _SECRET_PATTERNS = (
     re.compile(r"eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"),
     re.compile(r"(?i)((?:api[_-]?key|password|secret|token)[\"']?\s*[:=]\s*[\"']?)[^\s\"',;&]+"),
     re.compile(r"(?i)(postgres(?:ql)?://[^:/\s]+:)[^@\s]+(@)"),
+    re.compile(r"(?i)(rediss?://[^:/\s@]*:)[^@\s]+(@)"),
 )
 _HANDLER_MARKER = "_building_intelligence_handler"
 

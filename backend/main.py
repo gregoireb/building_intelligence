@@ -25,6 +25,7 @@ from backend.core.config import settings
 from backend.core.local_tokens import get_keyring
 from backend.db.bootstrap import prepare_database
 from backend.core.log_config import configure_logging
+from backend.core.rate_limit import check_store_at_startup
 from backend.core.startup_checks import enforce_security_baseline
 
 configure_logging(settings.LOG_LEVEL, settings.LOG_FORMAT)
@@ -38,6 +39,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     if settings.local_auth_enabled:
         get_keyring()  # fail fast on an unreadable or unsupported signing key
     prepare_database()
+    check_store_at_startup()  # logs only: an unreachable Redis never stops the API
     yield
 
 
