@@ -7,6 +7,7 @@ import { Admin } from './pages/Admin'
 import { AuthCallback } from './pages/AuthCallback'
 import { ProjectDetail } from './pages/ProjectDetail'
 import { Projects } from './pages/Projects'
+import { Sessions } from './pages/Sessions'
 import { AUTH_CALLBACK_PATH } from './services/auth'
 
 export const appRouter = createBrowserRouter([
@@ -22,6 +23,7 @@ export const appRouter = createBrowserRouter([
       { index: true, element: <Projects /> },
       { path: 'projects/:projectId', element: <ProjectDetail /> },
       { path: 'admin/:section?', element: <Admin /> },
+      { path: 'account/sessions', element: <Sessions /> },
       { path: '*', element: <NotFound /> },
     ],
   },

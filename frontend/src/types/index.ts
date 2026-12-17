@@ -126,6 +126,8 @@ export interface CurrentUser {
   tenant_id?: string | null
   tenant_ids?: string[]
   issuer?: string | null
+  /** `oidc` (identity provider), `local` (password account) or `dev` (auth disabled). */
+  auth_method?: string
 }
 
 // --------------------------------------------------------------------------- access (ADR 0002)
@@ -228,4 +230,19 @@ export interface AuditEventQuery {
   action?: string
   user_id?: string
   outcome?: 'allowed' | 'denied'
+}
+
+// --------------------------------------------------------------------------- sessions (local accounts)
+
+/** An open sign-in session of a local account (GET /api/v1/auth/sessions). */
+export interface UserSession {
+  id: string
+  created_at: string
+  last_used_at: string
+  expires_at: string
+  user_agent?: string | null
+  /** Truncated network of the last sign-in or refresh (/24 IPv4, /48 IPv6). */
+  ip_prefix?: string | null
+  /** The session of this browser. */
+  current: boolean
 }

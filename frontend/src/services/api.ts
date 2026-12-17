@@ -21,6 +21,7 @@ import type {
   RoleMappingResponse,
   TenantMember,
   TenantMemberUpdate,
+  UserSession,
 } from '../types'
 import { authEnabled, getAccessToken, login, renewToken } from './auth'
 import { getActiveTenant, setActiveTenant } from './tenant'
@@ -327,4 +328,21 @@ export async function getAuditEvents(query: AuditEventQuery = {}): Promise<Audit
   )
   const { data } = await api.get<AuditEvent[]>('/api/v1/admin/audit-events', { params })
   return data
+}
+
+// --------------------------------------------------------------------------- sessions (local accounts)
+
+export async function getMySessions(): Promise<UserSession[]> {
+  const { data } = await api.get<UserSession[]>('/api/v1/auth/sessions')
+  return data
+}
+
+export async function revokeMySession(sessionId: string): Promise<void> {
+  await api.delete(`/api/v1/auth/sessions/${encodeURIComponent(sessionId)}`)
+}
+
+/** Ends every session except this one; returns how many were revoked. */
+export async function revokeOtherSessions(): Promise<number> {
+  const { data } = await api.post<{ revoked: number }>('/api/v1/auth/sessions/revoke-others')
+  return data.revoked
 }
