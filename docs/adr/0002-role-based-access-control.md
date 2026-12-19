@@ -1,7 +1,8 @@
 # ADR 0002: Role-based access control (RBAC)
 
 - Status: Accepted (implementation plan steps 10-12 and 18 implemented; see the
-  [README](README.md) for deviations)
+  [README](README.md) for deviations). "Optional hardening" (project-membership RLS) implemented
+  by migration `core/0015_rls_hardening` (2026-12-19).
 - Date: 2026-12-13
 - Tickets: #3 (Role-based access control)
 - Depends on: [ADR 0001 Multi-tenancy](0001-multi-tenancy-and-data-isolation.md), OIDC authentication
@@ -290,6 +291,18 @@ Later: an RLS policy on `projects` and child tables that also requires a
 `project_memberships` row for `app_current_user()` (or a tenant-wide role). Not in the first
 iteration: it complicates background jobs and admin views, and the tenant boundary, the one that
 must never fail, is already enforced in the database.
+
+Implemented (migration `core/0015_rls_hardening`, [database.md](../database.md#project-membership)):
+a RESTRICTIVE `project_access` policy on `projects`, `files`, `chunks`, `chunk_embeddings`,
+`chat_messages`, `carbon_reports`, `pipeline_runs`, AND-ed with the tenant policy. A row is
+visible when the user has an active project role on it, or an active `tenant_admin` / `auditor`
+membership (admin views), or the unit of work declares that it sees every project of the tenant
+(`TenantContext.all_projects`, set with `tenant.for_job(name)` by the ingestion orchestrator,
+the relocation script and the eval harness, and by the request context when `AUTH_ENFORCEMENT`
+is not `enforce`). Without user and without declaration: no row. Creators may insert a project
+in their own name and become its manager in the same transaction. `tenant_memberships` and
+`project_memberships` stay tenant-scoped (they are what the policy reads). Per-user chat threads
+(`chat.read_own`) remain an API-level rule.
 
 ### Tests
 

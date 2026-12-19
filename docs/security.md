@@ -28,7 +28,7 @@ OWASP API Security Top 10 (2023) status:
 
 | Risk | Status |
 |------|--------|
-| API1 Broken object level authorization | **Across tenants: mitigated** (tenant resolved from the token, PostgreSQL RLS forced on every tenant table, tenant-scoped storage, cross-tenant API test suite; see [Tenant isolation](#tenant-isolation)). **Within a tenant: mitigated** (project roles: users only see projects they are members of, `404` otherwise; `:own` checks on file deletion; per-user chat threads; see [Role-based access control](#role-based-access-control)). Project membership is enforced in the API layer, not yet by RLS (ADR 0002 "Optional hardening"). |
+| API1 Broken object level authorization | **Across tenants: mitigated** (tenant resolved from the token, PostgreSQL RLS forced on every tenant table, tenant-scoped storage, cross-tenant API test suite; see [Tenant isolation](#tenant-isolation)). **Within a tenant: mitigated** (project roles: users only see projects they are members of, `404` otherwise; `:own` checks on file deletion; per-user chat threads; see [Role-based access control](#role-based-access-control)). Project membership is enforced in the API layer and, as defence in depth, by RESTRICTIVE RLS policies on every project table (`core/0015`). |
 | API2 Broken authentication | OIDC JWT validation (signature, `iss`, `aud`, `exp`); exact issuer allow-list when local accounts issue their own tokens (per-issuer keys and algorithms); local accounts: argon2id, lockout, rate limits, generic errors, rotating refresh tokens with reuse detection, server-side session revocation; startup guard refuses `AUTH_ENABLED=false` in staging/prod. TOTP MFA for local accounts (secrets encrypted at rest, replay-proof, attempt- and rate-limited second step, optional per-tenant requirement); WebAuthn is a follow-up. |
 | API3 Broken object property level authorization | Response models are explicit Pydantic schemas; raw token claims are never serialised. |
 | API4 Unrestricted resource consumption | Body size caps, upload size cap, chat timeout, input length limits, per-user rate limits on chat and uploads. List endpoints are not paginated yet. |
@@ -132,6 +132,19 @@ refresh cookie) for the same explicit origins (`ScopedCORSMiddleware`); `*` is t
   queries return nothing and writes fail. The runtime role is `NOSUPERUSER NOBYPASSRLS`, owns no
   table and cannot write the tenant registry (startup guard). Composite foreign keys keep children
   attached to a parent of the same tenant.
+- **Tenant registry** (`core/0015`): the runtime role sees only its transaction's row of
+  `tenants` and has no privilege on `tenant_identities`; resolving a token's tenant goes through
+  `SECURITY DEFINER` lookups (`tenant_lookup_by_identity` / `_ids` / `_slug`, at most 64 values
+  per call), so a compromised query path cannot list the customers.
+- **Project membership** (`core/0015`): RESTRICTIVE `project_access` policies on `projects` and
+  every table carrying `project_id`; rows are visible to project members, tenant admins and
+  auditors, and to units of work that declare a reason (`TenantContext.all_projects`: ingestion,
+  relocation, eval; never implicit). A route that forgot its RBAC check still gets nothing.
+- **Break-glass** (`core/0015`): `bi_ops` is `NOLOGIN NOBYPASSRLS`; operators `SET ROLE bi_ops`
+  from their own login role and open a time-boxed window with a reason
+  (`ops_break_glass_begin`), recorded in the append-only `ops_access_log` and the server log;
+  runbook in [database.md](database.md#break-glass-access). The runtime role must not be a
+  member of `bi_ops` (startup guard).
 - **Agent tools** are built per request with the server-side `TenantContext` and project id and run
   in read-only tenant transactions: a prompt-injected question cannot reach another tenant even if
   it names its project id.
@@ -140,8 +153,9 @@ refresh cookie) for the same explicit origins (`ScopedCORSMiddleware`); `*` is t
   (symlinks included) and must stay inside the tenant's directory; tenant ids must be UUIDs and
   project ids numeric. A `CHECK` constraint binds `files.storage_key` to the row's tenant and project.
 - **Tests**: `tests/integration/test_row_level_security.py` (catalog: every table except the
-  shared allow-list has forced RLS with both clauses; fail-closed; cross-tenant INSERT/UPDATE
-  rejected), `tests/integration/test_tenant_isolation_api.py` (every project route enumerated
+  shared allow-list has forced RLS with exactly the tenant, break-glass and, for project tables,
+  membership policies; fail-closed; cross-tenant INSERT/UPDATE rejected; project rows per user
+  kind; background ingestion; registry lookups; break-glass windows), `tests/integration/test_tenant_isolation_api.py` (every project route enumerated
   from `app.routes`, called by tenant A with tenant B's ids → `404`, a canary string never
   appears, B's data intact; agent tools and the grounded fallback with B's project id),
   `tests/integration/test_tenant_isolation_routes.py` (ticket #178: **every** `/api/v1` route
@@ -364,13 +378,16 @@ as blobs, never through plain links.
 6. Run `npm audit --omit=dev` and `uvx pip-audit` before each release.
 7. More than one API worker or replica: `RATE_LIMIT_STORE=redis`, `REDIS_URL` with a password
    (TLS when not on a private network) and `API_INSTANCES` set to the process count.
+8. Grant `bi_ops` only to named operator login roles that log their statements
+   (`ALTER ROLE <name> SET log_statement = 'all'`); never give it `LOGIN` or `BYPASSRLS`, never
+   grant it to `bi_app` ([break-glass runbook](database.md#break-glass-access)).
 
 ## What is planned
 
 | Item | Reference |
 |------|-----------|
-| Hardening of tenant isolation: RLS (or `SECURITY DEFINER` lookups) on the tenant registry, break-glass `bi_ops` role | [ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md) |
-| Project-membership RLS policies (defence in depth behind the API checks); verification module using the sign-off hook | [ADR 0002](adr/0002-role-based-access-control.md) |
+| Verification module using the sign-off hook | [ADR 0002](adr/0002-role-based-access-control.md) |
+| Per-user chat-thread RLS (`chat.read_own`) behind the API check; pgaudit statement logging for `bi_ops` sessions | [ADR 0002](adr/0002-role-based-access-control.md), [database.md](database.md#break-glass-access) |
 | Local accounts: WebAuthn / passkeys, "new sign-in" security emails, email retry queue, admin UI for MFA reset / MFA policy / member sessions | [authentication.md](authentication.md#limitations-and-follow-ups) |
 | Audit log retention policy and export | ADR 0002 |
 | Per-module enablement so disabled features are unreachable | [ADR 0003](adr/0003-module-registry.md) |
