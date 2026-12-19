@@ -7,10 +7,11 @@ from pathlib import Path
 from typing import Annotated
 
 import psycopg
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, Response, UploadFile, status
 
 from backend.api.authorization import ProjectAccess, project_resource, require_project_permission
 from backend.api.dependencies import RequestConnection, upload_rate_limit
+from backend.api.pagination import PageRequest, page_params
 from backend.api.schemas import FileResponse, PipelineStatus
 from backend.core.config import settings
 from backend.db.audit import record_event
@@ -136,11 +137,17 @@ async def upload_file(
     return _to_file_response(dict(created_row))
 
 
+FilesPage = Annotated[PageRequest, Depends(page_params("files", ("datetime", "int")))]
+
+
 @router.get("", response_model=list[FileResponse])
-def get_project_files(conn: RequestConnection, access: FilesRead) -> list[FileResponse]:
-    """List all files linked to one project."""
+def get_project_files(
+    request: Request, response: Response, conn: RequestConnection, access: FilesRead, page: FilesPage
+) -> list[FileResponse]:
+    """List the files of one project, newest first (keyset-paginated: `limit`, `cursor`)."""
     with tenant_tx(conn, access.tenant):
-        rows = list_files(conn, access.project_id)
+        rows = list_files(conn, access.project_id, limit=page.fetch_limit, after=page.after)
+    rows = page.finish(rows, lambda row: (row["created_at"], row["id"]), request, response)
     return [_to_file_response(row) for row in rows]
 
 

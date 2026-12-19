@@ -6,7 +6,7 @@ import logging
 
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 
 from backend.api.authorization import (
     AuthContext,
@@ -17,6 +17,7 @@ from backend.api.authorization import (
 )
 from backend.api.dependencies import RequestConnection
 from backend.api.modules import EnabledModules
+from backend.api.pagination import PageRequest, page_params
 from backend.api.schemas import ProjectCreate, ProjectResponse, ProjectUpdate
 from backend.core.config import settings
 from backend.core.rbac import ProjectRole
@@ -50,18 +51,27 @@ def _project_with_file_count(row: dict) -> ProjectResponse:
     )
 
 
+ProjectsPage = Annotated[PageRequest, Depends(page_params("projects", ("datetime", "int")))]
+
+
 @router.get("", response_model=list[ProjectResponse])
 def get_projects(
-    conn: RequestConnection, auth: Annotated[AuthContext, Depends(require_tenant_member())]
+    request: Request,
+    response: Response,
+    conn: RequestConnection,
+    auth: Annotated[AuthContext, Depends(require_tenant_member())],
+    page: ProjectsPage,
 ) -> list[ProjectResponse]:
-    """List the projects visible to the caller, with a computed file count.
+    """List the projects visible to the caller, newest first, with a computed file count.
 
     Tenant admins and auditors see every project of the tenant; other users the projects where
     they hold a project role (all projects when AUTH_ENFORCEMENT is not `enforce`).
+    Keyset-paginated (`limit`, `cursor`; next page in the X-Next-Cursor header).
     """
     member_id = None if auth.sees_all_projects or settings.AUTH_ENFORCEMENT != "enforce" else auth.user_id
     with tenant_tx(conn, auth.tenant):
-        rows = list_projects(conn, member_id=member_id)
+        rows = list_projects(conn, member_id=member_id, limit=page.fetch_limit, after=page.after)
+    rows = page.finish(rows, lambda row: (row["created_at"], row["id"]), request, response)
     return [_project_with_file_count(row) for row in rows]
 
 

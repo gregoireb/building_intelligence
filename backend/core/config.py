@@ -88,7 +88,7 @@ class Settings(BaseSettings):
         default_factory=lambda: ["Authorization", "Content-Type", "X-Request-ID", "X-Tenant", "X-Requested-With"]
     )
     CORS_EXPOSE_HEADERS: Annotated[list[str], NoDecode] = Field(
-        default_factory=lambda: ["Content-Disposition", "X-Request-ID", "Retry-After"]
+        default_factory=lambda: ["Content-Disposition", "X-Request-ID", "Retry-After", "X-Next-Cursor", "Link"]
     )
     CORS_MAX_AGE_SECONDS: int = 600
 
@@ -115,6 +115,12 @@ class Settings(BaseSettings):
     CHAT_QUESTION_MAX_CHARS: int = 4000
     # Wall-clock limit for one chat answer (agent + LLM); the request returns 504 past it.
     CHAT_TIMEOUT_SECONDS: int = 180
+
+    # Keyset pagination of the /api/v1 list endpoints (`limit` and `cursor` query parameters;
+    # the next page's cursor comes back in the X-Next-Cursor and Link headers). A `limit` above
+    # the maximum is refused with 422. See README.md, "API > Pagination".
+    PAGINATION_DEFAULT_LIMIT: int = Field(default=100, ge=1)
+    PAGINATION_MAX_LIMIT: int = Field(default=500, ge=1)
 
     # Rate limiting (token bucket per user `sub`, or per client IP when auth is off).
     RATE_LIMIT_ENABLED: bool = True
@@ -395,6 +401,12 @@ class Settings(BaseSettings):
             # /api/v1/auth always allows credentials (the refresh cookie) when local auth is on.
             msg = "CORS_ORIGINS='*' cannot be combined with LOCAL_AUTH_ENABLED=true."
             raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
+    def _check_pagination_settings(self) -> Settings:
+        if self.PAGINATION_DEFAULT_LIMIT > self.PAGINATION_MAX_LIMIT:
+            raise ValueError("PAGINATION_DEFAULT_LIMIT cannot exceed PAGINATION_MAX_LIMIT.")
         return self
 
     @model_validator(mode="after")

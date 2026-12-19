@@ -16,10 +16,11 @@ from uuid import UUID
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
 
 from backend.api.authorization import AuthContext, require_permission
 from backend.api.dependencies import RequestConnection
+from backend.api.pagination import PageRequest, page_params
 from backend.api.schemas.auth import Invitation, InvitationCreate, SecurityPolicy, SecurityPolicyUpdate
 from backend.api.schemas.access import (
     AuditEvent,
@@ -36,7 +37,7 @@ from backend.core.config import settings
 from backend.core.notifier import get_notifier
 from backend.core.rbac import TenantRole
 from backend.db import local_accounts
-from backend.db.audit import MAX_PAGE_SIZE, list_events, record_event
+from backend.db.audit import list_events, record_event
 from backend.db.database import iso_timestamp, json_value
 from backend.db.memberships import (
     LastTenantAdminError,
@@ -138,10 +139,18 @@ def patch_tenant_settings(
 # --------------------------------------------------------------------------- users
 
 
+UsersPage = Annotated[PageRequest, Depends(page_params("tenant_users", ("str", "uuid")))]
+
+
 @router.get("/users", response_model=list[TenantMember])
-def get_tenant_users(conn: RequestConnection, auth: ManageUsers) -> list[TenantMember]:
-    """List the tenant's members with their tenant role and project roles."""
-    return _members(conn, auth)
+def get_tenant_users(
+    request: Request, response: Response, conn: RequestConnection, auth: ManageUsers, page: UsersPage
+) -> list[TenantMember]:
+    """List the tenant's members by name with their tenant role and project roles (keyset-paginated)."""
+    with tenant_tx(conn, auth.tenant, read_only=True):
+        rows = list_tenant_members(conn, limit=page.fetch_limit, after=page.after)
+    rows = page.finish(rows, lambda row: (row["sort_key"], row["user_id"]), request, response)
+    return [_to_member(row) for row in rows]
 
 
 @router.get("/users/{user_id}", response_model=TenantMember)
@@ -207,11 +216,18 @@ def delete_tenant_user(user_id: str, conn: RequestConnection, auth: ManageUsers)
 # --------------------------------------------------------------------------- IdP role mappings
 
 
+MappingsPage = Annotated[PageRequest, Depends(page_params("role_mappings", ("str",)))]
+
+
 @router.get("/role-mappings", response_model=list[RoleMappingResponse])
-def get_role_mappings(conn: RequestConnection, auth: ManageRoles) -> list[RoleMappingResponse]:
-    """IdP group/role claim values mapped to tenant roles."""
+def get_role_mappings(
+    request: Request, response: Response, conn: RequestConnection, auth: ManageRoles, page: MappingsPage
+) -> list[RoleMappingResponse]:
+    """IdP group/role claim values mapped to tenant roles, by IdP value (keyset-paginated)."""
     with tenant_tx(conn, auth.tenant, read_only=True):
-        return [_to_mapping(row) for row in list_role_mappings(conn)]
+        rows = list_role_mappings(conn, limit=page.fetch_limit, after=page.after)
+    rows = page.finish(rows, lambda row: (row["idp_value"],), request, response)
+    return [_to_mapping(row) for row in rows]
 
 
 @router.post("/role-mappings", response_model=RoleMappingResponse)
@@ -246,22 +262,36 @@ def delete_role_mapping_route(
 # --------------------------------------------------------------------------- audit log
 
 
+AuditPage = Annotated[PageRequest, Depends(page_params("audit_events", ("int",)))]
+
+
 @router.get("/audit-events", response_model=list[AuditEvent])
 def get_audit_events(
+    request: Request,
+    response: Response,
     conn: RequestConnection,
     auth: AuditRead,
-    limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = 100,
-    before_id: Annotated[int | None, Query(ge=1, description="Next page: the smallest id already seen.")] = None,
+    page: AuditPage,
+    before_id: Annotated[
+        int | None,
+        Query(ge=1, description="Deprecated, use `cursor`: the smallest id already seen.", deprecated=True),
+    ] = None,
     action: Annotated[str | None, Query(max_length=100)] = None,
     user_id: Annotated[str | None, Query()] = None,
     outcome: Annotated[str | None, Query(pattern="^(allowed|denied)$")] = None,
 ) -> list[AuditEvent]:
-    """The tenant's audit log, newest first (tenant admins and auditors)."""
+    """The tenant's audit log, newest first (tenant admins and auditors).
+
+    Keyset-paginated (`limit`, `cursor`; next page in the X-Next-Cursor header). `cursor` takes
+    precedence over the older `before_id`.
+    """
     user_filter = _parse_user_id(user_id) if user_id else None
+    before = page.after[0] if page.after else before_id
     with tenant_tx(conn, auth.tenant, read_only=True):
         rows = list_events(
-            conn, limit=limit, before_id=before_id, action=action, user_id=user_filter, outcome=outcome
+            conn, limit=page.fetch_limit, before_id=before, action=action, user_id=user_filter, outcome=outcome
         )
+    rows = page.finish(rows, lambda row: (row["id"],), request, response)
     return [
         AuditEvent(
             id=int(row["id"]),
@@ -309,12 +339,22 @@ def _to_invitation(row: dict[str, Any]) -> Invitation:
     )
 
 
+InvitationsPage = Annotated[PageRequest, Depends(page_params("invitations", ("datetime", "uuid")))]
+
+
 @router.get("/invitations", response_model=list[Invitation])
-def get_invitations(conn: RequestConnection, auth: ManageUsers) -> list[Invitation]:
-    """The tenant's invitations of local accounts, newest first (tokens are never returned)."""
+def get_invitations(
+    request: Request, response: Response, conn: RequestConnection, auth: ManageUsers, page: InvitationsPage
+) -> list[Invitation]:
+    """The tenant's invitations of local accounts, newest first (tokens are never returned).
+
+    Keyset-paginated (`limit`, `cursor`; next page in the X-Next-Cursor header).
+    """
     _local_auth_on()
     with tenant_tx(conn, auth.tenant, read_only=True):
-        return [_to_invitation(row) for row in local_accounts.list_invitations(conn)]
+        rows = local_accounts.list_invitations(conn, limit=page.fetch_limit, after=page.after)
+    rows = page.finish(rows, lambda row: (row["created_at"], row["id"]), request, response)
+    return [_to_invitation(row) for row in rows]
 
 
 @router.post("/invitations", response_model=Invitation, status_code=status.HTTP_201_CREATED)
