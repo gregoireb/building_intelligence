@@ -132,7 +132,10 @@ def get_tenant_context(
                 "available_tenants": exc.tenants,  # [{slug, name}]
             },
         ) from exc
-    return TenantContext(tenant_id=tenant["id"], slug=str(tenant["slug"]), user_id=user_id)
+    # AUTH_ENFORCEMENT `log` / `off` (refused outside dev/test): denials are only logged, so the
+    # project-membership RLS policies (migration 0015) must not hide what the API lets through.
+    all_projects = None if settings.AUTH_ENFORCEMENT == "enforce" else f"auth_enforcement:{settings.AUTH_ENFORCEMENT}"
+    return TenantContext(tenant_id=tenant["id"], slug=str(tenant["slug"]), user_id=user_id, all_projects=all_projects)
 
 
 TenantDep = Annotated[TenantContext, Depends(get_tenant_context)]

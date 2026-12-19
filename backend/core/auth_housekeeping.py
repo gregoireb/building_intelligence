@@ -32,7 +32,6 @@ from backend.core.request_context import current_client
 from backend.db import auth_sessions, email_outbox
 from backend.db.auth_sessions import PurgeCounts
 from backend.db.database import Connection, get_connection
-from backend.db.tenancy import TenantContext, tenant_tx
 
 logger = logging.getLogger(__name__)
 
@@ -80,10 +79,9 @@ def sign_in_notice_due(conn: Connection, user_id: UUID, session_id: UUID) -> boo
 
 def _purge_locked(conn: Connection, retention_seconds: int) -> PurgeCounts:
     counts = auth_sessions.purge_credentials(conn, retention_seconds)
-    invitations = 0
-    for tenant in conn.execute("SELECT id, slug FROM tenants ORDER BY slug").fetchall():
-        with tenant_tx(conn, TenantContext(tenant_id=tenant["id"], slug=str(tenant["slug"]))):
-            invitations += auth_sessions.purge_invitations(conn, retention_seconds)
+    # Every tenant: through a SECURITY DEFINER function, the runtime role cannot list the
+    # tenant registry (migration 0015).
+    invitations = auth_sessions.purge_all_invitations(conn, retention_seconds)
     return PurgeCounts(
         sessions=counts.sessions,
         refresh_tokens=counts.refresh_tokens,

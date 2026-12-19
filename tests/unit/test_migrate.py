@@ -32,6 +32,7 @@ CORE_LABELS = [
     "core/0012_tenant_modules",
     "core/0013_file_content_hash",
     "core/0014_licensed_corpora",
+    "core/0015_rls_hardening",
     "core/0016_audit_retention",
     "core/0017_auth_followups",
 ]
@@ -121,7 +122,7 @@ def test_baseline_adopts_legacy_database(empty_database: ThrowAwayDatabase, db_t
 
     assert [migration.label for migration in upgrade(empty_database.owner_url)] == CORE_LABELS
     with get_connection(empty_database.app_url) as conn:
-        tenant = tenant_context_for_slug(conn, DEFAULT_TENANT_SLUG)
+        tenant = tenant_context_for_slug(conn, DEFAULT_TENANT_SLUG).for_job("test_adoption")
         with tenant_tx(conn, tenant):
             create_project(conn, name="after adoption")
             assert {row["name"] for row in list_projects(conn)} == {"legacy", "after adoption"}
@@ -220,8 +221,12 @@ def test_app_role_privileges_are_dml_only(database_url: str) -> None:
             conn.execute("DROP TABLE projects")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute("TRUNCATE projects CASCADE")
-        # The tenant registry is managed by the owner (python -m backend.tenants): read-only here.
-        assert conn.execute("SELECT count(*) AS n FROM tenants").fetchone()["n"] == 1
+        # The tenant registry is managed by the owner (python -m backend.tenants): read-only here,
+        # and (core/0015) only the transaction's own tenant is visible.
+        assert conn.execute("SELECT count(*) AS n FROM tenants").fetchone()["n"] == 0
+        default = tenant_context_for_slug(conn, DEFAULT_TENANT_SLUG)
+        with tenant_tx(conn, default, read_only=True):
+            assert conn.execute("SELECT count(*) AS n FROM tenants").fetchone()["n"] == 1
         for statement in (
             "INSERT INTO tenants (slug, name) VALUES ('evil', 'Evil')",
             "UPDATE tenants SET status = 'suspended'",
@@ -267,7 +272,9 @@ def test_rbac_migration_backfills_existing_authors(
     with get_connection(empty_database.app_url) as conn:
         creator = provision_user(conn, issuer="https://idp.test", subject="creator")
         asker = provision_user(conn, issuer="https://idp.test", subject="asker")
-        tenant = tenant_context_for_slug(conn, DEFAULT_TENANT_SLUG)
+        # Before core/0015: the registry is still readable directly (no tenant_lookup_* yet).
+        row = conn.execute("SELECT id, slug FROM tenants WHERE slug = %s", (DEFAULT_TENANT_SLUG,)).fetchone()
+        tenant = TenantContext(row["id"], row["slug"])
         with tenant_tx(conn, TenantContext(tenant.tenant_id, tenant.slug, creator)):
             project_id = create_project(conn, name="Legacy")
             create_project(conn, name="Anonymous", description=None)

@@ -11,6 +11,7 @@ multi-tenancy with row-level security ([ADR 0001](adr/0001-multi-tenancy-and-dat
 | `POSTGRES_USER` (`building`) | superuser | administration, role provisioning, tests, eval harness | `TEST_DATABASE_URL`, `EVAL_DATABASE_URL` |
 | `bi_owner` | `NOSUPERUSER NOBYPASSRLS`, owns every table | migrations | `DATABASE_MIGRATION_URL` |
 | `bi_app` | `NOSUPERUSER NOBYPASSRLS`, `SELECT/INSERT/UPDATE/DELETE` on tables, `USAGE/SELECT` on sequences | API and background jobs | `DATABASE_URL` |
+| `bi_ops` | `NOLOGIN NOSUPERUSER NOBYPASSRLS`, fixed name, cluster-wide; DML on tenant tables, read on the registry, append to `ops_access_log` | break-glass operator access, granted to named login roles | - (see [Break-glass access](#break-glass-access)) |
 
 Row-level security (plan step 7) never applies to superusers or `BYPASSRLS` roles, and only
 applies to a table owner with `FORCE ROW LEVEL SECURITY`. The API therefore refuses to start when
@@ -30,12 +31,17 @@ The roles and grants are defined once, in [`backend/db/roles.sql`](../backend/db
 - grants DML on existing tables and sequences to the app role, plus `ALTER DEFAULT PRIVILEGES
   FOR ROLE bi_owner` so tables and sequences created by future migrations are granted
   automatically;
-- keeps `schema_migrations`, `tenants` and `tenant_identities` read-only for the app role
-  (the tenant registry is managed with the owner role, see [Tenancy](#tenancy)), `audit_events`
-  append-only, and the local-account credential tables private (no privilege; `EXECUTE` on the
-  `local_auth_*` functions instead).
-
-A break-glass `bi_ops BYPASSRLS` role (ADR 0001) is not created yet.
+- keeps `schema_migrations` and `tenants` read-only for the app role (the tenant registry is
+  managed with the owner role, see [Tenancy](#tenancy)), `audit_events` append-only, and the
+  local-account credential tables, `tenant_identities` and `ops_access_log` private (no
+  privilege; `EXECUTE` on the `local_auth_*` and `tenant_lookup_*` functions instead);
+- creates the break-glass role `bi_ops` if missing (`NOLOGIN NOBYPASSRLS`; concurrent runs on the
+  same server tolerated, attributes reset only when they drifted), refuses to continue if the
+  owner or app role is a member of it, and grants it DML on the RLS-forced tenant tables (except
+  rewriting `audit_events`), `SELECT` on `tenants` / `tenant_identities`, `SELECT, INSERT` on
+  `ops_access_log` and `EXECUTE` on `ops_break_glass_begin` / `_end`. It has no privilege on
+  shared tables without RLS (`users`, credentials). Re-run it after migrations that add tenant
+  tables so `bi_ops` can reach them (migration `0015` grants the tables existing at that time).
 
 ## Migrations
 
@@ -68,11 +74,18 @@ backend/db/migrations/<module_key>/NNNN_<snake_case_name>.sql
   SHA-256 of the stored bytes computed at upload (answer provenance bundles; NULL for older rows).
   `core/0014_licensed_corpora`: tenant-owned licensed corpora (`corpora`, `project_corpora`,
   `corpus_files`, `corpus_chunks`, `corpus_chunk_embeddings`, see [modules.md](modules.md#licensed-corpora)).
+- `core/0015_rls_hardening`: tenant registry RLS and `tenant_lookup_*` functions, break-glass
+  `bi_ops` policies and `ops_access_log`, project-membership policies; see
+  [Tenant registry](#tenant-registry), [Project membership](#project-membership) and
+  [Break-glass access](#break-glass-access).
 - Module migrations (ADR 0003, plan step 14): add a `MigrationSource(key, directory)` to
   `MIGRATION_SOURCES` (the directory may live under `backend/modules/<key>/migrations`). Every
   new table must be tenant-owned: `tenant_id uuid NOT NULL DEFAULT app_current_tenant()`, RLS
-  enabled + forced with the `tenant_isolation` policy (copy `core/0004`), and listed in
-  `TENANT_TABLE_NAMES`. `tests/integration/test_row_level_security.py` fails otherwise.
+  enabled + forced with the `tenant_isolation` and `ops_break_glass` policies (copy `core/0004`
+  and `core/0015`), and listed in `TENANT_TABLE_NAMES`; a table carrying `project_id` also gets
+  the RESTRICTIVE `project_access` policy and is listed in `PROJECT_SCOPED_TABLE_NAMES`.
+  `tests/integration/test_row_level_security.py` fails otherwise. A migration that reads or
+  writes project rows sets `app.all_projects_reason` (transaction-local) like `tenant_tx` does.
 
 CLI, from the repository root (or `backend/` with `PYTHONPATH=..`):
 
@@ -91,8 +104,9 @@ uv run --project backend python -m backend.db.migrate upgrade   # as DATABASE_MI
 - `apply` (local development; the Compose stack sets it): pending migrations are applied with
   `DATABASE_MIGRATION_URL` first, then verified.
 
-Startup then checks the runtime-role guard, DML privileges of the app role on every
-application table (and that it cannot write the tenant registry), the stored embedding dimension,
+Startup then checks the runtime-role guard (no superuser, no `BYPASSRLS`, no membership in
+`bi_ops`), DML privileges of the app role on every application table (and that it cannot write
+the tenant registry nor touch the private tables), the stored embedding dimension,
 and, in dev mode, that `AUTH_DEV_TENANT` exists (created with the owner role when
 `DB_MIGRATE_ON_STARTUP=apply`).
 
@@ -105,14 +119,15 @@ Shared schema, `tenant_id` on every tenant-owned row, PostgreSQL row-level secur
 
 | Table | Scope | Notes |
 |---|---|---|
-| `tenants` | shared, read-only for `bi_app` | `id uuid`, `slug` (`^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$`, used in `X-Tenant` and `AUTH_DEV_TENANT`), `name` (display name, 1-200 characters, defaults to the slug, migration `0011`), `status` `active`/`suspended`. Migration `0003` creates `default`. A tenant admin renames their own tenant through the `SECURITY DEFINER` function `tenant_set_name(name)`, which only updates the row of `app_current_tenant()` (not executable by `PUBLIC`). |
-| `tenant_identities` | shared, read-only for `bi_app` | `(issuer, external_id) -> tenant_id`: maps the token tenant claim of an issuer (Entra `tid`, Keycloak organization, ...) to a tenant. |
+| `tenants` | shared, read-only for `bi_app`, RLS (not forced): `bi_app` sees only the row of `app_current_tenant()` | `id uuid`, `slug` (`^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$`, used in `X-Tenant` and `AUTH_DEV_TENANT`), `name` (display name, 1-200 characters, defaults to the slug, migration `0011`), `status` `active`/`suspended`. Migration `0003` creates `default`. A tenant admin renames their own tenant through the `SECURITY DEFINER` function `tenant_set_name(name)`, which only updates the row of `app_current_tenant()` (not executable by `PUBLIC`). |
+| `tenant_identities` | shared, **no privilege for `bi_app`** (`0015`) | `(issuer, external_id) -> tenant_id`: maps the token tenant claim of an issuer (Entra `tid`, Keycloak organization, ...) to a tenant. Read through `tenant_lookup_by_identity`. |
+| `ops_access_log` | shared, **no privilege for `bi_app`**, append-only | Migration `0015`: break-glass windows of `bi_ops` (login role, acting role, backend pid, client address, reason, expiry, end). |
 | `users`, `user_identities` | shared, no tenant data | JIT-provisioned on the first request: `(issuer, subject) -> user`. A local password account is one identity under `LOCAL_AUTH_ISSUER` (subject = user id) plus a credential. |
 | `local_credentials`, `refresh_token_families`, `refresh_tokens`, `password_reset_tokens` | shared, **no privilege for `bi_app`** | Migration `0008` ([local accounts](authentication.md#local-accounts)): argon2id hash and lockout counters, refresh token families (SHA-256 of rotating tokens, revocation; `0010` adds `user_agent` and the truncated `ip_prefix`), reset tokens. Reached only through the `SECURITY DEFINER` functions `local_auth_*` (owner, not executable by `PUBLIC`); startup and `roles.sql` enforce the grants. |
 | `local_mfa_totp`, `local_mfa_recovery_codes`, `local_mfa_challenges` | shared, **no privilege for `bi_app`** | Migration `0009` ([MFA](authentication.md#mfa-for-local-accounts)): TOTP secret (AES-256-GCM ciphertext, encrypted by the application, last accepted time step), SHA-256 of recovery codes, SHA-256 of login challenges (attempts, expiry). Same `local_auth_*` function-only access as `0008`. `refresh_token_families.amr` records the methods of each session. |
 | `local_email_outbox` | shared, **no privilege for `bi_app`** | Migration `0017` ([email retry queue](authentication.md#email-retry-queue)): emails whose delivery failed, payload AES-256-GCM encrypted by the application, attempts, next attempt, expiry (never beyond the link's). `local_auth_email_*` function-only access. |
 | `local_webauthn_credentials` | shared, **no privilege for `bi_app`** | Migration `0017` ([passkeys](authentication.md#passkeys-webauthn)): WebAuthn credential id, COSE public key, signature counter, transports, name, backed-up flag. `local_auth_webauthn_*` function-only access. |
-| `projects`, `files`, `chunks`, `chunk_embeddings`, `chat_messages`, `carbon_reports`, `pipeline_runs` | tenant-owned, RLS forced | `tenant_id uuid NOT NULL DEFAULT app_current_tenant()`; `projects.created_by`, `files.uploaded_by`, `chat_messages.user_id` default to `app_current_user()`. |
+| `projects`, `files`, `chunks`, `chunk_embeddings`, `chat_messages`, `carbon_reports`, `pipeline_runs` | tenant-owned, RLS forced, **project membership** (`0015`) | `tenant_id uuid NOT NULL DEFAULT app_current_tenant()`; `projects.created_by`, `files.uploaded_by`, `chat_messages.user_id` default to `app_current_user()`. See [Project membership](#project-membership). |
 | `tenant_memberships`, `project_memberships`, `tenant_role_mappings` | tenant-owned, RLS forced | RBAC (ADR 0002, migration `0006`): `(tenant, user) -> tenant_role, can_create_projects, managed_by app/idp, status`; `(tenant, project, user) -> project_role` with composite FKs to `projects` and `tenant_memberships`; `(tenant, idp_value) -> tenant_role`. `0006` makes existing project creators project managers. See [authentication.md](authentication.md#roles-and-permissions). |
 | `tenant_invitations` | tenant-owned, RLS forced | Migration `0008`: invitations of local accounts (email, tenant role, SHA-256 of the one-time token, expiry, accepted/revoked). |
 | `tenant_modules` | tenant-owned, RLS forced | Migration `0012` ([modules.md](modules.md)): `(tenant, module_key) -> enabled, settings`. No row: the module's `default_enabled`; existing tenants get explicit `carbon` / `cadastre` rows. |
@@ -147,7 +162,109 @@ with tenant_tx(conn, tenant):            # BEGIN; set_config('app.tenant_id', ..
 - No transaction is held during LLM calls, embedding computation or file parsing: routes and the
   ingestion orchestrator read in one transaction, compute outside, write in another.
 - Agent tools use `tenant_tx(read_only=True, statement_timeout_ms=AGENT_TOOL_STATEMENT_TIMEOUT_MS)`.
+- `tenant_tx` also sets `app.user_id` (from `TenantContext.user_id`) and
+  `app.all_projects_reason` (from `TenantContext.all_projects`), read by the project-membership
+  policies below.
 
+Every tenant-owned table also has a permissive `ops_break_glass` policy that only holds inside an
+open break-glass window of `bi_ops` ([Break-glass access](#break-glass-access)); for every other
+role it is false.
+
+### Tenant registry
+
+Migration `0015` (ADR 0001 hardening). `tenants` has RLS enabled but not forced: the owner role
+(tenant CLI, `SECURITY DEFINER` functions) manages the registry; `bi_app` sees only the row of
+`app_current_tenant()` (`get_current_tenant()` inside `tenant_tx`) and cannot list the others.
+`tenant_identities` is private. What the API needs before a tenant is set goes through `SECURITY
+DEFINER` functions owned by the owner role, not executable by `PUBLIC`, each answering one
+question for at most 64 values:
+
+| Function | Caller |
+|---|---|
+| `tenant_lookup_by_identity(issuer, external_ids[])` | OIDC tenant resolution (`find_tenants_for_identity`) |
+| `tenant_lookup_by_ids(ids[])` | local-account tokens and invitations (`find_tenants_by_ids`) |
+| `tenant_lookup_by_slug(slug)` | `AUTH_DEV_TENANT`, CLI, eval harness (`get_tenant_by_slug`) |
+| `local_auth_purge_invitations(retention)` | invitation purge across tenants (`auth_housekeeping.purge`) |
+
+Cross-tenant maintenance that lists tenants (`python -m backend.db.relocate_files`) needs the owner
+role.
+
+### Project membership
+
+Migration `0015` (ADR 0002 "Optional hardening"), defence in depth behind the API checks. A
+RESTRICTIVE policy `project_access` on `projects` and on every table carrying `project_id`
+(`PROJECT_SCOPED_TABLE_NAMES`; `project_memberships` excepted) is AND-ed with `tenant_isolation`:
+
+```sql
+USING ((SELECT app_sees_all_projects()) OR project_id = ANY ((SELECT app_member_project_ids())::BIGINT[]))
+```
+
+- `app_member_project_ids()`: the projects where `app_current_user()` holds a role, with an
+  active tenant membership;
+- `app_sees_all_projects()`: an active `tenant_admin` / `auditor` membership (admin views, same as
+  `rbac.TENANT_WIDE_ROLES`), an open break-glass window, or a declared reason in
+  `app.all_projects_reason`.
+
+The reason is never implicit: a `TenantContext` without user and without `all_projects` sees no
+project row. Who declares one:
+
+| Unit of work | Reason |
+|---|---|
+| Ingestion orchestrator (`ingest_file`, `ingest_project_address`, `embed_project_chunks`) | `job:ingestion` (`tenant.for_job("ingestion")`), whatever the uploader's memberships when it runs |
+| `python -m backend.db.relocate_files` | `job:relocate_files` |
+| Eval harness | `job:eval` |
+| Requests while `AUTH_ENFORCEMENT` is `log` / `off` (dev/test only) | `auth_enforcement:<mode>`, so denials stay "logged only" |
+| `app_project_exists(id)` (API: hidden project → audited `404`) | `project_exists_check`, inside the function only; returns a boolean |
+| Test seeding fixtures (`default_tenant`, `two_tenants`, `tenant_connection`) | `job:test_seed` |
+
+Inserting a project also passes when `created_by = app_current_user()`: `create_project` reserves
+the id with `nextval` and inserts without `RETURNING`, then the route adds the creator as project
+manager in the same transaction. Per-user chat threads (`chat.read_own`) stay an API rule. The
+`(SELECT ...)` wrappers make each function an init plan evaluated once per query, not per row.
+
+### Break-glass access
+
+`bi_ops` (ADR 0001) is the only way to read across tenants with the application's roles. It is
+`NOLOGIN NOBYPASSRLS`: with `BYPASSRLS` a `SET ROLE` would leave no trace in the database. Instead
+every tenant-owned table and the registry carry a permissive `ops_break_glass` policy that holds
+only while the session has an open window, opened with a reason and recorded in
+`ops_access_log` (append-only for every role, the owner included; `bi_app` cannot read it):
+
+- the window belongs to one session (backend pid, login role, random token kept in the session
+  setting `app.break_glass_token`), lasts at most 4 hours, and only counts from the transaction
+  after the one that opened it (a rolled-back begin cannot hide a read);
+- `ops_break_glass_begin` / `_end` also `RAISE LOG` to the server log.
+
+Runbook:
+
+1. Once, as a superuser: give a named operator login role membership, and log its statements
+   (role settings apply at login, not on `SET ROLE`):
+
+   ```sql
+   CREATE ROLE alice LOGIN PASSWORD '...';          -- or an existing personal role
+   GRANT bi_ops TO alice;
+   ALTER ROLE alice SET log_statement = 'all';
+   GRANT CONNECT ON DATABASE building_intelligence TO alice;
+   ```
+
+   Never `GRANT bi_ops TO bi_app` (startup refuses it) nor give `bi_ops` `LOGIN` / `BYPASSRLS`
+   (`roles.sql` resets them).
+2. During an incident, connected as `alice` in autocommit mode (`psql` default):
+
+   ```sql
+   SET ROLE bi_ops;
+   SELECT ops_break_glass_begin('INC-123: corrupted chunks in tenant acme', interval '30 minutes');
+   SELECT set_config('app.tenant_id', '<tenant uuid>', false);  -- optional: one tenant's view
+   -- ... queries / repairs (audit_events stays append-only) ...
+   SELECT ops_break_glass_end();
+   RESET ROLE;
+   ```
+3. Review: `SELECT * FROM ops_access_log ORDER BY id DESC` (as `bi_ops` or the owner) and the
+   server log; record the window id in the incident ticket. Revoke temporary grants
+   (`REVOKE bi_ops FROM alice`).
+
+Without an open window `bi_ops` sees no tenant row. Writing the registry stays an owner operation
+(`python -m backend.tenants`).
 ### Vector search
 
 One global HNSW index on `chunk_embeddings.embedding`; RLS and the project filter are applied
@@ -218,7 +335,9 @@ uv run --project backend python -m backend.db.relocate_files
 ```
 
 It moves `data/projects/<p>/files/<name>` to the new layout, sets `storage_key`, is idempotent and
-reports missing or invalid rows (exit code 1 if any row is invalid).
+reports missing or invalid rows (exit code 1 if any row is invalid). It lists every tenant, so it
+runs with the owner role (the default `DATABASE_MIGRATION_URL`; the app role is refused since
+`0015`).
 
 Uploads record `files.sha256` (hex SHA-256 of the bytes, computed while streaming). Answer
 provenance bundles cite it; for rows uploaded before `0013` the bundle hashes the stored file on
@@ -311,7 +430,9 @@ superuser again and set `DB_ALLOW_PRIVILEGED_RUNTIME_ROLE=true` temporarily.
   `.env`, falling back to `DATABASE_URL`) must be a superuser. The `empty_database` fixture gives
   an unmigrated database with both URLs. `default_tenant` / `tenant_connection` give the
   migration-created tenant; `two_tenants` creates `tenant-a` / `tenant-b` mapped to the test
-  issuer. `settings.STORAGE_ROOT` points to a per-test temporary directory.
+  issuer. Those seeding contexts declare `all_projects` (`job:test_seed`); tests of
+  project-membership rules build `TenantContext(tenant_id, slug, user_id)` instead. `roles.sql`
+  creates the cluster-wide `bi_ops` once and the test session never drops it. `settings.STORAGE_ROOT` points to a per-test temporary directory.
 - The eval harness (`python -m backend.eval run`) creates its throw-away database on
   `--database-url`, `EVAL_DATABASE_URL`, `DATABASE_MIGRATION_URL` or `DATABASE_URL` (first set)
   and migrates it with that same role, which needs `CREATEDB` and the right to create the

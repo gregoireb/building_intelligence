@@ -413,6 +413,23 @@ def test_agent_tools_follow_permissions(world: World, two_tenants: SeededTenants
         assert names(rbac.permissions_for(TenantRole.AUDITOR)) == []
 
 
+def test_database_hides_projects_even_if_the_api_check_is_skipped(world: World, monkeypatch) -> None:  # noqa: ANN001
+    """Project-membership RLS (core/0015): with the API visibility and permission checks
+    disabled (a bug in a route or in the RBAC layer), a tenant member without a project role still
+    gets nothing from the database."""
+    spare = world.subject("member")[0]  # tenant member without any project role
+    monkeypatch.setattr(rbac, "can_see_project", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(rbac, "has_grant", lambda *_args, **_kwargs: True)
+    base = f"/api/v1/projects/{world.project}"
+    assert world.client.get(base, headers=spare).status_code == 404  # the route finds no row
+    assert world.client.get(f"{base}/files", headers=spare).json() == []
+    assert world.client.get(f"{base}/chat", headers=spare).json() == []
+    assert world.client.get("/api/v1/projects", headers=spare).json() == []
+    # The project manager still sees it.
+    assert world.client.get(base, headers=world.pam).status_code == 200
+    assert len(world.client.get(f"{base}/files", headers=world.pam).json()) == 1
+
+
 @pytest.mark.parametrize("mode", ["log", "off"])
 def test_non_enforcing_modes_keep_the_previous_behaviour(world: World, monkeypatch, mode: str) -> None:  # noqa: ANN001
     member, _ = world.subject("member")

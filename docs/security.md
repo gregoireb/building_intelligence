@@ -30,6 +30,8 @@ OWASP API Security Top 10 (2023) status:
 |------|--------|
 | API1 Broken object level authorization | **Across tenants: mitigated** (tenant resolved from the token, PostgreSQL RLS forced on every tenant table, tenant-scoped storage, cross-tenant API test suite; see [Tenant isolation](#tenant-isolation)). **Within a tenant: mitigated** (project roles: users only see projects they are members of, `404` otherwise; `:own` checks on file deletion; per-user chat threads; see [Role-based access control](#role-based-access-control)). Project membership is enforced in the API layer, not yet by RLS (ADR 0002 "Optional hardening"). |
 | API2 Broken authentication | OIDC JWT validation (signature, `iss`, `aud`, `exp`); exact issuer allow-list when local accounts issue their own tokens (per-issuer keys and algorithms); local accounts: argon2id, lockout, rate limits, generic errors, rotating refresh tokens with reuse detection, server-side session revocation; startup guard refuses `AUTH_ENABLED=false` in staging/prod. TOTP MFA for local accounts (secrets encrypted at rest, replay-proof, attempt- and rate-limited second step, optional per-tenant requirement); WebAuthn passkeys as an additional, origin-bound second factor. |
+| API1 Broken object level authorization | **Across tenants: mitigated** (tenant resolved from the token, PostgreSQL RLS forced on every tenant table, tenant-scoped storage, cross-tenant API test suite; see [Tenant isolation](#tenant-isolation)). **Within a tenant: mitigated** (project roles: users only see projects they are members of, `404` otherwise; `:own` checks on file deletion; per-user chat threads; see [Role-based access control](#role-based-access-control)). Project membership is enforced in the API layer and, as defence in depth, by RESTRICTIVE RLS policies on every project table (`core/0015`). |
+| API2 Broken authentication | OIDC JWT validation (signature, `iss`, `aud`, `exp`); exact issuer allow-list when local accounts issue their own tokens (per-issuer keys and algorithms); local accounts: argon2id, lockout, rate limits, generic errors, rotating refresh tokens with reuse detection, server-side session revocation; startup guard refuses `AUTH_ENABLED=false` in staging/prod. TOTP MFA for local accounts (secrets encrypted at rest, replay-proof, attempt- and rate-limited second step, optional per-tenant requirement); WebAuthn is a follow-up. |
 | API3 Broken object property level authorization | Response models are explicit Pydantic schemas; raw token claims are never serialised. |
 | API4 Unrestricted resource consumption | Body size caps, upload size cap, chat timeout, input length limits, per-user rate limits on chat and uploads, parsing in a resource-limited child process (CPU, memory, wall clock). List endpoints are not paginated yet. |
 | API5 Broken function level authorization | **Mitigated**: every `/api/v1` route declares one permission from the matrix in `backend/core/rbac.py`; a test fails on any unguarded route and a role x endpoint test checks every route for the seven roles; `AUTH_ENFORCEMENT=enforce` is required in staging/prod. Denials and writes are recorded in an append-only audit log. |
@@ -238,6 +240,19 @@ changed from 80 to 8080 (`FRONTEND_PORT` on the host is unchanged).
   queries return nothing and writes fail. The runtime role is `NOSUPERUSER NOBYPASSRLS`, owns no
   table and cannot write the tenant registry (startup guard). Composite foreign keys keep children
   attached to a parent of the same tenant.
+- **Tenant registry** (`core/0015`): the runtime role sees only its transaction's row of
+  `tenants` and has no privilege on `tenant_identities`; resolving a token's tenant goes through
+  `SECURITY DEFINER` lookups (`tenant_lookup_by_identity` / `_ids` / `_slug`, at most 64 values
+  per call), so a compromised query path cannot list the customers.
+- **Project membership** (`core/0015`): RESTRICTIVE `project_access` policies on `projects` and
+  every table carrying `project_id`; rows are visible to project members, tenant admins and
+  auditors, and to units of work that declare a reason (`TenantContext.all_projects`: ingestion,
+  relocation, eval; never implicit). A route that forgot its RBAC check still gets nothing.
+- **Break-glass** (`core/0015`): `bi_ops` is `NOLOGIN NOBYPASSRLS`; operators `SET ROLE bi_ops`
+  from their own login role and open a time-boxed window with a reason
+  (`ops_break_glass_begin`), recorded in the append-only `ops_access_log` and the server log;
+  runbook in [database.md](database.md#break-glass-access). The runtime role must not be a
+  member of `bi_ops` (startup guard).
 - **Agent tools** are built per request with the server-side `TenantContext` and project id and run
   in read-only tenant transactions: a prompt-injected question cannot reach another tenant even if
   it names its project id.
@@ -255,8 +270,9 @@ changed from 80 to 8080 (`FRONTEND_PORT` on the host is unchanged).
   notes. Chat `sources` store chunk ids and citations, not corpus text. Canary test:
   `tests/integration/test_corpora.py`.
 - **Tests**: `tests/integration/test_row_level_security.py` (catalog: every table except the
-  shared allow-list has forced RLS with both clauses; fail-closed; cross-tenant INSERT/UPDATE
-  rejected), `tests/integration/test_tenant_isolation_api.py` (every project route enumerated
+  shared allow-list has forced RLS with exactly the tenant, break-glass and, for project tables,
+  membership policies; fail-closed; cross-tenant INSERT/UPDATE rejected; project rows per user
+  kind; background ingestion; registry lookups; break-glass windows), `tests/integration/test_tenant_isolation_api.py` (every project route enumerated
   from `app.routes`, called by tenant A with tenant B's ids → `404`, a canary string never
   appears, B's data intact; agent tools and the grounded fallback with B's project id),
   `tests/integration/test_tenant_isolation_routes.py` (ticket #178: **every** `/api/v1` route
@@ -561,12 +577,17 @@ or it is forbidden but must be kept for a while (`exceptions`, with a reason and
    `PIPELINE_TIMEOUT_SECONDS` for the largest legitimate IFC models. Run the containers as shipped
    (non-root, read-only, no capabilities) and restrict the backend's egress to the database, the
    LLM provider, the IdP, Geoportail and clamd.
+8. Grant `bi_ops` only to named operator login roles that log their statements
+   (`ALTER ROLE <name> SET log_statement = 'all'`); never give it `LOGIN` or `BYPASSRLS`, never
+   grant it to `bi_app` ([break-glass runbook](database.md#break-glass-access)).
 
 ## What is planned
 
 | Item | Reference |
 |------|-----------|
 | Local accounts: passkey-only MFA and username-less passkey sign-in | [authentication.md](authentication.md#limitations-and-follow-ups) |
+| Verification module using the sign-off hook | [ADR 0002](adr/0002-role-based-access-control.md) |
+| Per-user chat-thread RLS (`chat.read_own`) behind the API check; pgaudit statement logging for `bi_ops` sessions | [ADR 0002](adr/0002-role-based-access-control.md), [database.md](database.md#break-glass-access) |
 | Per-module enablement so disabled features are unreachable | [ADR 0003](adr/0003-module-registry.md) |
 | Clear the licence exceptions: licensed or open emission factors instead of ICE v3 (educational-only terms), PyMuPDF replaced (pypdfium2, pdfplumber) or commercially licensed, `valkey/valkey` or `redis:7.2` instead of `redis:7` | [Licence registry](#third-party-licence-registry-licencesregistryyaml-backendlicence_checkpy) |
 | Parser sandbox as a privilege boundary: separate unprivileged user or seccomp/no-network namespace for the child (today: resource limits only); signature-age check of clamd at startup | [Sandboxed parsing](#sandboxed-parsing-backendpipelinesandboxpy) |

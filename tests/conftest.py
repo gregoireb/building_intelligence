@@ -15,6 +15,8 @@ temporary directory.
 
 Row-level security is on: helpers must run inside `tenant_tx`, or use `tenant_connection`
 (a connection with the `default` tenant set for the whole session, test-only convenience).
+Seeding contexts (`default_tenant`, `two_tenants`, `tenant_connection`) see every project of
+their tenant (`all_projects`); project-membership RLS applies to user contexts.
 
 Start one locally with:  docker compose up -d db
 """
@@ -223,12 +225,16 @@ def connection(database_url: str) -> Iterator[psycopg.Connection]:
 
 @pytest.fixture()
 def default_tenant(database_url: str):
-    """TenantContext of the `default` tenant created by migration core/0003."""
+    """TenantContext of the `default` tenant created by migration core/0003.
+
+    Declared as a seeding job (`all_projects`): it sees every project, whatever the memberships
+    (project RLS, migration 0015). Tests of membership rules build user contexts instead.
+    """
     from backend.db.database import get_connection
     from backend.db.tenancy import DEFAULT_TENANT_SLUG, tenant_context_for_slug
 
     with get_connection(database_url) as conn:
-        return tenant_context_for_slug(conn, DEFAULT_TENANT_SLUG)
+        return tenant_context_for_slug(conn, DEFAULT_TENANT_SLUG).for_job("test_seed")
 
 
 @pytest.fixture()
@@ -242,6 +248,7 @@ def tenant_connection(database_url: str, default_tenant) -> Iterator[psycopg.Con
 
     conn = get_connection(database_url)
     conn.execute("SELECT set_config('app.tenant_id', %s, false)", (str(default_tenant.tenant_id),))
+    conn.execute("SELECT set_config('app.all_projects_reason', 'job:test_seed', false)")
     try:
         yield conn
     finally:
@@ -355,10 +362,10 @@ def two_tenants(empty_database: ThrowAwayDatabase, database_url: str) -> SeededT
                 upsert_role_mapping(owner, ADMIN_ROLE, "tenant_admin")
                 upsert_role_mapping(owner, AUDITOR_ROLE, "auditor")
                 upsert_role_mapping(owner, CREATOR_ROLE, "member", can_create_projects=True)
-    with get_connection(database_url) as conn:
+    with get_connection(database_url) as conn:  # seeding contexts: every project (see default_tenant)
         return SeededTenants(
-            a=tenant_context_for_slug(conn, "tenant-a"),
-            b=tenant_context_for_slug(conn, "tenant-b"),
+            a=tenant_context_for_slug(conn, "tenant-a").for_job("test_seed"),
+            b=tenant_context_for_slug(conn, "tenant-b").for_job("test_seed"),
         )
 
 

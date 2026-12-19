@@ -1,7 +1,8 @@
 """Tenant onboarding CLI (ADR 0001): create tenants and map IdP tenant identifiers to them.
 
-The runtime role (`bi_app`) can only read `tenants` and `tenant_identities`, so this runs with
-the owner role (`DATABASE_MIGRATION_URL`) or `--database-url` (owner or superuser).
+The runtime role (`bi_app`) cannot write the registry, nor list it (row-level security and
+`tenant_lookup_*` functions, migration core/0015), so this runs with the owner role
+(`DATABASE_MIGRATION_URL`) or `--database-url` (owner or superuser).
 
 From the repository root (or `backend/` with `PYTHONPATH=..`):
 

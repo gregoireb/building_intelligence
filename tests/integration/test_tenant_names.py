@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.db.database import get_connection
-from backend.db.tenancy import rename_current_tenant, tenant_tx
+from backend.db.tenancy import get_tenant_by_slug, rename_current_tenant, tenant_tx
 from backend.main import app
 from backend.tenants import main as tenants_cli
 from tests.conftest import ADMIN_ROLE, CREATOR_ROLE, FakeOIDCProvider, SeededTenants, ThrowAwayDatabase
@@ -49,7 +49,9 @@ def test_runtime_role_renames_only_the_current_tenant(two_tenants: SeededTenants
         with tenant_tx(conn, two_tenants.a):
             row = rename_current_tenant(conn, "  Alpha Inspections ")
         assert row["slug"] == "tenant-a" and row["name"] == "Alpha Inspections"
-        names = {r["slug"]: r["name"] for r in conn.execute("SELECT slug, name FROM tenants").fetchall()}
+        # The runtime role sees no tenant row outside its tenant (core/0015): read via lookups.
+        assert conn.execute("SELECT count(*) AS n FROM tenants").fetchone()["n"] == 0
+        names = {slug: get_tenant_by_slug(conn, slug)["name"] for slug in ("tenant-a", "tenant-b")}
     assert names["tenant-a"] == "Alpha Inspections"
     assert names["tenant-b"] == "Tenant B"
     with pytest.raises(ValueError):

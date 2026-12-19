@@ -1,6 +1,13 @@
 # ADR 0001: Multi-tenancy model and data isolation
 
 - Status: Proposed
+- Status note (2026-12-19): hardening implemented by migration `core/0015_rls_hardening`: RLS on
+  `tenants` (the runtime role sees only its transaction's tenant), `tenant_identities` private,
+  pre-tenant lookups through `SECURITY DEFINER` `tenant_lookup_*` functions; break-glass `bi_ops`
+  role. Deviation: `bi_ops` is `NOLOGIN NOBYPASSRLS`, not `BYPASSRLS`; cross-tenant access comes
+  from `ops_break_glass` policies that only hold inside a window opened with
+  `ops_break_glass_begin(reason)` and logged in the append-only `ops_access_log` (BYPASSRLS would
+  leave no trace in the database). See [database.md](../database.md#break-glass-access).
 - Date: 2026-12-13
 - Tickets: #2 (Multi-tenancy: organization model and data isolation), #85 (tenant-scoped licensed corpora)
 - Related: [ADR 0002 RBAC](0002-role-based-access-control.md), [ADR 0003 Module registry](0003-module-registry.md)
@@ -126,7 +133,8 @@ transaction setting `app.tenant_id`. The runtime DB role is `NOSUPERUSER NOBYPAS
    the design does not preclude it because all code paths already go through a tenant context.
 
 Project-level access (membership, roles) is enforced in the application layer (ADR 0002); RLS is
-the hard **tenant** boundary. A project-membership RLS policy is a possible later hardening step.
+the hard **tenant** boundary. Since `core/0015` a RESTRICTIVE project-membership policy backs the
+API checks as defence in depth (ADR 0002 "Optional hardening").
 
 ## Details
 
@@ -487,7 +495,8 @@ Negative / costs:
   for `bi_owner`); `docker-compose.yml` needs an init script creating `bi_app`.
 - ANN search needs pgvector >= 0.8 and iterative-scan settings; recall must be tested.
 - Global `BIGSERIAL` ids reveal approximate global volumes; acceptable now, UUIDv7 can come later.
-- Cross-tenant operator queries require the audited `bi_ops` role.
+- Cross-tenant operator queries require the audited `bi_ops` role (implemented in `core/0015`:
+  `NOLOGIN NOBYPASSRLS`, explicit break-glass policies and window log).
 
 ## Migration plan (existing single-tenant data)
 

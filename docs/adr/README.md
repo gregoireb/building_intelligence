@@ -25,8 +25,11 @@ per-`jti` cache: one indexed read, a write only on change); dev mode reuses `AUT
 instead of `AUTH_DEV_TENANT_ROLE` / `AUTH_DEV_CAN_CREATE_PROJECTS`; the first admin is bootstrapped
 with `python -m backend.tenants add-member` / `map-role` rather than a `BOOTSTRAP_ADMIN_SUB`
 setting; legacy project creators are backfilled as project managers.
-Deviation from ADR 0001: `tenants` / `tenant_identities` carry no RLS policy; they are read-only for
-the runtime role instead (needed to resolve the tenant before one is set).
+Deviation from ADR 0001, resolved by `core/0015_rls_hardening`: `tenants` now has RLS (the runtime
+role sees its own tenant), `tenant_identities` is private, and the tenant is resolved before one is
+set through the `SECURITY DEFINER` `tenant_lookup_*` functions. `bi_ops` is `NOLOGIN NOBYPASSRLS`
+with explicit, logged break-glass policies instead of `BYPASSRLS`
+([database.md](../database.md#break-glass-access)).
 
 | # | Step | ADR | Depends on | Status |
 |---|---|---|---|---|
@@ -55,6 +58,8 @@ Local password accounts (#206, outside the numbered plan): backend-issued tokens
 invitations, private credential tables behind `SECURITY DEFINER` functions; see
 [authentication.md](../authentication.md#local-accounts).
 
-Later / not scheduled: multi-tenant Entra issuer allow-list (ADR 0002), project-membership RLS
-hardening (ADR 0002), `chunk_embeddings` partitioning for very large tenants (ADR 0001),
+Done outside the numbered steps: registry hardening and break-glass `bi_ops` (ADR 0001),
+project-membership RLS (ADR 0002 "Optional hardening"), both in `core/0015_rls_hardening`.
+
+Later / not scheduled: multi-tenant Entra issuer allow-list (ADR 0002), `chunk_embeddings` partitioning for very large tenants (ADR 0001),
 dedicated-database "silo tier" (ADR 0001), entry-point plugins (ADR 0003).

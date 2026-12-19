@@ -10,7 +10,7 @@ from backend.core.auth import DEV_ISSUER
 from backend.core.config import settings
 from backend.db.bootstrap import prepare_database
 from backend.db.database import get_connection
-from backend.db.tenancy import set_tenant_status
+from backend.db.tenancy import get_tenant_by_slug, set_tenant_status
 from backend.main import app
 from backend.tenants import main as tenants_cli
 from tests.conftest import ADMIN_ROLE, CREATOR_ROLE, TEST_OIDC_ISSUER, FakeOIDCProvider, SeededTenants, ThrowAwayDatabase
@@ -183,7 +183,7 @@ def test_missing_dev_tenant_fails_startup_unless_migrations_are_applied(
     monkeypatch.setattr(settings, "DB_MIGRATE_ON_STARTUP", "apply")
     prepare_database()  # creates it with the owner role
     with get_connection(database_url) as conn:
-        assert conn.execute("SELECT status FROM tenants WHERE slug = 'local-dev'").fetchone()["status"] == "active"
+        assert get_tenant_by_slug(conn, "local-dev")["status"] == "active"
 
 
 # --- tenant CLI -----------------------------------------------------------------------------------

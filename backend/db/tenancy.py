@@ -1,14 +1,21 @@
 """Tenant context and tenant-scoped transactions (ADR 0001).
 
 Every access to tenant-owned tables runs inside `tenant_tx`: one short, explicit transaction
-that sets `app.tenant_id` (and `app.user_id`) with `set_config(..., true)`. Row-level security
-policies read them through `app_current_tenant()`; the settings vanish at COMMIT/ROLLBACK, so a
-connection never carries a tenant from one unit of work to the next. Connections stay in
+that sets `app.tenant_id` (and `app.user_id`, `app.all_projects_reason`) with
+`set_config(..., true)`. Row-level security policies read them through `app_current_tenant()`,
+`app_current_user()` and `app_all_projects_reason()`; the settings vanish at COMMIT/ROLLBACK, so a
+connection never carries a tenant from one unit of work to the next.
+
+Project rows (`projects` and the tables carrying `project_id`) are further restricted to the
+projects the user is a member of, unless the user holds a tenant-wide role or the context
+declares that it sees every project (`TenantContext.all_projects`, e.g. `tenant.for_job(...)` in
+background jobs). A context without user and without that declaration sees no project row. Connections stay in
 autocommit mode outside `tenant_tx` and must never hold a transaction across slow work (LLM
 calls, connector runs, embedding).
 
-This module also holds the shared-table helpers: tenant lookup (tables `tenants`,
-`tenant_identities`, read-only for the runtime role), JIT user provisioning (`users`,
+This module also holds the shared-table helpers: tenant lookup (the `tenant_lookup_*` SECURITY
+DEFINER functions of migration 0015: the runtime role cannot list `tenants` nor read
+`tenant_identities`), JIT user provisioning (`users`,
 `user_identities`) and the owner-only tenant administration used by `python -m backend.tenants`.
 """
 
@@ -17,7 +24,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import UUID
 
@@ -42,6 +49,13 @@ class TenantContext:
     tenant_id: UUID
     slug: str = ""
     user_id: UUID | None = None  # None for system work on behalf of a tenant
+    # Why this unit of work sees every project of the tenant whatever the user's project
+    # memberships (project RLS, migration 0015), e.g. "job:ingestion". None: membership rules.
+    all_projects: str | None = None
+
+    def for_job(self, name: str) -> TenantContext:
+        """The same tenant (and user) for a background job that works on any project of it."""
+        return replace(self, all_projects=f"job:{name}")
 
 
 class TenantNotFoundError(LookupError):
@@ -64,6 +78,9 @@ def tenant_tx(
         tenant: Tenant (and user) for the transaction.
         read_only: Start a READ ONLY transaction (agent tools).
         statement_timeout_ms: Transaction-local per-statement timeout.
+
+    `tenant.all_projects` (a non-empty reason) lifts the project-membership policies for the
+    transaction; the tenant boundary always applies.
     """
     if conn.info.transaction_status != TransactionStatus.IDLE:
         msg = "tenant_tx needs an idle connection: it cannot be nested or run inside another transaction."
@@ -71,12 +88,15 @@ def tenant_tx(
     if not isinstance(tenant, TenantContext):
         msg = f"tenant_tx needs a TenantContext, got {type(tenant).__name__}."
         raise TypeError(msg)
+    if tenant.all_projects is not None and not tenant.all_projects.strip():
+        raise ValueError("TenantContext.all_projects must be a non-empty reason or None.")
     with conn.transaction():
         if read_only:
             conn.execute("SET TRANSACTION READ ONLY")
         conn.execute(
-            "SELECT set_config('app.tenant_id', %s, true), set_config('app.user_id', %s, true)",
-            (str(tenant.tenant_id), str(tenant.user_id) if tenant.user_id else ""),
+            "SELECT set_config('app.tenant_id', %s, true), set_config('app.user_id', %s, true), "
+            "set_config('app.all_projects_reason', %s, true)",
+            (str(tenant.tenant_id), str(tenant.user_id) if tenant.user_id else "", tenant.all_projects or ""),
         )
         if statement_timeout_ms is not None:
             conn.execute("SELECT set_config('statement_timeout', %s, true)", (str(int(statement_timeout_ms)),))
@@ -87,9 +107,14 @@ def tenant_tx(
 
 
 def get_tenant_by_slug(conn: Connection, slug: str) -> dict[str, Any] | None:
-    """Read one tenant (`id`, `slug`, `name`, `status`) by slug."""
+    """Read one tenant (`id`, `slug`, `name`, `status`) by slug (`tenant_lookup_by_slug`)."""
+    return conn.execute("SELECT id, slug, name, status, created_at FROM tenant_lookup_by_slug(%s)", (slug,)).fetchone()
+
+
+def get_current_tenant(conn: Connection) -> dict[str, Any] | None:
+    """The transaction's tenant row (inside `tenant_tx`; RLS shows the runtime role no other)."""
     return conn.execute(
-        "SELECT id, slug, name, status, created_at FROM tenants WHERE slug = %s", (slug,)
+        "SELECT id, slug, name, status, created_at FROM tenants WHERE id = app_current_tenant()"
     ).fetchone()
 
 
@@ -107,14 +132,7 @@ def find_tenants_for_identity(conn: Connection, issuer: str, external_ids: Seque
     if not issuer or not external_ids:
         return []
     return conn.execute(
-        """
-        SELECT DISTINCT t.id, t.slug, t.name, t.status
-        FROM tenant_identities i
-        JOIN tenants t ON t.id = i.tenant_id
-        WHERE i.issuer = %s AND i.external_id = ANY(%s)
-        ORDER BY t.slug
-        """,
-        (issuer, list(external_ids)),
+        "SELECT id, slug, name, status FROM tenant_lookup_by_identity(%s, %s) ORDER BY slug", (issuer, list(external_ids))
     ).fetchall()
 
 
@@ -128,9 +146,7 @@ def find_tenants_by_ids(conn: Connection, tenant_ids: Sequence[str]) -> list[dic
             continue
     if not ids:
         return []
-    return conn.execute(
-        "SELECT id, slug, name, status FROM tenants WHERE id = ANY(%s) ORDER BY slug", (ids,)
-    ).fetchall()
+    return conn.execute("SELECT id, slug, name, status FROM tenant_lookup_by_ids(%s) ORDER BY slug", (ids,)).fetchall()
 
 
 def rename_current_tenant(conn: Connection, name: str) -> dict[str, Any] | None:

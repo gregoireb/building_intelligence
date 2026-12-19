@@ -7,14 +7,14 @@ from pathlib import Path
 import psycopg
 
 from backend.core.config import settings
-from backend.db.database import create_file, create_project, get_file
+from backend.db.database import create_file, create_project, get_connection, get_file
 from backend.db.relocate_files import main as relocate_main
 from backend.db.relocate_files import relocate_files
 from backend.db.tenancy import TenantContext, tenant_tx
 
 
 def test_legacy_files_are_moved_and_rows_updated(
-    connection: psycopg.Connection, default_tenant: TenantContext, database_url: str, capsys
+    connection: psycopg.Connection, default_tenant: TenantContext, database_url: str, capsys, empty_database
 ) -> None:  # noqa: ANN001
     root = Path(settings.STORAGE_ROOT)
     with tenant_tx(connection, default_tenant):
@@ -29,11 +29,15 @@ def test_legacy_files_are_moved_and_rows_updated(
         missing = create_file(connection, project, "gone.pdf", "pdf", file_path=str(legacy_dir / "gone.pdf"))
         invalid = create_file(connection, project, "bad", "pdf", file_path=f"/app/data/projects/{project}/files/..")
 
-    # Dry run changes nothing.
-    assert relocate_main(["--dry-run", "--database-url", database_url]) == 1  # 1: an invalid row
+    # The app role cannot list the tenants (core/0015): refused.
+    assert relocate_main(["--dry-run", "--database-url", database_url]) == 1
+    assert "owner role" in capsys.readouterr().err
+    # Dry run (owner role, the default) changes nothing.
+    assert relocate_main(["--dry-run", "--database-url", empty_database.owner_url]) == 1  # 1: an invalid row
     assert (legacy_dir / "report.pdf").exists()
 
-    report = relocate_files(connection)
+    owner = get_connection(empty_database.owner_url)
+    report = relocate_files(owner)
     assert len(report.moved) == 1 and len(report.missing) == 1 and len(report.invalid) == 1
 
     expected_key = f"tenants/{default_tenant.tenant_id}/projects/{project}/files/{moved}_report.pdf"
@@ -45,6 +49,7 @@ def test_legacy_files_are_moved_and_rows_updated(
     assert not (legacy_dir / "report.pdf").exists()
 
     # Idempotent: a second run moves nothing more.
-    again = relocate_files(connection)
+    again = relocate_files(owner)
+    owner.close()
     assert again.moved == [] and again.already_moved == []
     capsys.readouterr()

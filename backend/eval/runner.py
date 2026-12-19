@@ -97,6 +97,7 @@ def ingest_corpus(conn: Connection, corpus: Corpus, workdir: Path, tenant: Tenan
     """Render the corpus to PDFs and ingest them into a new project of `tenant`; return its id."""
     from backend.pipeline.orchestrator import ingest_file
 
+    tenant = tenant.for_job("eval")
     with tenant_tx(conn, tenant):
         project_id = create_project(conn, name="QA evaluation corpus", description="Synthetic eval corpus")
     for doc_id, pdf_path in render_corpus(corpus, workdir).items():
@@ -425,6 +426,8 @@ def run_evaluation(
 
     if tenant is None:
         tenant = tenant_context_for_slug(conn, DEFAULT_TENANT_SLUG)
+    # A batch job without user: it declares that it works on any project of the tenant.
+    tenant = tenant.for_job("eval")
     started = time.perf_counter()
     project_id = ingest_corpus(conn, corpus, workdir, tenant)
     ingest_seconds = time.perf_counter() - started
