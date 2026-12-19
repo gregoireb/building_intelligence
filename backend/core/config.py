@@ -342,13 +342,13 @@ class Settings(BaseSettings):
     # Audit log retention (backend/core/audit_retention.py, migration core/0016). Each tenant
     # keeps its audit events AUDIT_RETENTION_DEFAULT_DAYS unless a tenant admin sets another
     # value within [AUDIT_RETENTION_MIN_DAYS, AUDIT_RETENTION_MAX_DAYS] (the database refuses
-    # less than 7 days whatever the settings). AUDIT_PURGE_INTERVAL_SECONDS > 0 runs the purge
+    # less than 7 days whatever the settings). AUDIT_PURGE_INTERVAL_SECONDS > 0 (off by default: purging deletes history) runs the purge
     # periodically inside the API (advisory lock: one replica at a time); 0 leaves it to
     # `python -m backend.audit_maintenance purge` (cron).
     AUDIT_RETENTION_DEFAULT_DAYS: int = 365
     AUDIT_RETENTION_MIN_DAYS: int = 30
     AUDIT_RETENTION_MAX_DAYS: int = 3650
-    AUDIT_PURGE_INTERVAL_SECONDS: int = 86_400
+    AUDIT_PURGE_INTERVAL_SECONDS: int = 0
     # "New sign-in" security email (`security_notice`) when a local session opens after the
     # password (+ second factor) step: `new_client` only when no other session of the user came
     # from the same User-Agent and IP prefix (not for the very first session), `always` at every

@@ -567,9 +567,9 @@ or it is forbidden but must be kept for a while (`exceptions`, with a reason and
 5. Keep `.env` out of images and version control; rotate LLM keys if exposed.
 6. Run `npm audit --omit=dev` and `uvx pip-audit` before each release.
 7. Choose the audit retention bounds (`AUDIT_RETENTION_DEFAULT_DAYS`, `_MIN_DAYS`, `_MAX_DAYS`)
-   that match your legal obligations, and keep the purge scheduled
-   (`AUDIT_PURGE_INTERVAL_SECONDS`, default daily, or `python -m backend.audit_maintenance purge`).
-7. More than one API worker or replica: `RATE_LIMIT_STORE=redis`, `REDIS_URL` with a password
+   that match your legal obligations, then schedule the purge (`AUDIT_PURGE_INTERVAL_SECONDS`, off
+   by default, e.g. `86400` for daily, or `python -m backend.audit_maintenance purge`).
+8. More than one API worker or replica: `RATE_LIMIT_STORE=redis`, `REDIS_URL` with a password
    (TLS when not on a private network) and `API_INSTANCES` set to the process count.
 8. `UPLOAD_SCAN=clamav` with a clamd whose signatures are updated (freshclam) and whose
    `StreamMaxLength` exceeds `MAX_UPLOAD_SIZE_MB`; keep `UPLOAD_SCAN_ON_ERROR=auto` (fail closed).
@@ -588,7 +588,6 @@ or it is forbidden but must be kept for a while (`exceptions`, with a reason and
 | Local accounts: passkey-only MFA and username-less passkey sign-in | [authentication.md](authentication.md#limitations-and-follow-ups) |
 | Verification module using the sign-off hook | [ADR 0002](adr/0002-role-based-access-control.md) |
 | Per-user chat-thread RLS (`chat.read_own`) behind the API check; pgaudit statement logging for `bi_ops` sessions | [ADR 0002](adr/0002-role-based-access-control.md), [database.md](database.md#break-glass-access) |
-| Per-module enablement so disabled features are unreachable | [ADR 0003](adr/0003-module-registry.md) |
 | Clear the licence exceptions: licensed or open emission factors instead of ICE v3 (educational-only terms), PyMuPDF replaced (pypdfium2, pdfplumber) or commercially licensed, `valkey/valkey` or `redis:7.2` instead of `redis:7` | [Licence registry](#third-party-licence-registry-licencesregistryyaml-backendlicence_checkpy) |
 | Parser sandbox as a privilege boundary: separate unprivileged user or seccomp/no-network namespace for the child (today: resource limits only); signature-age check of clamd at startup | [Sandboxed parsing](#sandboxed-parsing-backendpipelinesandboxpy) |
 | Licensed corpora: done (corpora, project enablement, retrieval with licence citations, expiry stops retrieval). Planned: purge of stored chat citations when a corpus is deleted or its licence expires, per-tenant LLM provider override for licensed content, per-tenant bucket / KMS key for corpus files, export of corpus usage for licensors | [ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md#licensed-corpora-85-leak-paths-beyond-the-database), [modules.md](modules.md#licensed-corpora) |

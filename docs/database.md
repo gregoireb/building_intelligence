@@ -307,7 +307,7 @@ transaction-local flag `app.audit_purge` is set. Run it for every tenant with
 uv run --project backend python -m backend.audit_maintenance purge
 ```
 
-or let the API do it every `AUDIT_PURGE_INTERVAL_SECONDS` (advisory lock, one replica at a
+or let the API do it every `AUDIT_PURGE_INTERVAL_SECONDS` (off by default; advisory lock, one replica at a
 time). Tenant admins set the retention with `PUT /api/v1/admin/audit-retention`
 (see [security.md](security.md)). An exceptional manual purge remains a deliberate owner
 operation (the owner is subject to RLS too, so set the tenant):

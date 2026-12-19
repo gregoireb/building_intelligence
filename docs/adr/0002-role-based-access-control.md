@@ -216,7 +216,7 @@ CREATE TABLE audit_events (
 purge goes through the `SECURITY DEFINER` function `audit_events_purge`, which chooses the cutoff
 itself (never under 7 days), deletes only the transaction tenant's rows and appends an
 `audit.purge` event; the append-only trigger lets only that function delete, and `bi_app` still
-has no `DELETE` privilege. It runs periodically in the API (`AUDIT_PURGE_INTERVAL_SECONDS`,
+has no `DELETE` privilege. It runs periodically in the API when enabled (`AUDIT_PURGE_INTERVAL_SECONDS`, off by default,
 advisory lock) or from `python -m backend.audit_maintenance purge`. Holders of `audit.read`
 export the log as CSV or JSON Lines (`GET /api/v1/admin/audit-events/export`, date range, event
 type and outcome filters, streamed in keyset pages); the export is audited at its start and at
