@@ -237,6 +237,7 @@ The citation-grounded QA evaluation harness (retrieval recall@k/MRR, opt-in answ
 | `VITE_AUTH_MODE` | auto | `oidc`, `local` (password accounts with optional TOTP MFA) or `both`; see [docs/authentication.md](docs/authentication.md) |
 | `ENVIRONMENT` | `dev` | `dev`, `test`, `staging` or `prod`; staging/prod refuse insecure settings at startup (see [docs/security.md](docs/security.md)) |
 | `MAX_UPLOAD_SIZE_MB` / `ALLOWED_UPLOAD_EXTENSIONS` | `100` / `.pdf,.ifc` | Upload limits |
+| `CORPUS_UPLOAD_EXTENSIONS` | `.pdf` | Accepted licensed-corpus documents (module `corpora`) |
 | `RATE_LIMIT_ENABLED` | `true` | Per-user limits on chat and uploads |
 
 Changing `EMBEDDING_MODEL` changes the vector dimension: the backend refuses to start until the `chunk_embeddings` table is dropped and project chunks are re-embedded. See [.env.example](.env.example) for every setting.
