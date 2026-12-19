@@ -278,6 +278,28 @@ export interface AuditEventQuery {
   outcome?: 'allowed' | 'denied'
 }
 
+export type AuditExportFormat = 'csv' | 'jsonl'
+
+/** Filters of GET /api/v1/admin/audit-events/export (since inclusive, until exclusive, ISO-8601). */
+export interface AuditExportQuery {
+  format: AuditExportFormat
+  since?: string
+  until?: string
+  action?: string
+  outcome?: 'allowed' | 'denied'
+}
+
+/** The tenant's audit log retention (GET/PUT /api/v1/admin/audit-retention). */
+export interface AuditRetention {
+  retention_days: number
+  is_default: boolean
+  default_days: number
+  min_days: number
+  max_days: number
+  updated_by?: string | null
+  updated_at?: string | null
+}
+
 // --------------------------------------------------------------------------- sessions (local accounts)
 
 /** An open sign-in session of a local account (GET /api/v1/auth/sessions). */

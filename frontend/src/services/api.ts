@@ -3,6 +3,8 @@ import axios, { AxiosError, isAxiosError, type InternalAxiosRequestConfig } from
 import type {
   AuditEvent,
   AuditEventQuery,
+  AuditExportQuery,
+  AuditRetention,
   CadastreSummary,
   CarbonSummary,
   ChatMessage,
@@ -405,6 +407,30 @@ export async function getAuditEvents(query: AuditEventQuery = {}): Promise<Audit
     Object.entries({ limit: AUDIT_PAGE_SIZE, ...query }).filter(([, value]) => value !== undefined && value !== ''),
   )
   const { data } = await api.get<AuditEvent[]>('/api/v1/admin/audit-events', { params })
+  return data
+}
+
+function definedParams<T extends object>(query: T): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(query).filter(([, value]) => value !== undefined && value !== ''))
+}
+
+/** The audit log as a CSV or JSON Lines file (audit.read). The export itself is audited. */
+export async function exportAuditEvents(query: AuditExportQuery): Promise<Blob> {
+  const { data } = await api.get<Blob>('/api/v1/admin/audit-events/export', {
+    params: definedParams(query),
+    responseType: 'blob',
+  })
+  return data
+}
+
+export async function getAuditRetention(): Promise<AuditRetention> {
+  const { data } = await api.get<AuditRetention>('/api/v1/admin/audit-retention')
+  return data
+}
+
+/** Set the tenant's audit retention in days; null restores the deployment default. */
+export async function setAuditRetention(retentionDays: number | null): Promise<AuditRetention> {
+  const { data } = await api.put<AuditRetention>('/api/v1/admin/audit-retention', { retention_days: retentionDays })
   return data
 }
 
