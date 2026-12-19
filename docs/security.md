@@ -16,7 +16,7 @@ embeddings derived from them, chat histories, LLM provider API keys, database cr
 | Actor | Can reach | Main concerns |
 |-------|-----------|---------------|
 | Anonymous internet client | `/health`, `/.well-known/jwks.json`, the SPA, the pre-login `/api/v1/auth/*` routes, any other `/api/v1` route (401 without a token) | With OIDC only, credential stuffing is the IdP's concern. With local accounts: credential stuffing, password spraying and account enumeration on `/api/v1/auth/login` and the reset flow (see [Local accounts](#local-accounts)); DoS through large bodies or expensive chat calls; probing for stack traces. |
-| Authenticated user | Every `/api/v1` route | Uploading malicious files (path traversal, polyglots, oversized files); burning LLM budget; reading other tenants' data (prevented by tenancy + RLS); acting beyond their role inside their tenant (prevented by RBAC, ADR 0002). |
+| Authenticated user | Every `/api/v1` route | Uploading malicious files (path traversal, polyglots, oversized files, malware, parser bombs: mitigated by upload validation, malware scanning and sandboxed parsing); burning LLM budget; reading other tenants' data (prevented by tenancy + RLS); acting beyond their role inside their tenant (prevented by RBAC, ADR 0002). |
 | Malicious document content | The LLM agent through retrieved chunks | Prompt injection steering agent tools (owned by the tenancy work, ADR 0001). |
 | Browser-side attacker (XSS, clickjacking, malicious site) | The SPA and the API from another origin | Token theft from `sessionStorage`, framing, cross-origin calls. |
 
@@ -31,7 +31,7 @@ OWASP API Security Top 10 (2023) status:
 | API1 Broken object level authorization | **Across tenants: mitigated** (tenant resolved from the token, PostgreSQL RLS forced on every tenant table, tenant-scoped storage, cross-tenant API test suite; see [Tenant isolation](#tenant-isolation)). **Within a tenant: mitigated** (project roles: users only see projects they are members of, `404` otherwise; `:own` checks on file deletion; per-user chat threads; see [Role-based access control](#role-based-access-control)). Project membership is enforced in the API layer, not yet by RLS (ADR 0002 "Optional hardening"). |
 | API2 Broken authentication | OIDC JWT validation (signature, `iss`, `aud`, `exp`); exact issuer allow-list when local accounts issue their own tokens (per-issuer keys and algorithms); local accounts: argon2id, lockout, rate limits, generic errors, rotating refresh tokens with reuse detection, server-side session revocation; startup guard refuses `AUTH_ENABLED=false` in staging/prod. TOTP MFA for local accounts (secrets encrypted at rest, replay-proof, attempt- and rate-limited second step, optional per-tenant requirement); WebAuthn is a follow-up. |
 | API3 Broken object property level authorization | Response models are explicit Pydantic schemas; raw token claims are never serialised. |
-| API4 Unrestricted resource consumption | Body size caps, upload size cap, chat timeout, input length limits, per-user rate limits on chat and uploads. List endpoints are not paginated yet. |
+| API4 Unrestricted resource consumption | Body size caps, upload size cap, chat timeout, input length limits, per-user rate limits on chat and uploads, parsing in a resource-limited child process (CPU, memory, wall clock). List endpoints are not paginated yet. |
 | API5 Broken function level authorization | **Mitigated**: every `/api/v1` route declares one permission from the matrix in `backend/core/rbac.py`; a test fails on any unguarded route and a role x endpoint test checks every route for the seven roles; `AUTH_ENFORCEMENT=enforce` is required in staging/prod. Denials and writes are recorded in an append-only audit log. |
 | API6 Unrestricted access to sensitive business flows | Chat (LLM cost) and uploads are rate limited. |
 | API7 SSRF | No user-controlled URLs: Geoportail and OIDC endpoints come from settings. |
@@ -61,6 +61,8 @@ refuses to start when:
   warnings.
 - `API_INSTANCES` is above 1 while rate limits use the per-process `memory` store (see
   [Bucket store](#bucket-store-rate_limit_store)).
+- `UPLOAD_SCAN_ON_ERROR=accept` with a malware scanner configured (uploads would be stored unscanned
+  while it is down). `UPLOAD_SCAN=none` and `PARSER_SANDBOX_ENABLED=false` are warnings.
 
 In `dev`/`test` the same problems are logged as warnings. A missing `HSTS_ENABLED` is only a warning
 in prod (the TLS proxy may already send the header). The error message names the setting, never
@@ -118,6 +120,109 @@ refresh cookie) for the same explicit origins (`ScopedCORSMiddleware`); `*` is t
   is `<file id>_<name>`, so two uploads never collide and nothing is overwritten (the final
   rename refuses an existing target).
 - **Path confinement**: see [Tenant isolation](#tenant-isolation).
+- **Malware scan** before the file is accepted for ingestion: see [Malware scanning](#malware-scanning-of-uploads-backendcoremalware_scanpy).
+- **Parsing** of the stored file runs in a resource-limited child process: see
+  [Sandboxed parsing](#sandboxed-parsing-backendpipelinesandboxpy).
+
+### Malware scanning of uploads (`backend/core/malware_scan.py`)
+
+After the name, size and magic-byte checks, and before any database row exists, the staged file is
+scanned by the backend selected with `UPLOAD_SCAN`:
+
+| Value | Scanner |
+|-------|---------|
+| `none` (default) | No scan (audited as `scan: not_scanned`); a startup warning in staging/prod. |
+| `clamav` | clamd over TCP (`CLAMAV_HOST`, `CLAMAV_PORT`, `CLAMAV_TIMEOUT_SECONDS`): the file is streamed with the `INSTREAM` command over a plain socket (no client library). |
+
+- **Infected**: `422 {"detail": "File rejected: the malware scanner flagged it."}`, the staged file is
+  deleted, and a `files.upload` audit event with outcome `denied` records the file name, SHA-256,
+  scanner and signature (the signature is not sent to the client). A warning is logged.
+- **Clean**: the upload proceeds; its `files.upload` audit event carries `scan: clean`.
+- **Scanner cannot decide** (unreachable, timeout, a clamd `ERROR` reply such as a stream over its
+  `StreamMaxLength`, an unexpected answer): `UPLOAD_SCAN_ON_ERROR` decides. `auto` (default) fails
+  **closed** in staging/prod and open in dev/test; `reject` always fails closed; `accept` stores the
+  file unscanned (audited as `scan: unscanned`, logged). Failing closed answers `503` and audits a
+  `denied` event with `reason: scanner_unavailable`. `accept` with a scanner configured refuses to
+  start in staging/prod.
+- The API pings the scanner at startup and logs whether it answers; an unreachable scanner never
+  stops startup.
+- **Sizing**: clamd's `StreamMaxLength` (and `MaxFileSize`) must exceed `MAX_UPLOAD_SIZE_MB`,
+  otherwise large files cannot be scanned (and are refused when failing closed).
+
+Local ClamAV: `docker compose --profile clamav up -d clamav` (image `clamav/clamav-debian`,
+multi-arch; port bound to `127.0.0.1:${CLAMAV_PORT:-3310}`; signatures in the `clamav-db` volume,
+downloaded on first start, then kept up to date by freshclam). `CLAMAV_STREAM_MAX_LENGTH`
+(default `110M`) sets the clamd limits. Then `UPLOAD_SCAN=clamav`; the backend container reaches it
+as `clamav:3310` (compose sets `CLAMAV_HOST`), a backend on the host with `CLAMAV_HOST=localhost`.
+
+To add a scanner (e.g. an ICAP gateway), implement `MalwareScanner.scan` and return it from
+`get_scanner`.
+
+Tests: `tests/unit/test_malware_scan.py` (protocol against a fake clamd in `tests/fake_clamd.py`:
+chunked streaming, verdicts, unreachable / hanging / garbage / closing scanner, size-limit error,
+ping, fail-closed policy per environment, settings validation),
+`tests/integration/test_upload_scan_api.py` (clean upload, infected upload refused with `422`,
+nothing stored, `denied` audit event with signature; magic bytes checked before the scan; scanner
+down: `503` or accepted unscanned depending on the policy; EICAR against a real clamd when
+`TEST_CLAMAV_HOST` is set), `tests/unit/test_startup_checks.py`.
+
+### Sandboxed parsing (`backend/pipeline/sandbox.py`)
+
+PyMuPDF, ifcopenshell and Tesseract parse attacker-controlled files. With
+`PARSER_SANDBOX_ENABLED=true` (default) every file connector (`PDFConnector`, `IFCConnector`) runs
+in a child process (`python -m backend.pipeline.sandbox`) instead of a thread of the API worker:
+
+| Limit | Setting | Default | Effect when exceeded |
+|-------|---------|---------|----------------------|
+| CPU time (`RLIMIT_CPU`) | `PARSER_SANDBOX_CPU_SECONDS` | 600 | SIGXCPU, then SIGKILL 5 s later |
+| Address space (`RLIMIT_AS`) | `PARSER_SANDBOX_MEMORY_MB` | 3072 (0: none) | `MemoryError` in the parser (Linux; macOS does not enforce it) |
+| Written file size (`RLIMIT_FSIZE`) | `PARSER_SANDBOX_MAX_FILE_WRITE_MB` | 512 | SIGXFSZ (OCR temporary images) |
+| Wall clock | `PIPELINE_TIMEOUT_SECONDS` | 60 | the process group (Tesseract included) is killed |
+| Result size | `PARSER_SANDBOX_MAX_OUTPUT_MB` | 256 | the child is killed |
+
+Core dumps are disabled. A failure of any kind (crash, limit, timeout, malformed result) marks the
+file `failed` with a generic pipeline error (`Parser CPU time limit exceeded.`, `Parser process
+crashed.`, ...) and never affects the API process; the child's stderr tail is logged server-side.
+
+- **Result channel**: the child sends its `ExtractionResult` as JSON on a dedicated file
+  descriptor (library output goes to stderr), and the parent validates every field. Never pickle:
+  a parser exploited in the child must not be able to execute code in the API by crafting its
+  answer. The source type comes from the parent, not from the child.
+- **Environment**: the child receives an allow-list (`PATH`, `HOME`, locale, `TESSDATA_PREFIX`),
+  neutral settings, and the parsing settings (`OCR_*`, `CHUNK_*`) in its job; no database URL, API
+  key or other secret from the parent's environment. Its working and temporary directory is a
+  private directory removed afterwards.
+- **Interface**: connectors are unchanged (`extract` / `validate` / `to_chunks`). The child rebuilds
+  the connector as `<module>.<class>(file_path=...)`, so a sandboxed connector class must be
+  importable at module level; others fail with a clear error instead of silently running unsandboxed.
+- **Limits of this layer**: the child runs as the same (non-root) user with the same filesystem
+  and network access; it contains resource exhaustion and parser crashes, not code execution.
+  The container hardening below, and an egress policy in production, are the next layers. Each
+  ingestion starts a fresh interpreter (about 0.3 s).
+- `PARSER_SANDBOX_ENABLED=false` parses in a worker thread of the API (startup warning in
+  staging/prod).
+
+Tests: `tests/unit/test_parser_sandbox.py` with the hostile connectors of
+`tests/unit/sandbox_connectors.py` (stdout noise, secrets not inherited, settings forwarded, real
+PDF parity with in-process parsing, exception, segfault, CPU limit, memory limit on Linux,
+wall-clock kill of the process, oversized output, non-importable connector, malformed results);
+ingestion tests (`tests/integration/test_orchestrator.py`, `test_modules_api.py`) run the real
+PDF and IFC connectors through the sandbox.
+
+### Containers
+
+| Container | User | Hardening (docker-compose.yml) |
+|-----------|------|------------------------------|
+| `backend` | `app` (uid/gid `APP_UID`/`APP_GID` build args, default 10001) | `read_only: true`; writable: `./data` (uploads), the `hf-cache` volume at `/app/models/huggingface` (`HF_HOME`), a 1 GiB `/tmp` tmpfs (OCR, sandbox work dirs, `XDG_CACHE_HOME`); `cap_drop: [ALL]`; `no-new-privileges`. Code and virtualenv are owned by root (not writable by the app); uvicorn runs from the virtualenv, not `uv run`. |
+| `frontend` | `nginx` (uid 101), image `nginxinc/nginx-unprivileged` | Listens on **8080** (no capability needed); `read_only: true` with tmpfs for `/tmp` (pid, temp files) and `/etc/nginx/conf.d` (rendered CSP template); `cap_drop: [ALL]`; `no-new-privileges`. |
+| `db`, `redis`, `clamav` | Their images' defaults (PostgreSQL and ClamAV drop to their own users after initialization) | Unchanged. |
+
+**Upgrading an existing checkout**: files written to `./data` by the former root container, and
+the `hf-cache` volume, are owned by root. On a Linux host, either build with
+`APP_UID=$(id -u) APP_GID=$(id -g)` and `sudo chown -R $(id -u):$(id -g) data`, or chown them to
+10001; recreate the cache volume (`docker volume rm <project>_hf-cache`) or chown it from a root
+container. Docker Desktop (macOS/Windows) bind mounts need nothing. The frontend container port
+changed from 80 to 8080 (`FRONTEND_PORT` on the host is unchanged).
 
 ### Tenant isolation
 
@@ -327,6 +432,7 @@ duration; it does not log user identifiers, bodies or headers.
 
 ### Frontend container (`frontend/nginx.conf`)
 
+The image is `nginxinc/nginx-unprivileged` (non-root, port 8080; see [Containers](#containers)).
 The nginx config is an envsubst template rendered at container start:
 
 - `Content-Security-Policy`: `default-src 'self'; script-src 'self'` (the Vite build has no inline
@@ -408,6 +514,12 @@ or it is forbidden but must be kept for a while (`exceptions`, with a reason and
 6. Run `npm audit --omit=dev` and `uvx pip-audit` before each release.
 7. More than one API worker or replica: `RATE_LIMIT_STORE=redis`, `REDIS_URL` with a password
    (TLS when not on a private network) and `API_INSTANCES` set to the process count.
+8. `UPLOAD_SCAN=clamav` with a clamd whose signatures are updated (freshclam) and whose
+   `StreamMaxLength` exceeds `MAX_UPLOAD_SIZE_MB`; keep `UPLOAD_SCAN_ON_ERROR=auto` (fail closed).
+9. Keep `PARSER_SANDBOX_ENABLED=true`; size `PARSER_SANDBOX_MEMORY_MB` and
+   `PIPELINE_TIMEOUT_SECONDS` for the largest legitimate IFC models. Run the containers as shipped
+   (non-root, read-only, no capabilities) and restrict the backend's egress to the database, the
+   LLM provider, the IdP, Geoportail and clamd.
 
 ## What is planned
 
@@ -419,5 +531,5 @@ or it is forbidden but must be kept for a while (`exceptions`, with a reason and
 | Audit log retention policy and export | ADR 0002 |
 | Per-module enablement so disabled features are unreachable | [ADR 0003](adr/0003-module-registry.md) |
 | Pagination on list endpoints | - |
-| Non-root containers, malware scanning of uploads, sandboxed parsing of untrusted files | - |
 | Clear the licence exceptions: licensed or open emission factors instead of ICE v3 (educational-only terms), PyMuPDF replaced (pypdfium2, pdfplumber) or commercially licensed, `valkey/valkey` or `redis:7.2` instead of `redis:7` | [Licence registry](#third-party-licence-registry-licencesregistryyaml-backendlicence_checkpy) |
+| Parser sandbox as a privilege boundary: separate unprivileged user or seccomp/no-network namespace for the child (today: resource limits only); signature-age check of clamd at startup | [Sandboxed parsing](#sandboxed-parsing-backendpipelinesandboxpy) |

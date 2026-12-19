@@ -22,7 +22,9 @@ ENV VITE_API_URL=${VITE_API_URL} \
 
 RUN npm run build
 
-FROM nginx:alpine
+# Runs as the unprivileged `nginx` user (uid 101) and listens on 8080: no root, no capability
+# needed to bind a port below 1024. Pid and temp files live in /tmp.
+FROM nginxinc/nginx-unprivileged:alpine
 
 # Rendered to /etc/nginx/conf.d/default.conf by envsubst at container start (CSP origins).
 COPY nginx.conf /etc/nginx/templates/default.conf.template
@@ -30,6 +32,8 @@ ENV CSP_API_ORIGIN=http://localhost:8000 \
     CSP_OIDC_ORIGIN=
 COPY --from=build /app/dist /usr/share/nginx/html
 
-EXPOSE 80
+USER 101
+
+EXPOSE 8080
 
 CMD ["nginx", "-g", "daemon off;"]
