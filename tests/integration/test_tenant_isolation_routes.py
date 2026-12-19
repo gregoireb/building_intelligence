@@ -127,6 +127,9 @@ ISOLATION_CASES: dict[tuple[str, str], Case] = {
     ),
     ("DELETE", "/api/v1/admin/role-mappings"): Case("tenant_object", {"params": {"idp_value": f"group-{CANARY}"}}),
     ("GET", "/api/v1/admin/audit-events"): Case("tenant"),
+    ("GET", "/api/v1/admin/audit-events/export"): Case("tenant", {"params": {"format": "jsonl"}}),
+    ("GET", "/api/v1/admin/audit-retention"): Case("tenant"),
+    ("PUT", "/api/v1/admin/audit-retention"): Case("tenant", {"json": {"retention_days": 90}}),
     ("GET", "/api/v1/admin/invitations"): Case("tenant"),
     ("POST", "/api/v1/admin/invitations"): Case(
         "tenant", {"json": {"email": "a-only@example.com", "tenant_role": "member"}}
@@ -437,10 +440,16 @@ def test_tenant_lists_show_only_the_callers_tenant(world: World) -> None:
     assert [p["id"] for p in _ok(client.get("/api/v1/projects", headers=alice))] == [int(world.ids["a_project"])]
     users = _ok(client.get("/api/v1/admin/users", headers=alice))
     assert world.ids["b_member_id"] not in {u["user_id"] for u in users}
-    for path in ("/api/v1/admin/role-mappings", "/api/v1/admin/invitations", "/api/v1/admin/audit-events"):
+    for path in (
+        "/api/v1/admin/role-mappings",
+        "/api/v1/admin/invitations",
+        "/api/v1/admin/audit-events",
+        "/api/v1/admin/audit-events/export",
+    ):
         assert CANARY not in client.get(path, headers=alice).text, path
     # Bob does see his own data: the checks above are not vacuous.
     assert CANARY in client.get("/api/v1/admin/audit-events", headers=world.bob).text
+    assert CANARY in client.get("/api/v1/admin/audit-events/export", headers=world.bob).text
     assert CANARY in client.get("/api/v1/admin/role-mappings", headers=world.bob).text
 
 

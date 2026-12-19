@@ -7,6 +7,7 @@ The runtime role can only INSERT and SELECT; a trigger refuses UPDATE/DELETE for
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -76,3 +77,95 @@ def list_events(
         """,
         params,
     ).fetchall()
+
+
+# --------------------------------------------------------------------------- retention (core/0016)
+
+
+def get_retention_setting(conn: Connection) -> dict[str, Any] | None:
+    """The current tenant's explicit retention row (`retention_days`, `updated_by`, `updated_at`)."""
+    return conn.execute(
+        "SELECT retention_days, updated_by, updated_at FROM tenant_audit_settings"
+    ).fetchone()
+
+
+def set_retention_setting(conn: Connection, retention_days: int | None) -> dict[str, Any] | None:
+    """Set the current tenant's retention; None removes it (back to the deployment default)."""
+    if retention_days is None:
+        conn.execute("DELETE FROM tenant_audit_settings")
+        return None
+    return conn.execute(
+        """
+        INSERT INTO tenant_audit_settings (retention_days) VALUES (%s)
+        ON CONFLICT (tenant_id) DO UPDATE
+            SET retention_days = EXCLUDED.retention_days,
+                updated_by = app_current_user(),
+                updated_at = now()
+        RETURNING retention_days, updated_by, updated_at
+        """,
+        (retention_days,),
+    ).fetchone()
+
+
+def purge_expired(conn: Connection, default_days: int) -> dict[str, Any]:
+    """Delete the current tenant's events older than its retention (`audit_events_purge`).
+
+    The database picks the cutoff (the tenant's setting, else `default_days`, never under 7
+    days) and appends an `audit.purge` event when something was deleted. Returns `deleted`,
+    `retention_days` and `cutoff`.
+    """
+    return conn.execute(
+        "SELECT deleted, retention_days, cutoff FROM audit_events_purge(%s)", (default_days,)
+    ).fetchone()
+
+
+# --------------------------------------------------------------------------- export
+
+
+def export_page(
+    conn: Connection,
+    *,
+    after_id: int,
+    max_id: int,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    actions: list[str] | None = None,
+    outcome: str | None = None,
+    limit: int = 1000,
+) -> list[dict[str, Any]]:
+    """One page of the current tenant's events for an export, oldest first (keyset on `id`).
+
+    `max_id` freezes the export at the events that existed when it started; `since` is
+    inclusive and `until` exclusive.
+    """
+    conditions, params = ["e.id > %s", "e.id <= %s"], [after_id, max_id]
+    if since is not None:
+        conditions.append("e.at >= %s")
+        params.append(since)
+    if until is not None:
+        conditions.append("e.at < %s")
+        params.append(until)
+    if actions:
+        conditions.append("e.action = ANY(%s)")
+        params.append(list(actions))
+    if outcome:
+        conditions.append("e.outcome = %s")
+        params.append(outcome)
+    params.append(max(1, int(limit)))
+    return conn.execute(
+        f"""
+        SELECT e.id, e.at, e.user_id, u.email, e.action, e.resource, e.outcome, e.request_id, e.details
+        FROM audit_events e
+        LEFT JOIN tenant_memberships m ON m.tenant_id = e.tenant_id AND m.user_id = e.user_id
+        LEFT JOIN users u ON u.id = m.user_id
+        WHERE {" AND ".join(conditions)}
+        ORDER BY e.id
+        LIMIT %s
+        """,
+        params,
+    ).fetchall()
+
+
+def max_event_id(conn: Connection) -> int:
+    """The current tenant's newest event id (0 when the log is empty)."""
+    return int(conn.execute("SELECT coalesce(max(id), 0) AS id FROM audit_events").fetchone()["id"])

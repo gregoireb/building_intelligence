@@ -241,6 +241,8 @@ def _request_kwargs(method: str, path: str, w: World) -> dict[str, Any]:
         return {"json": {"email": "matrix@example.com", "tenant_role": "member"}}
     if method == "PUT" and path == "/api/v1/admin/modules/{module_key}":
         return {"json": {"enabled": True}}  # already enabled: a no-op that keeps the world intact
+    if path == "/api/v1/admin/audit-retention" and method == "PUT":
+        return {"json": {"retention_days": 90}}
     if path == "/api/v1/admin/security-policy" and method == "PUT":
         return {"json": {"mfa_required": False}}
     if path == "/api/v1/admin/role-mappings" and method == "DELETE":

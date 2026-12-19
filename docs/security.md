@@ -288,10 +288,31 @@ first admin in [authentication.md](authentication.md#roles-and-permissions).
   Append-only: the runtime role has `INSERT`/`SELECT` only (checked at startup) and a trigger
   refuses `UPDATE`/`DELETE`/`TRUNCATE` for every role. Read with
   `GET /api/v1/admin/audit-events` (`audit.read`: tenant admins, auditors).
+- **Audit retention** (migration `core/0016`): per-tenant retention in days
+  (`AUDIT_RETENTION_DEFAULT_DAYS`, a tenant admin may choose within
+  `AUDIT_RETENTION_MIN_DAYS`..`AUDIT_RETENTION_MAX_DAYS` through
+  `GET`/`PUT /api/v1/admin/audit-retention`, audited). The purge
+  (`AUDIT_PURGE_INTERVAL_SECONDS` in the API under an advisory lock, or
+  `python -m backend.audit_maintenance purge`) calls the `SECURITY DEFINER` function
+  `audit_events_purge`: the database picks the cutoff from the tenant's setting (never under 7
+  days, whatever the caller passes), deletes only the transaction tenant's events and appends an
+  `audit.purge` event with the count. The trigger lets only this function delete; the runtime role
+  still has no `DELETE` privilege, so a compromised API can at worst apply the retention early by
+  lowering it to the minimum, which is itself audited.
+- **Audit export**: `GET /api/v1/admin/audit-events/export?format=csv|jsonl` (`audit.read`), with
+  `since` (inclusive), `until` (exclusive), repeatable `action` and `outcome` filters. Streamed
+  oldest first in short keyset-paged read-only transactions, frozen at the newest event existing
+  when it starts, `Cache-Control: no-store`. Recorded twice as `audit.export`: at the start
+  (filters, `X-Export-Id` header value) and at the end with the row count and the SHA-256 of the
+  exported bytes (or `interrupted`), so a file can be checked against the log. CSV cells starting
+  with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` (spreadsheet formula injection).
 - **Tests**: `tests/unit/test_rbac.py` (matrix snapshot of the ADR table, invariants, sign-off),
   `tests/integration/test_rbac_api.py` (no unguarded route, role x endpoint matrix, membership
   filtering, per-user chat, admin API, audit), `tests/integration/test_rbac_auth_context.py`
-  (IdP mappings, dev roles, disabled members, enforcement modes, CLI bootstrap).
+  (IdP mappings, dev roles, disabled members, enforcement modes, CLI bootstrap),
+  `tests/integration/test_audit_retention.py` (purge scope, 7-day floor, append-only kept, job
+  lock and CLI, retention API bounds and permissions, export filters, hash and CSV injection,
+  tenant isolation).
 
 ### Local accounts
 
@@ -518,6 +539,9 @@ or it is forbidden but must be kept for a while (`exceptions`, with a reason and
 4. TLS in front of both containers; `HSTS_ENABLED=true` (or HSTS at the proxy).
 5. Keep `.env` out of images and version control; rotate LLM keys if exposed.
 6. Run `npm audit --omit=dev` and `uvx pip-audit` before each release.
+7. Choose the audit retention bounds (`AUDIT_RETENTION_DEFAULT_DAYS`, `_MIN_DAYS`, `_MAX_DAYS`)
+   that match your legal obligations, and keep the purge scheduled
+   (`AUDIT_PURGE_INTERVAL_SECONDS`, default daily, or `python -m backend.audit_maintenance purge`).
 7. More than one API worker or replica: `RATE_LIMIT_STORE=redis`, `REDIS_URL` with a password
    (TLS when not on a private network) and `API_INSTANCES` set to the process count.
 8. `UPLOAD_SCAN=clamav` with a clamd whose signatures are updated (freshclam) and whose

@@ -12,11 +12,12 @@ one-time link through the notifier, never through this API.
 from __future__ import annotations
 
 from typing import Annotated, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
+from fastapi.responses import StreamingResponse
 
 from backend.api.authorization import AuthContext, require_permission
 from backend.api.dependencies import RequestConnection
@@ -24,6 +25,8 @@ from backend.api.pagination import PageRequest, page_params
 from backend.api.schemas.auth import Invitation, InvitationCreate, SecurityPolicy, SecurityPolicyUpdate
 from backend.api.schemas.access import (
     AuditEvent,
+    AuditRetention,
+    AuditRetentionUpdate,
     ProjectRoleEntry,
     RoleMapping,
     RoleMappingResponse,
@@ -32,12 +35,12 @@ from backend.api.schemas.access import (
     TenantSettings,
     TenantSettingsUpdate,
 )
-from backend.core import local_auth
+from backend.core import audit_retention, local_auth
 from backend.core.config import settings
 from backend.core.notifier import get_notifier
 from backend.core.rbac import TenantRole
 from backend.db import local_accounts
-from backend.db.audit import list_events, record_event
+from backend.db.audit import list_events, record_event, set_retention_setting
 from backend.db.database import iso_timestamp, json_value
 from backend.db.memberships import (
     LastTenantAdminError,
@@ -306,6 +309,106 @@ def get_audit_events(
         )
         for row in rows
     ]
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    """Naive datetimes are read as UTC."""
+    return value.replace(tzinfo=timezone.utc) if value is not None and value.tzinfo is None else value
+
+
+EXPORT_MEDIA_TYPES = {"csv": "text/csv; charset=utf-8", "jsonl": "application/x-ndjson"}
+
+
+@router.get(
+    "/audit-events/export",
+    response_class=StreamingResponse,
+    responses={200: {"content": {"text/csv": {}, "application/x-ndjson": {}}}},
+)
+def export_audit_events(
+    conn: RequestConnection,
+    auth: AuditRead,
+    format: Annotated[str, Query(pattern="^(csv|jsonl)$", description="csv or jsonl (JSON Lines).")] = "csv",  # noqa: A002
+    since: Annotated[datetime | None, Query(description="Inclusive lower bound on `at` (ISO-8601).")] = None,
+    until: Annotated[datetime | None, Query(description="Exclusive upper bound on `at` (ISO-8601).")] = None,
+    action: Annotated[list[str] | None, Query(description="Event types to keep, e.g. files.delete (repeatable).")] = None,
+    outcome: Annotated[str | None, Query(pattern="^(allowed|denied)$")] = None,
+) -> StreamingResponse:
+    """Stream the tenant's audit log, oldest first, as CSV or JSON Lines (tenant admins, auditors).
+
+    The export covers the events that existed when it started. It is audited twice: an
+    `audit.export` event when it starts (filters, `X-Export-Id`) and one when it ends with the
+    row count and the SHA-256 of the exported bytes, to verify a file against the log later.
+    CSV cells starting with a formula character are prefixed with `'`.
+    """
+    since, until = (_utc(value) for value in (since, until))
+    if since and until and since >= until:
+        raise HTTPException(status_code=422, detail="since must be before until.")
+    actions = tuple(dict.fromkeys(a for a in (action or []) if a))
+    if len(actions) > 50 or any(len(a) > 100 for a in actions):
+        raise HTTPException(status_code=422, detail="At most 50 action filters of up to 100 characters.")
+    filters = audit_retention.ExportFilters(since=since, until=until, actions=actions, outcome=outcome)
+    export_id = str(uuid4())
+    max_id = audit_retention.start_export(conn, auth.tenant, format, filters, export_id)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    filename = f"audit-{auth.tenant.slug}-{stamp}.{format}"
+    return StreamingResponse(
+        audit_retention.export_stream(auth.tenant, format, filters, export_id, max_id),
+        media_type=EXPORT_MEDIA_TYPES[format],
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Export-Id": export_id,
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+def _to_retention(policy: audit_retention.RetentionPolicy) -> AuditRetention:
+    return AuditRetention(
+        retention_days=policy.retention_days,
+        is_default=policy.is_default,
+        default_days=settings.AUDIT_RETENTION_DEFAULT_DAYS,
+        min_days=settings.AUDIT_RETENTION_MIN_DAYS,
+        max_days=settings.AUDIT_RETENTION_MAX_DAYS,
+        updated_by=str(policy.updated_by) if policy.updated_by else None,
+        updated_at=iso_timestamp(policy.updated_at) or None,
+    )
+
+
+@router.get("/audit-retention", response_model=AuditRetention)
+def get_audit_retention(conn: RequestConnection, auth: AuditRead) -> AuditRetention:
+    """The tenant's audit log retention and the bounds an admin may choose from."""
+    with tenant_tx(conn, auth.tenant, read_only=True):
+        return _to_retention(audit_retention.current_policy(conn))
+
+
+@router.put("/audit-retention", response_model=AuditRetention)
+def put_audit_retention(
+    payload: AuditRetentionUpdate, conn: RequestConnection, auth: ManageSettings
+) -> AuditRetention:
+    """Set the tenant's audit retention in days (null: deployment default). Audited.
+
+    Takes effect at the next purge run (AUDIT_PURGE_INTERVAL_SECONDS or the CLI).
+    """
+    try:
+        days = None if payload.retention_days is None else audit_retention.validate_retention_days(payload.retention_days)
+    except audit_retention.RetentionOutOfBoundsError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    with tenant_tx(conn, auth.tenant):
+        before = audit_retention.current_policy(conn)
+        set_retention_setting(conn, days)
+        after = audit_retention.current_policy(conn)
+        record_event(
+            conn,
+            "tenant.manage_settings",
+            f"tenant:{auth.tenant.slug}",
+            details={
+                "change": "audit_retention",
+                "before": before.retention_days,
+                "after": after.retention_days,
+                "is_default": after.is_default,
+            },
+        )
+    return _to_retention(after)
 
 
 # --------------------------------------------------------------------------- invitations (local accounts)

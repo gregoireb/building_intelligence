@@ -16,12 +16,11 @@ The runtime role is enough: the credential tables are reached through `local_aut
 
 from __future__ import annotations
 
-import asyncio
 import logging
-import random
 from uuid import UUID
 
 from backend.core.config import settings
+from backend.core.periodic import run_periodically
 from backend.core.request_context import current_client
 from backend.db import auth_sessions
 from backend.db.auth_sessions import PurgeCounts
@@ -90,10 +89,4 @@ def purge(
 
 async def run_periodic_purge(interval_seconds: int) -> None:
     """Purge every `interval_seconds` (first run after a random delay that spreads replicas)."""
-    await asyncio.sleep(random.uniform(1, min(interval_seconds, 300)))  # noqa: S311 - not security
-    while True:
-        try:
-            await asyncio.to_thread(purge)
-        except Exception:  # noqa: BLE001 - keep the loop alive; the next run retries
-            logger.exception("Auth purge failed.")
-        await asyncio.sleep(interval_seconds)
+    await run_periodically(purge, interval_seconds, "Auth purge")

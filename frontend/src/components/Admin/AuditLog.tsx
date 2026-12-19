@@ -4,6 +4,7 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { useCan } from '../../hooks/useAccess'
 import { getAuditEvents, getErrorMessage, getTenantUsers } from '../../services/api'
 import type { AuditEventQuery } from '../../types'
+import { AuditExportRetention } from './AuditExportRetention'
 import { TENANT_USERS_QUERY_KEY } from './TenantUsers'
 
 type Filters = Pick<AuditEventQuery, 'action' | 'user_id' | 'outcome'>
@@ -35,6 +36,8 @@ export function AuditLog(): JSX.Element {
         </h3>
         <p className="text-sm text-slate-600">Writes, exports and refused requests in this tenant, newest first.</p>
       </div>
+
+      <AuditExportRetention action={filters.action} outcome={filters.outcome} />
 
       <form
         aria-label="Filter audit events"

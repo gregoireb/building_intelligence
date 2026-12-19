@@ -13,7 +13,9 @@ from backend.api.dependencies import get_current_user
 from backend.api.middleware import ScopedCORSMiddleware, SecurityMiddleware
 from backend.api.modules import require_module
 from backend.api.routes import admin_sessions_router, auth_router, sessions_router
+from backend.core import audit_retention
 from backend.core.auth_housekeeping import run_periodic_purge
+from backend.core.periodic import run_periodically
 from backend.core.config import settings
 from backend.core.local_tokens import get_keyring
 from backend.core.mfa import get_mfa_keyring
@@ -38,16 +40,22 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     prepare_database()
     check_store_at_startup()  # logs only: an unreachable Redis never stops the API
     await log_scanner_status()  # logs only: uploads apply UPLOAD_SCAN_ON_ERROR while it is down
-    purge_task = None
+    tasks: list[asyncio.Task[None]] = []
     if settings.local_auth_enabled and settings.AUTH_PURGE_INTERVAL_SECONDS > 0:
-        purge_task = asyncio.create_task(run_periodic_purge(settings.AUTH_PURGE_INTERVAL_SECONDS))
+        tasks.append(asyncio.create_task(run_periodic_purge(settings.AUTH_PURGE_INTERVAL_SECONDS)))
+    if settings.AUDIT_PURGE_INTERVAL_SECONDS > 0:
+        tasks.append(
+            asyncio.create_task(
+                run_periodically(audit_retention.purge, settings.AUDIT_PURGE_INTERVAL_SECONDS, "Audit purge")
+            )
+        )
     try:
         yield
     finally:
-        if purge_task is not None:
-            purge_task.cancel()
+        for task in tasks:
+            task.cancel()
             with suppress(asyncio.CancelledError):
-                await purge_task
+                await task
 
 
 _docs_enabled = settings.api_docs_enabled
