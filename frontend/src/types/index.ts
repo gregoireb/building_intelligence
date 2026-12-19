@@ -293,6 +293,16 @@ export interface UserSession {
   current: boolean
 }
 
+/** Tenant security policy of local accounts (`/api/v1/admin/security-policy`). */
+export interface SecurityPolicy {
+  mfa_required: boolean
+  updated_by?: string | null
+  updated_at?: string | null
+}
+
+/** An open session of a tenant member, as an admin sees it (no `current` flag). */
+export type MemberSession = Omit<UserSession, 'current'> & { current?: boolean }
+
 // --------------------------------------------------------------------------- local accounts (docs/authentication.md)
 
 export interface AuthConfig {

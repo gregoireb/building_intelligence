@@ -530,6 +530,16 @@ Sessions opened by accepting an invitation, by a refresh, or re-issued after an 
 nothing. The comparison runs in `local_auth_session_client_seen` (core/0017, SECURITY DEFINER:
 the runtime role still cannot read the session table); a database error there skips the notice.
 
+### Admin UI (local accounts)
+
+Builds with password sign-in (`VITE_AUTH_MODE=local` or `both`) show an **Administration →
+Security** section to users with `tenant.manage_users`
+(`frontend/src/components/Admin/LocalAccountSecurity.tsx`, calls in `services/api.ts`): the tenant
+MFA requirement (`PUT /admin/security-policy`), a member's second-factor reset after confirmation
+(`DELETE /admin/users/{id}/mfa`, not offered for one's own account; the `409` for members of other
+tenants is shown as is) and a member's open sessions with sign-out per session or everywhere
+(`GET /admin/users/{id}/sessions`, `POST .../sessions/revoke`).
+
 ### SPA sign-in (local accounts)
 
 Ticket #208. Build with `VITE_AUTH_ENABLED=true` and `VITE_AUTH_MODE=local` (or `both` next to
@@ -699,8 +709,6 @@ restart has the same effect): set one even locally if you keep enrolled accounts
   another method of the challenge (`methods`) and another `amr` value (`hwk`/`swk`).
 - No "remember this device" and no step-up authentication for sensitive actions (the `amr` claim
   is there to build on).
-- The admin UI does not expose the MFA reset, the tenant MFA policy or a member's sessions yet
-  (API and CLI only).
 - No self-service sign-up (invitations only).
 - No admin endpoint to disable a user account globally (`users.status`); tenant admins disable the
   membership instead (immediate effect) and can revoke the user's sessions.

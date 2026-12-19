@@ -17,6 +17,7 @@ import type {
   MfaEnrollment,
   MfaStatus,
   MeAccess,
+  MemberSession,
   ModuleInfo,
   PipelineStatus,
   ProjectCreate,
@@ -26,6 +27,7 @@ import type {
   ProjectRole,
   RoleMapping,
   RoleMappingResponse,
+  SecurityPolicy,
   TenantMember,
   TenantMemberUpdate,
   TenantOption,
@@ -422,6 +424,37 @@ export async function revokeMySession(sessionId: string): Promise<void> {
 /** Ends every session except this one; returns how many were revoked. */
 export async function revokeOtherSessions(): Promise<number> {
   const { data } = await api.post<{ revoked: number }>('/api/v1/auth/sessions/revoke-others')
+  return data.revoked
+}
+
+// --------------------------------------------------------------------------- local-account administration
+
+export async function getSecurityPolicy(): Promise<SecurityPolicy> {
+  const { data } = await api.get<SecurityPolicy>('/api/v1/admin/security-policy')
+  return data
+}
+
+export async function setSecurityPolicy(mfaRequired: boolean): Promise<SecurityPolicy> {
+  const { data } = await api.put<SecurityPolicy>('/api/v1/admin/security-policy', { mfa_required: mfaRequired })
+  return data
+}
+
+/** Removes a member's second factor and ends their sessions (lost device). */
+export async function resetMemberMfa(userId: string): Promise<void> {
+  await api.delete(`/api/v1/admin/users/${encodeURIComponent(userId)}/mfa`)
+}
+
+export async function getMemberSessions(userId: string): Promise<MemberSession[]> {
+  const { data } = await api.get<MemberSession[]>(`/api/v1/admin/users/${encodeURIComponent(userId)}/sessions`)
+  return data
+}
+
+/** Ends one session of a member (`sessionId`) or all of them; returns how many were revoked. */
+export async function revokeMemberSessions(userId: string, sessionId?: string): Promise<number> {
+  const { data } = await api.post<{ revoked: number }>(
+    `/api/v1/admin/users/${encodeURIComponent(userId)}/sessions/revoke`,
+    sessionId ? { session_id: sessionId } : {},
+  )
   return data.revoked
 }
 

@@ -25,3 +25,15 @@ export function describeClient(userAgent: string | null | undefined): string {
   if (browser && system) return `${browser} on ${system}`
   return browser ?? system ?? userAgent
 }
+
+export const SECURITY_POLICY_QUERY_KEY = ['security-policy'] as const
+
+export function memberSessionsQueryKey(userId: string): readonly string[] {
+  return ['member-sessions', userId]
+}
+
+/** A date for session lists (the raw value when it does not parse). */
+export function formatSessionDate(value: string): string {
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
+}
