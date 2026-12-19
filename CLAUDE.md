@@ -90,6 +90,12 @@ GET    /api/v1/projects/{id}/chat/{message_id}/provenance
 DELETE /api/v1/projects/{id}/chat
 
 GET    /api/v1/projects/{id}/carbon
+
+POST   /api/v1/auth/login/webauthn
+GET    /api/v1/auth/mfa/passkeys
+POST   /api/v1/auth/mfa/passkeys/register/options
+POST   /api/v1/auth/mfa/passkeys
+DELETE /api/v1/auth/mfa/passkeys/{passkey_id}
 GET    /health
 ```
 

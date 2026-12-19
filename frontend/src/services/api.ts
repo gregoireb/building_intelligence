@@ -16,6 +16,9 @@ import type {
   MfaConfirmation,
   MfaEnrollment,
   MfaStatus,
+  Passkey,
+  PasskeyRegistrationOptions,
+  PublicKeyCredentialJSON,
   MeAccess,
   MemberSession,
   ModuleInfo,
@@ -482,6 +485,15 @@ export async function postLoginMfa(mfaToken: string, code: string): Promise<Toke
   return data
 }
 
+export async function postLoginWebauthn(mfaToken: string, credential: PublicKeyCredentialJSON): Promise<TokenResponse> {
+  const { data } = await api.post<TokenResponse>(
+    `${AUTH_BASE}/login/webauthn`,
+    { mfa_token: mfaToken, credential },
+    PRE_LOGIN,
+  )
+  return data
+}
+
 export async function postRefresh(): Promise<TokenResponse> {
   const { data } = await api.post<TokenResponse>(`${AUTH_BASE}/refresh`, undefined, PRE_LOGIN)
   return data
@@ -539,6 +551,37 @@ export async function postMfaConfirm(code: string): Promise<MfaConfirmation> {
 export async function postMfaDisable(password: string, code: string): Promise<TokenResponse> {
   const { data } = await api.post<TokenResponse>(`${AUTH_BASE}/mfa/disable`, { password, code }, SIGNED_IN)
   return data
+}
+
+export async function getPasskeys(): Promise<Passkey[]> {
+  const { data } = await api.get<Passkey[]>(`${AUTH_BASE}/mfa/passkeys`, { skipTenant: true })
+  return data
+}
+
+export async function postPasskeyOptions(password: string): Promise<PasskeyRegistrationOptions> {
+  const { data } = await api.post<PasskeyRegistrationOptions>(
+    `${AUTH_BASE}/mfa/passkeys/register/options`,
+    { password },
+    SIGNED_IN,
+  )
+  return data
+}
+
+export async function postPasskey(
+  registrationToken: string,
+  credential: PublicKeyCredentialJSON,
+  name: string,
+): Promise<Passkey> {
+  const { data } = await api.post<Passkey>(
+    `${AUTH_BASE}/mfa/passkeys`,
+    { registration_token: registrationToken, credential, name },
+    SIGNED_IN,
+  )
+  return data
+}
+
+export async function deletePasskey(passkeyId: string, password: string): Promise<void> {
+  await api.delete(`${AUTH_BASE}/mfa/passkeys/${encodeURIComponent(passkeyId)}`, { ...SIGNED_IN, data: { password } })
 }
 
 export async function postRecoveryCodes(code: string): Promise<string[]> {

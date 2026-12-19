@@ -6,7 +6,8 @@ import { MfaCodeForm } from '../components/auth/MfaCodeForm'
 import { getErrorMessage } from '../services/api'
 import { localSignInEnabled, loginWithOidc, oidcSignInEnabled } from '../services/auth'
 import { afterSignInPath } from '../services/authNavigation'
-import { completeMfaSignIn, signInWithPassword } from '../services/localAuth'
+import { passkeyErrorMessage } from '../services/webauthn'
+import { canUsePasskey, completeMfaSignIn, completePasskeySignIn, signInWithPassword } from '../services/localAuth'
 import type { MfaChallenge } from '../types'
 
 /** Sign-in page: email + password, then the second factor when the account has MFA. */
@@ -39,9 +40,36 @@ export function Login(): JSX.Element {
     }
   }
 
+  async function signInWithPasskey(current: MfaChallenge): Promise<void> {
+    setBusy(true)
+    setError(null)
+    try {
+      await completePasskeySignIn(current)
+      navigate(afterSignInPath(returnTo), { replace: true })
+    } catch (err) {
+      setError(passkeyErrorMessage(err, 'The passkey was not accepted. Use your authenticator app or sign in again.'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   if (challenge) {
     return (
       <AuthCard title="Two-factor authentication" subtitle={email.trim()}>
+        {canUsePasskey(challenge) && (
+          <div className="mb-4 space-y-2 border-b border-slate-100 pb-4">
+            <button
+              type="button"
+              className={primaryButtonClass}
+              disabled={busy}
+              onClick={() => void signInWithPasskey(challenge)}
+            >
+              {busy ? 'Waiting for the passkey…' : 'Use a passkey'}
+            </button>
+            <FormError message={error} />
+            <p className="text-xs text-slate-500">Or enter a code from your authenticator app:</p>
+          </div>
+        )}
         <MfaCodeForm
           onSubmit={async (code) => {
             await completeMfaSignIn(challenge.mfa_token, code)

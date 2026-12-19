@@ -633,8 +633,8 @@ should refetch on an unknown `kid`.
 
 Ticket #209. TOTP (RFC 6238: HMAC-SHA1, 6 digits, 30-second steps, the settings every
 authenticator app supports; codes computed with `pyotp`, `backend/core/mfa.py`) with recovery
-codes. OIDC users are out of scope: their identity provider enforces MFA. **WebAuthn / passkeys
-are a follow-up.**
+codes, and [passkeys](#passkeys-webauthn) (WebAuthn) as an additional, phishing-resistant
+second factor. OIDC users are out of scope: their identity provider enforces MFA.
 
 ### Design
 
@@ -661,7 +661,7 @@ users).
 | Method and path | Body | Success | Errors |
 |---|---|---|---|
 | `POST /api/v1/auth/login/mfa` | `{"mfa_token", "code", "token_delivery"?}` | `200` token response + cookie | `401 Invalid verification code.` (wrong, replayed or used code; unknown, expired or spent challenge; locked account: restart at `/login`), `429` |
-| `GET /api/v1/auth/mfa` | — | `200 {"enabled", "pending", "recovery_codes_remaining", "session_verified", "required_by_tenants"}` | `401` |
+| `GET /api/v1/auth/mfa` | — | `200 {"enabled", "pending", "recovery_codes_remaining", "session_verified", "required_by_tenants", "passkeys"}` | `401` |
 | `POST /api/v1/auth/mfa/enroll` | `{"password"}` | `200 {"secret", "otpauth_uri"}` (once) | `400` wrong password, `409` already enabled, `429` |
 | `POST /api/v1/auth/mfa/enroll/confirm` | `{"code", "token_delivery"?}` | `200` token response + `"recovery_codes": [...]` (once), cookie; other sessions ended | `400` invalid code, `409` nothing pending |
 | `POST /api/v1/auth/mfa/disable` | `{"password", "code", "token_delivery"?}` | `200` token response (password-only session), other sessions ended | `400` wrong password or code, `409` not enabled |
@@ -670,7 +670,8 @@ users).
 | `GET /api/v1/admin/security-policy` | — | `200 {"mfa_required", "updated_by", "updated_at"}` | `403` |
 | `PUT /api/v1/admin/security-policy` | `{"mfa_required"}` | `200` policy (audited `tenant.security_policy`) | `403` |
 
-`GET /api/v1/auth/config` adds `"mfa_methods": ["totp", "recovery_code"]`. Audit (no secret, code
+`GET /api/v1/auth/config` adds `"mfa_methods": ["totp", "recovery_code", "webauthn"]` (no
+`webauthn` when `LOCAL_AUTH_WEBAUTHN_ENABLED=false`). Audit (no secret, code
 or challenge token ever): `auth.mfa_challenge`, `auth.mfa_verify` (denied, `reason` = `invalid`,
 `replayed`, `challenge`, `locked`, ...), `auth.login` (with `amr`), `auth.mfa_enroll` (`started`,
 `confirmed`, denied), `auth.mfa_disable`, `auth.mfa_recovery_codes`, `auth.mfa_reset` (CLI),
@@ -691,6 +692,35 @@ users sign in. Losing every key makes enrolled authenticators unusable (recovery
 then disable and re-enrol, or reset). In dev/test without a key, an ephemeral one is used (a
 restart has the same effect): set one even locally if you keep enrolled accounts.
 
+### Passkeys (WebAuthn)
+
+Passkeys (platform authenticators, synced passkeys, security keys) are an **additional** second
+factor of local accounts with TOTP enabled: the authenticator app and the recovery codes stay the
+base factor and the recovery path. Ceremonies use [py_webauthn](https://github.com/duo-labs/py_webauthn)
+(`backend/core/passkeys.py`); the SPA calls `navigator.credentials` (`frontend/src/services/webauthn.ts`,
+Account security → Passkeys, and a "Use a passkey" button at the second login step).
+
+| Concern | Choice |
+|---------|--------|
+| Relying party | `LOCAL_AUTH_WEBAUTHN_RP_ID` (default: host of `LOCAL_AUTH_LINK_BASE_URL`) and `LOCAL_AUTH_WEBAUTHN_ORIGINS` (default: origin of `LOCAL_AUTH_LINK_BASE_URL`). The origin is checked in every ceremony, so an assertion made on a look-alike domain is refused (phishing resistance). Changing the RP ID orphans every registered passkey |
+| Registration | `POST /mfa/passkeys/register/options` needs the current password and TOTP enabled (`409` otherwise); it returns creation options (attestation `none`, resident key and user verification preferred, the user's credentials excluded) and a `registration_token`: the random challenge, sealed with the MFA encryption key with the user id as associated data and expiring after `LOCAL_AUTH_WEBAUTHN_TIMEOUT_SECONDS` (no server state). `POST /mfa/passkeys` verifies the attestation (challenge, origin, RP ID hash, user presence) and stores the credential |
+| Storage | `local_webauthn_credentials` (core/0017, no privilege for the runtime role, `local_auth_webauthn_*` functions): credential id, COSE public key, signature counter, transports, name, backed-up flag. No secret is stored. The WebAuthn user handle is the user id (no email) |
+| Login | When the account has passkeys, the `/login` challenge has `"methods": [..., "webauthn"]` and `webauthn_options` (request options listing the user's credentials). The assertion challenge is `SHA-256("bi-webauthn-login\0" + mfa_token)`: bound to the single-use, expiring, attempt-limited MFA challenge, so no extra state. `POST /login/webauthn` checks the signature, origin, RP ID and counter, with the same attempt, rate and lockout rules as `/login/mfa` and the same generic `401` |
+| Counters | A signature counter that does not increase (when the authenticator keeps one) is refused (`replayed`): a cloned authenticator is suspected |
+| Session methods | `["pwd", "hwk", "mfa"]` for a device-bound credential, `["pwd", "swk", "mfa"]` for a backed-up (synced) passkey (RFC 8176) |
+| Removal | `DELETE /mfa/passkeys/{id}` with the current password. Disabling MFA and the admin MFA reset (API and CLI) remove every passkey too |
+
+| Method and path | Body | Success | Errors |
+|---|---|---|---|
+| `POST /api/v1/auth/login/webauthn` | `{"mfa_token", "credential", "token_delivery"?}` (assertion as JSON, base64url) | `200` token response + cookie | `401 Invalid verification code.`, `429` |
+| `GET /api/v1/auth/mfa/passkeys` | — | `200 [{"id", "name", "backed_up", "transports", "created_at", "last_used_at"}]` | `401` |
+| `POST /api/v1/auth/mfa/passkeys/register/options` | `{"password"}` | `200 {"options", "registration_token"}` | `400` wrong password, `409` TOTP not enabled or passkeys disabled, `429` |
+| `POST /api/v1/auth/mfa/passkeys` | `{"registration_token", "credential", "name"?}` | `201` passkey | `400` invalid attestation or expired registration, `409` already registered |
+| `DELETE /api/v1/auth/mfa/passkeys/{id}` | `{"password"}` | `204` | `400` wrong password, `404` unknown |
+
+Audit: `auth.passkey_register` (and denied), `auth.passkey_delete`; passkey sign-ins appear as
+`auth.login` with their `amr` and failures as denied `auth.mfa_verify`.
+
 ### MFA settings
 
 | Variable | Default | Purpose |
@@ -702,11 +732,15 @@ restart has the same effect): set one even locally if you keep enrolled accounts
 | `LOCAL_AUTH_MFA_CHALLENGE_MAX_ATTEMPTS` | `5` | Codes accepted per challenge |
 | `LOCAL_AUTH_MFA_TOTP_VALID_WINDOW` | `1` | Accepted drift, in 30-second steps on each side |
 | `LOCAL_AUTH_MFA_RECOVERY_CODE_COUNT` | `10` | Recovery codes per set |
+| `LOCAL_AUTH_WEBAUTHN_ENABLED` | `true` | Passkeys as an additional second factor |
+| `LOCAL_AUTH_WEBAUTHN_RP_ID` | host of `LOCAL_AUTH_LINK_BASE_URL` | WebAuthn relying party ID (registrable domain) |
+| `LOCAL_AUTH_WEBAUTHN_ORIGINS` | origin of `LOCAL_AUTH_LINK_BASE_URL` | Allowed SPA origins, comma-separated |
+| `LOCAL_AUTH_WEBAUTHN_TIMEOUT_SECONDS` | `300` | Ceremony timeout and lifetime of a registration token |
 
 ### Limitations and follow-ups
 
-- **WebAuthn / passkeys** are not implemented (phishing-resistant second factor): add them as
-  another method of the challenge (`methods`) and another `amr` value (`hwk`/`swk`).
+- Passkeys are an additional factor only: no passkey-only MFA (without TOTP) and no username-less
+  (discoverable credential) sign-in; attestation is not verified against vendor metadata.
 - No "remember this device" and no step-up authentication for sensitive actions (the `amr` claim
   is there to build on).
 - No self-service sign-up (invitations only).

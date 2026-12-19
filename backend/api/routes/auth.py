@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -46,6 +46,12 @@ from backend.api.schemas.auth import (
     MfaEnrollResponse,
     MfaStatus,
     MfaVerifyRequest,
+    Passkey,
+    PasskeyDelete,
+    PasskeyLoginRequest,
+    PasskeyRegistrationFinish,
+    PasskeyRegistrationOptions,
+    PasskeyRegistrationStart,
     RecoveryCodesResponse,
     PasswordChangeRequest,
     PasswordReset,
@@ -59,6 +65,7 @@ from backend.core.config import settings
 from backend.core.notifier import get_notifier
 from backend.core.passwords import PasswordPolicyError
 from backend.core.rate_limit import get_limiter
+from backend.db.database import iso_timestamp
 from backend.db.local_accounts import normalize_email
 
 logger = logging.getLogger(__name__)
@@ -175,7 +182,12 @@ def token_response(response: Response, session: local_auth.Session, delivery: Li
 
 
 def challenge_response(challenge: local_auth.MfaChallenge) -> MfaChallengeResponse:
-    return MfaChallengeResponse(mfa_token=challenge.mfa_token, expires_in=challenge.expires_in, methods=challenge.methods)
+    return MfaChallengeResponse(
+        mfa_token=challenge.mfa_token,
+        expires_in=challenge.expires_in,
+        methods=challenge.methods,
+        webauthn_options=challenge.webauthn_options,
+    )
 
 
 def _send_sign_in_notice(background: BackgroundTasks, session: local_auth.Session) -> None:
@@ -219,7 +231,11 @@ def get_auth_config(_: Anonymous) -> AuthConfig:
         oidc_enabled=settings.oidc_enabled,
         local_auth_enabled=settings.local_auth_enabled,
         refresh_token_delivery=delivery,
-        mfa_methods=list(local_auth.MFA_METHODS) if settings.local_auth_enabled else [],
+        mfa_methods=(
+            [*local_auth.MFA_METHODS, *([local_auth.PASSKEY_METHOD] if local_auth.passkeys_enabled() else [])]
+            if settings.local_auth_enabled
+            else []
+        ),
     )
 
 
@@ -284,6 +300,36 @@ def login_mfa(
             payload.mfa_token,
             payload.code,
             # Per account, whatever the challenge or client: bounds guessing across challenges.
+            before_check=lambda user_id: enforce_limit(
+                "mfa_verify", settings.RATE_LIMIT_LOGIN_PER_MINUTE, str(user_id)
+            ),
+        )
+    except local_auth.SecondFactorError as exc:
+        raise _second_factor_failure(conn, exc, "auth.mfa_verify", ip) from exc
+    _login_audit(conn, session, ip)
+    _send_sign_in_notice(background, session)
+    return token_response(response, session, payload.token_delivery)
+
+
+@router.post("/login/webauthn", response_model=TokenResponse, dependencies=GUARDS)
+def login_webauthn(
+    payload: PasskeyLoginRequest,
+    request: Request,
+    response: Response,
+    background: BackgroundTasks,
+    conn: RequestConnection,
+    _: Anonymous,
+) -> TokenResponse:
+    """Second login step with a passkey: the challenge token + the assertion of
+    `navigator.credentials.get(webauthn_options)` → access token. Same failures, attempt limits
+    and lockout as `/login/mfa` (`401 Invalid verification code.`)."""
+    _check_delivery(payload.token_delivery)
+    ip = _limit_ip(request)
+    try:
+        session = local_auth.verify_passkey_login(
+            conn,
+            payload.mfa_token,
+            payload.credential,
             before_check=lambda user_id: enforce_limit(
                 "mfa_verify", settings.RATE_LIMIT_LOGIN_PER_MINUTE, str(user_id)
             ),
@@ -535,3 +581,84 @@ def regenerate_recovery_codes(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     local_auth.audit_for_user(conn, user_id, "auth.mfa_recovery_codes", details={"ip": ip})
     return RecoveryCodesResponse(recovery_codes=codes)
+
+
+# --------------------------------------------------------------------------- passkeys (signed in)
+
+
+def _to_passkey(row: dict[str, Any]) -> Passkey:
+    return Passkey(
+        id=str(row["id"]),
+        name=row["name"],
+        backed_up=bool(row["backed_up"]),
+        transports=list(row["transports"] or []),
+        created_at=iso_timestamp(row["created_at"]),
+        last_used_at=iso_timestamp(row["last_used_at"]) or None,
+    )
+
+
+@router.get("/mfa/passkeys", response_model=list[Passkey], dependencies=[Depends(require_local_auth)])
+def list_passkeys(conn: RequestConnection, user: LocalUserDep) -> list[Passkey]:
+    """Passkeys of the signed-in local account (no key material)."""
+    return [_to_passkey(row) for row in local_auth.list_passkeys(conn, UUID(user.sub))]
+
+
+@router.post("/mfa/passkeys/register/options", response_model=PasskeyRegistrationOptions, dependencies=GUARDS)
+def passkey_registration_options(
+    payload: PasskeyRegistrationStart, request: Request, conn: RequestConnection, user: LocalUserDep
+) -> PasskeyRegistrationOptions:
+    """Start a passkey registration (current password required; TOTP must be enabled, `409`
+    otherwise): options for `navigator.credentials.create()` and a token to send back."""
+    ip = _limit_mfa_change(request, user)
+    user_id = UUID(user.sub)
+    try:
+        options, token = local_auth.begin_passkey_registration(conn, user_id, payload.password)
+    except local_auth.MfaStateError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except local_auth.LocalAccountError as exc:
+        local_auth.audit_for_user(conn, user_id, "auth.passkey_register", outcome="denied", details={"reason": "password", "ip": ip})
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return PasskeyRegistrationOptions(options=options, registration_token=token)
+
+
+@router.post("/mfa/passkeys", response_model=Passkey, status_code=status.HTTP_201_CREATED, dependencies=GUARDS)
+def register_passkey(
+    payload: PasskeyRegistrationFinish, request: Request, conn: RequestConnection, user: LocalUserDep
+) -> Passkey:
+    """Finish a passkey registration with the attestation of `navigator.credentials.create()`."""
+    ip = _limit_mfa_change(request, user)
+    user_id = UUID(user.sub)
+    try:
+        row = local_auth.finish_passkey_registration(
+            conn, user_id, payload.registration_token, payload.credential, payload.name
+        )
+    except local_auth.MfaStateError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except local_auth.LocalAccountError as exc:
+        local_auth.audit_for_user(
+            conn, user_id, "auth.passkey_register", outcome="denied", details={"reason": "attestation", "ip": ip}
+        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    local_auth.audit_for_user(conn, user_id, "auth.passkey_register", details={"ip": ip, "passkey_id": str(row["id"])})
+    return _to_passkey(row)
+
+
+@router.delete("/mfa/passkeys/{passkey_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=GUARDS)
+def delete_passkey(
+    passkey_id: str, payload: PasskeyDelete, request: Request, conn: RequestConnection, user: LocalUserDep
+) -> None:
+    """Remove one passkey (current password required). `404` when unknown or someone else's."""
+    ip = _limit_mfa_change(request, user)
+    user_id = UUID(user.sub)
+    try:
+        parsed = UUID(passkey_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Passkey not found.") from exc
+    try:
+        removed = local_auth.delete_passkey(conn, user_id, parsed, payload.password)
+    except local_auth.LocalAccountError as exc:
+        local_auth.audit_for_user(conn, user_id, "auth.passkey_delete", outcome="denied", details={"reason": "password", "ip": ip})
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    if not removed:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Passkey not found.")
+    local_auth.audit_for_user(conn, user_id, "auth.passkey_delete", details={"ip": ip, "passkey_id": str(parsed)})

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -27,7 +27,7 @@ class AuthConfig(BaseModel):
     oidc_enabled: bool
     local_auth_enabled: bool
     refresh_token_delivery: list[Literal["cookie", "body"]]
-    mfa_methods: list[Literal["totp", "recovery_code"]] = Field(
+    mfa_methods: list[Literal["totp", "recovery_code", "webauthn"]] = Field(
         default_factory=list, description="Second factors local accounts can use (empty when local accounts are off)."
     )
 
@@ -70,12 +70,16 @@ class TokenResponse(BaseModel):
 
 
 class MfaChallengeResponse(BaseModel):
-    """Password accepted; send a TOTP or recovery code to `/login/mfa` with `mfa_token`."""
+    """Password accepted; send a TOTP or recovery code to `/login/mfa` with `mfa_token`, or a
+    passkey assertion to `/login/webauthn` when `methods` has `webauthn`."""
 
     mfa_required: Literal[True] = True
     mfa_token: str = Field(description="Short-lived, single-use; not an access token.")
     expires_in: int
-    methods: list[Literal["totp", "recovery_code"]]
+    methods: list[Literal["totp", "recovery_code", "webauthn"]]
+    webauthn_options: dict[str, Any] | None = Field(
+        default=None, description="PublicKeyCredentialRequestOptions (JSON, base64url) for navigator.credentials.get()."
+    )
 
 
 class MfaVerifyRequest(BaseModel):
@@ -90,6 +94,7 @@ class MfaStatus(BaseModel):
     recovery_codes_remaining: int
     session_verified: bool = Field(description="This session passed a second factor.")
     required_by_tenants: list[str] = Field(description="Slugs of the user's tenants whose policy requires MFA.")
+    passkeys: int = Field(default=0, description="Registered passkeys (WebAuthn), usable once MFA is enabled.")
 
 
 class MfaEnrollRequest(BaseModel):
@@ -192,3 +197,43 @@ class Invitation(BaseModel):
     expires_at: str | None = None
     accepted_at: str | None = None
     accepted_by: str | None = None
+
+
+# --------------------------------------------------------------------------- passkeys (WebAuthn)
+
+# A PublicKeyCredential serialized as JSON (base64url fields), as navigator.credentials returns it.
+CredentialJSON = dict[str, Any]
+
+
+class PasskeyLoginRequest(BaseModel):
+    mfa_token: str = Field(min_length=1, max_length=512)
+    credential: CredentialJSON = Field(description="The assertion of navigator.credentials.get(), JSON-encoded.")
+    token_delivery: Literal["cookie", "body"] = "cookie"
+
+
+class PasskeyRegistrationStart(BaseModel):
+    password: str = Field(min_length=1, max_length=1024, description="Current password (re-authentication).")
+
+
+class PasskeyRegistrationOptions(BaseModel):
+    options: dict[str, Any] = Field(description="PublicKeyCredentialCreationOptions (JSON, base64url).")
+    registration_token: str = Field(description="Send back with the attestation; expires with the options.")
+
+
+class PasskeyRegistrationFinish(BaseModel):
+    registration_token: str = Field(min_length=1, max_length=2048)
+    credential: CredentialJSON = Field(description="The attestation of navigator.credentials.create(), JSON-encoded.")
+    name: str = Field(default="Passkey", max_length=100)
+
+
+class Passkey(BaseModel):
+    id: str
+    name: str
+    backed_up: bool = Field(description="Synced passkey (amr `swk`); false: device-bound (amr `hwk`).")
+    transports: list[str]
+    created_at: str
+    last_used_at: str | None = None
+
+
+class PasskeyDelete(BaseModel):
+    password: str = Field(min_length=1, max_length=1024)

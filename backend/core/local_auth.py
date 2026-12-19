@@ -34,7 +34,7 @@ from uuid import UUID
 
 import psycopg
 
-from backend.core import mfa
+from backend.core import mfa, passkeys
 from backend.core.auth_housekeeping import record_session_client, sign_in_notice_due
 from backend.core.config import settings
 from backend.core.local_tokens import issue_access_token, new_opaque_token, token_hash
@@ -49,6 +49,7 @@ from backend.core.passwords import (
 )
 from backend.core.rbac import TenantRole
 from backend.db import local_accounts as db
+from backend.db import webauthn_credentials
 from backend.db.audit import record_event
 from backend.db.database import Connection
 from backend.db.memberships import upsert_tenant_membership
@@ -105,6 +106,11 @@ AMR_PASSWORD = ["pwd"]
 AMR_TOTP = ["pwd", "otp", "mfa"]
 AMR_RECOVERY_CODE = ["pwd", "mfa"]
 MFA_METHODS = ["totp", "recovery_code"]
+PASSKEY_METHOD = "webauthn"
+
+
+def passkeys_enabled() -> bool:
+    return settings.LOCAL_AUTH_WEBAUTHN_ENABLED
 
 
 @dataclass(frozen=True)
@@ -135,6 +141,8 @@ class MfaChallenge:
     expires_in: int
     user_id: UUID
     methods: list[str] = field(default_factory=lambda: list(MFA_METHODS))
+    # PublicKeyCredentialRequestOptions when "webauthn" is among the methods.
+    webauthn_options: dict[str, Any] | None = None
 
 
 def has_second_factor(amr: list[str] | tuple[str, ...] | None) -> bool:
@@ -302,7 +310,16 @@ def _challenge(conn: Connection, user_id: UUID) -> MfaChallenge:
     token = new_opaque_token()
     ttl = settings.LOCAL_AUTH_MFA_CHALLENGE_TTL_SECONDS
     db.mfa_create_challenge(conn, user_id, token_hash(token), ttl=ttl)
-    return MfaChallenge(mfa_token=token, expires_in=ttl, user_id=user_id)
+    credentials = webauthn_credentials.list_for_user(conn, user_id) if passkeys_enabled() else []
+    if not credentials:
+        return MfaChallenge(mfa_token=token, expires_in=ttl, user_id=user_id)
+    return MfaChallenge(
+        mfa_token=token,
+        expires_in=ttl,
+        user_id=user_id,
+        methods=[*MFA_METHODS, PASSKEY_METHOD],
+        webauthn_options=passkeys.authentication_options(token, credentials),
+    )
 
 
 def login(conn: Connection, email: str, password: str) -> Session | MfaChallenge:
@@ -322,6 +339,56 @@ def verify_mfa_login(
     (LOCAL_AUTH_MFA_CHALLENGE_MAX_ATTEMPTS) or the code is wrong or replayed. Wrong codes count
     towards the account lockout.
     """
+    def check(user_id: UUID) -> list[str]:
+        method = verify_second_factor(conn, user_id, code)
+        return AMR_TOTP if method == "totp" else AMR_RECOVERY_CODE
+
+    return _complete_mfa_login(conn, mfa_token, check, before_check)
+
+
+def verify_passkey_login(
+    conn: Connection,
+    mfa_token: str,
+    credential: dict[str, Any],
+    *,
+    before_check: Callable[[UUID], None] | None = None,
+) -> Session:
+    """Second step with a passkey: a WebAuthn assertion over the challenge's options → the session.
+
+    Same challenge, attempt and lockout rules as `verify_mfa_login`; `amr` gets `hwk` (device-bound
+    passkey) or `swk` (synced passkey).
+    """
+
+    def check(user_id: UUID) -> list[str]:
+        if not passkeys_enabled():
+            raise SecondFactorError("not_enrolled", user_id)
+        try:
+            credential_id = passkeys.credential_id_of(credential)
+        except passkeys.PasskeyError as exc:
+            raise SecondFactorError("invalid", user_id) from exc
+        row = webauthn_credentials.get(conn, user_id, credential_id)
+        if row is None:
+            raise SecondFactorError("invalid", user_id)
+        try:
+            sign_count, backed_up = passkeys.verify_assertion(
+                mfa_token, credential, public_key=bytes(row["public_key"]), sign_count=int(row["sign_count"])
+            )
+        except passkeys.PasskeyError as exc:
+            raise SecondFactorError("invalid", user_id) from exc
+        if not webauthn_credentials.record_use(conn, row["id"], sign_count=sign_count, backed_up=backed_up):
+            raise SecondFactorError("replayed", user_id)  # counter went backwards: cloned key?
+        return passkeys.amr_for(backed_up)
+
+    return _complete_mfa_login(conn, mfa_token, check, before_check)
+
+
+def _complete_mfa_login(
+    conn: Connection,
+    mfa_token: str,
+    check: Callable[[UUID], list[str]],
+    before_check: Callable[[UUID], None] | None,
+) -> Session:
+    """Count an attempt on the challenge, check the account, run `check` (→ amr), open the session."""
     challenge = token_hash(mfa_token or "")
     user_id = db.mfa_challenge_attempt(conn, challenge, max_attempts=settings.LOCAL_AUTH_MFA_CHALLENGE_MAX_ATTEMPTS)
     if user_id is None:
@@ -334,7 +401,7 @@ def verify_mfa_login(
         db.mfa_challenge_consume(conn, challenge)
         raise SecondFactorError("locked", user_id)
     try:
-        method = verify_second_factor(conn, user_id, code)
+        amr = check(user_id)
     except SecondFactorError:
         db.register_failure(
             conn,
@@ -346,7 +413,6 @@ def verify_mfa_login(
     if not db.mfa_challenge_consume(conn, challenge):  # a concurrent request won the challenge
         raise SecondFactorError("challenge", user_id)
     db.register_success(conn, user_id, None)
-    amr = AMR_TOTP if method == "totp" else AMR_RECOVERY_CODE
     return open_session(conn, user_id, credential.email, credential.display_name, amr, sign_in=True)
 
 
@@ -631,6 +697,7 @@ def mfa_status(conn: Connection, user_id: UUID, amr: list[str] | None = None) ->
         "recovery_codes_remaining": state.recovery_codes_remaining if state and state.enabled else 0,
         "session_verified": has_second_factor(amr),
         "required_by_tenants": [t["slug"] for t in policies if t["mfa_required"]],
+        "passkeys": len(webauthn_credentials.list_for_user(conn, user_id)) if state and state.enabled else 0,
     }
 
 
@@ -692,6 +759,7 @@ def disable_mfa(conn: Connection, user_id: UUID, password: str, code: str) -> Se
         )
         raise
     db.mfa_delete(conn, user_id)
+    webauthn_credentials.delete_all(conn, user_id)  # passkeys need the base factor
     db.revoke_user_sessions(conn, user_id, reason="mfa_changed")
     return open_session(conn, user_id, credential.email, credential.display_name)
 
@@ -708,7 +776,64 @@ def regenerate_recovery_codes(conn: Connection, user_id: UUID, code: str) -> lis
 
 
 def reset_mfa(conn: Connection, user_id: UUID) -> bool:
-    """Administrative reset: remove the factor and end every session. True when one existed."""
+    """Administrative reset: remove the factor, its passkeys and end every session. True when
+    one existed."""
     found = db.mfa_delete(conn, user_id)
+    removed_passkeys = webauthn_credentials.delete_all(conn, user_id)
     db.revoke_user_sessions(conn, user_id, reason="admin")
-    return found
+    return found or removed_passkeys > 0
+
+
+# --------------------------------------------------------------------------- passkeys (WebAuthn)
+
+PASSKEY_NAME_MAX_LENGTH = 100
+
+
+def _require_passkeys(conn: Connection, user_id: UUID) -> None:
+    if not passkeys_enabled():
+        raise MfaStateError("Passkeys are disabled.")
+    if not mfa_enabled(conn, user_id):
+        raise MfaStateError("Set up an authenticator app first: passkeys are an additional second factor.")
+
+
+def begin_passkey_registration(conn: Connection, user_id: UUID, password: str) -> tuple[dict[str, Any], str]:
+    """Re-authenticate, then the creation options and the registration token (stateless)."""
+    credential = _verify_current_password(conn, user_id, password)
+    _require_passkeys(conn, user_id)
+    existing = webauthn_credentials.list_for_user(conn, user_id)
+    return passkeys.registration_options(user_id, credential.email, credential.display_name, existing)
+
+
+def finish_passkey_registration(
+    conn: Connection, user_id: UUID, registration_token: str, credential: dict[str, Any], name: str
+) -> dict[str, Any]:
+    """Verify the attestation and store the credential; returns its listing row."""
+    _require_passkeys(conn, user_id)
+    label = " ".join(name.split())[:PASSKEY_NAME_MAX_LENGTH] or "Passkey"
+    try:
+        verified = passkeys.verify_registration(user_id, registration_token, credential)
+    except passkeys.PasskeyError as exc:
+        raise LocalAccountError(str(exc)) from exc
+    row_id = webauthn_credentials.add(
+        conn,
+        user_id,
+        credential_id=verified.credential_id,
+        public_key=verified.credential_public_key,
+        sign_count=verified.sign_count,
+        transports=passkeys.transports_of(credential),
+        name=label,
+        backed_up=verified.credential_backed_up,
+    )
+    if row_id is None:
+        raise MfaStateError("This passkey is already registered.")
+    return next(row for row in webauthn_credentials.list_for_user(conn, user_id) if row["id"] == row_id)
+
+
+def list_passkeys(conn: Connection, user_id: UUID) -> list[dict[str, Any]]:
+    return webauthn_credentials.list_for_user(conn, user_id)
+
+
+def delete_passkey(conn: Connection, user_id: UUID, passkey_id: UUID, password: str) -> bool:
+    """Remove one passkey (current password required). False when unknown or someone else's."""
+    _verify_current_password(conn, user_id, password)
+    return webauthn_credentials.delete(conn, user_id, passkey_id)

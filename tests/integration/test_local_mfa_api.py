@@ -120,6 +120,7 @@ def test_enrolment_requires_password_and_a_valid_code(env: Env) -> None:
         "recovery_codes_remaining": 0,
         "session_verified": False,
         "required_by_tenants": [],
+        "passkeys": 0,
     }
     wrong = env.client.post(
         "/api/v1/auth/mfa/enroll",

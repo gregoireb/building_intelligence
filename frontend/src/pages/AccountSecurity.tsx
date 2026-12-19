@@ -1,4 +1,5 @@
 import { MfaSettings } from '../components/auth/MfaSettings'
+import { PasskeySettings } from '../components/auth/PasskeySettings'
 import { PasswordChangeForm } from '../components/auth/PasswordChangeForm'
 import { useCurrentUser } from '../hooks/useAccess'
 
@@ -20,6 +21,7 @@ export function AccountSecurity(): JSX.Element {
     <div className="space-y-8">
       <h1 className="text-xl font-semibold text-ink">Account security</h1>
       <MfaSettings />
+      <PasskeySettings />
       <PasswordChangeForm />
     </div>
   )

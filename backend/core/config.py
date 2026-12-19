@@ -288,6 +288,14 @@ class Settings(BaseSettings):
     # Accepted clock drift, in 30-second steps on each side of the current one.
     LOCAL_AUTH_MFA_TOTP_VALID_WINDOW: int = 1
     LOCAL_AUTH_MFA_RECOVERY_CODE_COUNT: int = 10
+    # WebAuthn / passkeys, an additional second factor once TOTP is set up (docs/authentication.md).
+    # RP ID: the registrable domain the passkeys are bound to (default: the host of
+    # LOCAL_AUTH_LINK_BASE_URL); origins: the SPA origins allowed in the ceremonies (default: the
+    # origin of LOCAL_AUTH_LINK_BASE_URL). Changing the RP ID orphans every registered passkey.
+    LOCAL_AUTH_WEBAUTHN_ENABLED: bool = True
+    LOCAL_AUTH_WEBAUTHN_RP_ID: str = ""
+    LOCAL_AUTH_WEBAUTHN_ORIGINS: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    LOCAL_AUTH_WEBAUTHN_TIMEOUT_SECONDS: int = 300
     # Rate limits of the unauthenticated auth endpoints (per client IP, and per IP + email for
     # login and password-reset requests).
     RATE_LIMIT_AUTH_PER_IP_PER_MINUTE: int = 30
@@ -347,6 +355,7 @@ class Settings(BaseSettings):
         "AUTH_DEV_ROLES",
         "LOCAL_AUTH_VERIFICATION_KEY_FILES",
         "LOCAL_AUTH_MFA_PREVIOUS_ENCRYPTION_KEYS",
+        "LOCAL_AUTH_WEBAUTHN_ORIGINS",
         mode="before",
     )
     @classmethod

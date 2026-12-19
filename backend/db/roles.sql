@@ -131,7 +131,8 @@ BEGIN
     -- role; it goes through the SECURITY DEFINER `local_auth_*` functions (not PUBLIC).
     FOREACH read_only_tbl IN ARRAY ARRAY['local_credentials', 'refresh_token_families', 'refresh_tokens',
                                          'password_reset_tokens', 'local_mfa_totp', 'local_mfa_recovery_codes',
-                                         'local_mfa_challenges', 'local_email_outbox'] LOOP
+                                         'local_mfa_challenges', 'local_email_outbox',
+                                         'local_webauthn_credentials'] LOOP
         IF to_regclass('public.' || read_only_tbl) IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON public.%I FROM %I', read_only_tbl, app_role);
         END IF;

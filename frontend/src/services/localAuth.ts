@@ -1,10 +1,13 @@
 import { isAxiosError } from 'axios'
 
-import type { LoginResult, MfaChallenge, TokenResponse } from '../types'
+import type { LoginResult, MfaChallenge, Passkey, TokenResponse } from '../types'
 import {
   postInvitationAccept,
   postLogin,
   postLoginMfa,
+  postLoginWebauthn,
+  postPasskey,
+  postPasskeyOptions,
   postLogout,
   postMfaConfirm,
   postMfaDisable,
@@ -12,6 +15,7 @@ import {
   postRefresh,
 } from './api'
 import { getLocalSession, sessionFromTokenResponse, setLocalSession } from './session'
+import { createPasskey, getPasskeyAssertion, isWebAuthnSupported } from './webauthn'
 
 // Local-account session flows (docs/authentication.md#local-accounts):
 // - the access token lives in memory only (session.ts); the refresh token is an HttpOnly cookie;
@@ -82,6 +86,25 @@ export async function signInWithPassword(email: string, password: string): Promi
 /** Second step: a TOTP or recovery code for the challenge. */
 export async function completeMfaSignIn(mfaToken: string, code: string): Promise<void> {
   acceptTokenResponse(await postLoginMfa(mfaToken, code))
+}
+
+/** Whether a challenge can be completed with a passkey in this browser. */
+export function canUsePasskey(challenge: MfaChallenge): boolean {
+  return challenge.methods.includes('webauthn') && Boolean(challenge.webauthn_options) && isWebAuthnSupported()
+}
+
+/** Second step with a passkey: the browser signs the challenge's options. */
+export async function completePasskeySignIn(challenge: MfaChallenge): Promise<void> {
+  if (!challenge.webauthn_options) throw new Error('This account has no passkey.')
+  const assertion = await getPasskeyAssertion(challenge.webauthn_options)
+  acceptTokenResponse(await postLoginWebauthn(challenge.mfa_token, assertion))
+}
+
+/** Register a passkey: options (password re-authentication), browser ceremony, attestation. */
+export async function registerPasskey(password: string, name: string): Promise<Passkey> {
+  const { options, registration_token: token } = await postPasskeyOptions(password)
+  const credential = await createPasskey(options)
+  return postPasskey(token, credential, name)
 }
 
 export async function acceptInvitation(token: string, password: string, displayName?: string): Promise<SignInOutcome> {
