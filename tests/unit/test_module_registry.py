@@ -61,9 +61,11 @@ def fake_modules(monkeypatch: pytest.MonkeyPatch):
 
 def test_shipped_modules() -> None:
     modules = registry.get_modules()
-    assert [m.key for m in modules] == ["core", "carbon", "cadastre"]
+    assert [m.key for m in modules] == ["core", "carbon", "cadastre", "corpora"]
     assert [m.key for m in modules if m.core] == ["core"]
-    assert all(m.default_enabled for m in modules)  # no behaviour change by default
+    # No behaviour change by default; licensed corpora are opt-in per tenant.
+    assert [m.key for m in modules if not m.default_enabled] == ["corpora"]
+    assert registry.get_module("corpora").tools == ()  # extends vector_search, no own tool
     assert [t.name for t in registry.tool_specs(None)] == [
         "vector_search",
         "sql_query",

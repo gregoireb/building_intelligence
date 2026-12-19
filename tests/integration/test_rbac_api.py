@@ -134,6 +134,18 @@ class World:
         invitation = client.post("/api/v1/admin/invitations", json={"email": "invitee@example.com"}, headers=self.admin)
         assert invitation.status_code == 201, invitation.text
         self.invitation_id = invitation.json()["id"]
+        # Licensed corpora (module off by default): enabled so its routes reach the RBAC check.
+        assert client.put("/api/v1/admin/modules/corpora", json={"enabled": True}, headers=self.admin).status_code == 200
+        corpus = client.post("/api/v1/corpora", json={"name": "Norms", "licence_name": "Test licence"}, headers=self.admin)
+        assert corpus.status_code == 201, corpus.text
+        self.corpus_id = corpus.json()["id"]
+        corpus_file = client.post(
+            f"/api/v1/corpora/{self.corpus_id}/files",
+            files={"uploaded_file": ("norm.pdf", PDF_BYTES, "application/pdf")},
+            headers=self.admin,
+        )
+        assert corpus_file.status_code == 201, corpus_file.text
+        self.corpus_file_id = corpus_file.json()["id"]
         with get_connection(database_url) as conn, tenant_tx(conn, tenants.a):
             create_chunk(
                 conn, self.project, None, "api", "Cadastre",
@@ -187,6 +199,7 @@ def world(database_url: str, two_tenants: SeededTenants, oidc_provider: FakeOIDC
 
     monkeypatch.setattr("backend.api.routes.chat.run_chat_graph", _fake_chat)
     monkeypatch.setattr("backend.api.routes.files._run_ingestion_task", _no_ingestion)
+    monkeypatch.setattr("backend.api.routes.corpora._run_corpus_ingestion_task", _no_ingestion)
     monkeypatch.setattr("backend.modules.cadastre.hooks.ingest_project_address", lambda **_kw: {"status": "skipped"})
     with TestClient(app) as client:
         w = World(client, oidc_provider, two_tenants, database_url)
@@ -201,7 +214,7 @@ def _phase(method: str, path: str) -> int:
     """Order: reads and creations, then member/user removals, then the project deletion."""
     if method != "DELETE":
         return 0
-    if path == "/api/v1/projects/{project_id}":
+    if path in {"/api/v1/projects/{project_id}", "/api/v1/corpora/{corpus_id}"}:
         return 3
     return 1 if "{project_id}" in path else 2
 
@@ -214,6 +227,8 @@ def _fill(path: str, w: World, subject_id: str) -> str:
         "invitation_id": w.invitation_id,
         "message_id": str(w.pam_answer),
         "module_key": "carbon",
+        "corpus_id": str(w.corpus_id),
+        "corpus_file_id": str(w.corpus_file_id),
     }
     return re.sub(r"\{(\w+)\}", lambda m: values[m.group(1)], path)
 
@@ -241,6 +256,10 @@ def _request_kwargs(method: str, path: str, w: World) -> dict[str, Any]:
         return {"json": {"email": "matrix@example.com", "tenant_role": "member"}}
     if method == "PUT" and path == "/api/v1/admin/modules/{module_key}":
         return {"json": {"enabled": True}}  # already enabled: a no-op that keeps the world intact
+    if method == "POST" and path == "/api/v1/corpora":
+        return {"json": {"name": "Created in matrix", "licence_name": "Matrix licence"}}
+    if method == "PATCH" and path == "/api/v1/corpora/{corpus_id}":
+        return {"json": {"licence_notes": "edited"}}
     if path == "/api/v1/admin/security-policy" and method == "PUT":
         return {"json": {"mfa_required": False}}
     if path == "/api/v1/admin/role-mappings" and method == "DELETE":
