@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from backend.core import auth_housekeeping
+from backend.core import auth_housekeeping, periodic
 from backend.core.request_context import (
     USER_AGENT_MAX_LENGTH,
     clean_user_agent,
@@ -52,12 +52,12 @@ def test_periodic_purge_survives_failures(monkeypatch: pytest.MonkeyPatch) -> No
             raise asyncio.CancelledError
 
     monkeypatch.setattr(auth_housekeeping, "purge", fake_purge)
-    monkeypatch.setattr(auth_housekeeping.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(periodic.asyncio, "sleep", fake_sleep)
 
     async def inline(function, *args):  # noqa: ANN001, ANN202
         return function(*args)
 
-    monkeypatch.setattr(auth_housekeeping.asyncio, "to_thread", inline)
+    monkeypatch.setattr(periodic.asyncio, "to_thread", inline)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(auth_housekeeping.run_periodic_purge(3600))
     assert (
