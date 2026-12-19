@@ -97,7 +97,8 @@ Settings-driven (`CORS_ORIGINS`, `CORS_ALLOW_METHODS`, `CORS_ALLOW_HEADERS`,
 `CORS_EXPOSE_HEADERS`, `CORS_MAX_AGE_SECONDS`). The SPA authenticates with an `Authorization`
 header, not cookies, so `CORS_ALLOW_CREDENTIALS` defaults to `false`; `*` combined with credentials
 is rejected at settings load in every environment. Only `GET, POST, PATCH, DELETE, OPTIONS` and the
-`Authorization, Content-Type, X-Request-ID, X-Tenant, X-Requested-With` headers are allowed.
+`Authorization, Content-Type, X-Request-ID, X-Tenant, X-Requested-With` headers are allowed;
+`Content-Disposition, X-Request-ID, Retry-After, X-Next-Cursor, Link` are exposed to the SPA.
 Exception, with `LOCAL_AUTH_ENABLED` only: `/api/v1/auth/*` allows credentials (the HttpOnly
 refresh cookie) for the same explicit origins (`ScopedCORSMiddleware`); `*` is then refused.
 
@@ -317,6 +318,11 @@ closed, back-off, startup ping), `tests/integration/test_redis_rate_limit.py` (r
   `GEOPORTAIL_TIMEOUT_SECONDS`, ingestion `PIPELINE_TIMEOUT_SECONDS`.
 - Chat questions are limited to `CHAT_QUESTION_MAX_CHARS` (4000); project name / description /
   address to 200 / 5000 / 500 characters.
+- List endpoints are keyset-paginated with an SQL `LIMIT`: at most `PAGINATION_MAX_LIMIT` rows
+  (default 500) per request, `PAGINATION_DEFAULT_LIMIT` (100) when `limit` is omitted; a larger
+  `limit` is refused with `422`, a malformed cursor with `400` (README, "Pagination"). Cursors
+  carry only the sort key of the last row seen; queries still run under the caller's tenant and
+  permissions.
 
 ### Logging (`backend/core/log_config.py`)
 
@@ -374,5 +380,4 @@ as blobs, never through plain links.
 | Local accounts: WebAuthn / passkeys, "new sign-in" security emails, email retry queue, admin UI for MFA reset / MFA policy / member sessions | [authentication.md](authentication.md#limitations-and-follow-ups) |
 | Audit log retention policy and export | ADR 0002 |
 | Per-module enablement so disabled features are unreachable | [ADR 0003](adr/0003-module-registry.md) |
-| Pagination on list endpoints | - |
 | Non-root containers, malware scanning of uploads, sandboxed parsing of untrusted files | - |

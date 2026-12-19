@@ -200,6 +200,31 @@ GET    /health
 
 Full interactive documentation is available at `/docs` when the backend is running.
 
+### Pagination
+
+List endpoints (projects, files, chat history, project members, and the admin lists of users,
+role mappings, invitations, audit events and sessions) use keyset (cursor) pagination:
+
+- `limit`: page size, default `PAGINATION_DEFAULT_LIMIT` (100), at most `PAGINATION_MAX_LIMIT`
+  (500); a larger value answers `422`.
+- `cursor`: the opaque value of the previous page's `X-Next-Cursor` header. A malformed cursor, or
+  one issued by another list, answers `400`.
+
+The body stays a JSON array. When more rows follow, the response carries `X-Next-Cursor` and a
+`Link: </api/v1/...?cursor=...&limit=...>; rel="next"` header; the last page has neither.
+
+```bash
+curl -i "http://localhost:8000/api/v1/projects?limit=20"
+# X-Next-Cursor: eyJrIjoicHJvamVjdHMiLC...
+curl -i "http://localhost:8000/api/v1/projects?limit=20&cursor=eyJrIjoicHJvamVjdHMiLC..."
+```
+
+Order is stable: projects, files, invitations and sessions newest first (`created_at`, `id`);
+audit events newest first (`id`; the older `before_id` parameter still works); members and users
+by email or name, then user id; role mappings by IdP value. The chat history pages from the end:
+the first page holds the latest messages, the cursor loads earlier ones, and each page is oldest
+first. The chat export is never paginated.
+
 All `/api/v1` routes require an OIDC bearer token when `AUTH_ENABLED=true` (`/health` stays open).
 See [docs/authentication.md](docs/authentication.md) for Keycloak and Microsoft Entra ID setup.
 Security headers, upload validation, rate limits and the production startup guard are described in
@@ -238,6 +263,7 @@ The citation-grounded QA evaluation harness (retrieval recall@k/MRR, opt-in answ
 | `ENVIRONMENT` | `dev` | `dev`, `test`, `staging` or `prod`; staging/prod refuse insecure settings at startup (see [docs/security.md](docs/security.md)) |
 | `MAX_UPLOAD_SIZE_MB` / `ALLOWED_UPLOAD_EXTENSIONS` | `100` / `.pdf,.ifc` | Upload limits |
 | `RATE_LIMIT_ENABLED` | `true` | Per-user limits on chat and uploads |
+| `PAGINATION_DEFAULT_LIMIT` / `PAGINATION_MAX_LIMIT` | `100` / `500` | Page size of the list endpoints when `limit` is omitted / largest `limit` accepted |
 
 Changing `EMBEDDING_MODEL` changes the vector dimension: the backend refuses to start until the `chunk_embeddings` table is dropped and project chunks are re-embedded. See [.env.example](.env.example) for every setting.
 

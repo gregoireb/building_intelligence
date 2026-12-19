@@ -409,7 +409,7 @@ local accounts are off.
 
 | Method and path | Auth | Body | Success | Errors |
 |---|---|---|---|---|
-| `GET /api/v1/auth/sessions` | local token | — | `200 [UserSession]`, most recently used first | `403` not a local account, `401` session ended |
+| `GET /api/v1/auth/sessions` | local token | — | `200 [UserSession]`, newest first; `limit` + `cursor` pagination (X-Next-Cursor) | `403` not a local account, `401` session ended |
 | `DELETE /api/v1/auth/sessions/{id}` | local token | — | `204`; the session ends at once (also the current one) | `404` unknown, someone else's or already ended |
 | `POST /api/v1/auth/sessions/revoke-others` | local token | — | `200 {"revoked": n}`; every session but the current one ends | — |
 | `GET /api/v1/admin/users/{user_id}/sessions` | `tenant.manage_users` | — | `200 [UserSession]` (`current` always false; empty for OIDC users) | `404` not a member of the admin's tenant |
