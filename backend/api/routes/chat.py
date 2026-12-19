@@ -9,12 +9,13 @@ import logging
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 
 from backend.api.authorization import ProjectAccess, project_resource, require_project_permission
 from backend.api.dependencies import RequestConnection, chat_rate_limit
 from backend.api.modules import EnabledModules
+from backend.api.pagination import PageRequest, page_params
 
 from backend.api.schemas import (
     AIProvenance,
@@ -201,12 +202,28 @@ def _store_error_reply(conn: Connection, tenant: TenantContext, project_id: int,
         logger.warning("Could not store the error reply of a failed chat request.", exc_info=True)
 
 
+ChatPage = Annotated[PageRequest, Depends(page_params("chat", ("datetime", "int")))]
+
+
 @router.get("", response_model=list[ChatMessage])
-def get_chat_history(conn: RequestConnection, access: ChatRead, scope: ScopeQuery = None) -> list[ChatMessage]:
-    """Return the caller's chat thread (or every thread with `scope=all`), oldest first."""
+def get_chat_history(
+    request: Request,
+    response: Response,
+    conn: RequestConnection,
+    access: ChatRead,
+    page: ChatPage,
+    scope: ScopeQuery = None,
+) -> list[ChatMessage]:
+    """Return the caller's chat thread (or every thread with `scope=all`), oldest first.
+
+    Keyset-paginated from the end: the first page holds the latest `limit` messages; the cursor
+    in X-Next-Cursor loads the messages before them (still oldest first within a page).
+    """
     owner = _thread_owner(conn, access, scope)
     with tenant_tx(conn, access.tenant):
-        return _load_history(conn, access.project_id, owner)
+        rows = _history_rows(conn, access.project_id, owner, limit=page.fetch_limit, before=page.after)
+    newest_first = page.finish(rows[::-1], lambda row: (row["created_at"], row["id"]), request, response)
+    return [_to_chat_message(row) for row in reversed(newest_first)]
 
 
 @router.get("/export", response_model=ChatExport)
@@ -335,27 +352,34 @@ def _row_provenance(row: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _to_chat_message(row: dict[str, Any]) -> ChatMessage:
+    sources = row.get("sources", [])
+    if isinstance(sources, str):
+        sources = json.loads(sources) if sources.strip() else []
+    provenance = _row_provenance(row)
+    return ChatMessage(
+        id=int(row["id"]),
+        role=str(row["role"]),
+        content=str(row["content"]),
+        sources=sources,
+        created_at=iso_timestamp(row["created_at"]),
+        provenance=AIProvenance.model_validate(provenance) if provenance else None,
+        user_id=str(row["user_id"]) if row.get("user_id") else None,
+    )
+
+
+def _history_rows(
+    conn: Connection, project_id: int, user_id: Any, *, limit: int | None = None, before: Any = None
+) -> list[dict[str, Any]]:
+    """One user's thread (`user_id` None: every thread), oldest first; see `list_chat_messages`."""
+    if user_id is None:
+        return list_chat_messages(conn, project_id, limit=limit, before=before)
+    return list_chat_messages(conn, project_id, user_id, limit=limit, before=before)
+
+
 def _load_history(conn: Connection, project_id: int, user_id: Any) -> list[ChatMessage]:
-    """Read one user's thread (`user_id` None: every thread) as API models, oldest first."""
-    history: list[ChatMessage] = []
-    rows = list_chat_messages(conn, project_id) if user_id is None else list_chat_messages(conn, project_id, user_id)
-    for row in rows:
-        sources = row.get("sources", [])
-        if isinstance(sources, str):
-            sources = json.loads(sources) if sources.strip() else []
-        provenance = _row_provenance(row)
-        history.append(
-            ChatMessage(
-                id=int(row["id"]),
-                role=str(row["role"]),
-                content=str(row["content"]),
-                sources=sources,
-                created_at=iso_timestamp(row["created_at"]),
-                provenance=AIProvenance.model_validate(provenance) if provenance else None,
-                user_id=str(row["user_id"]) if row.get("user_id") else None,
-            )
-        )
-    return history
+    """The whole thread (`user_id` None: every thread) as API models, oldest first (exports)."""
+    return [_to_chat_message(row) for row in _history_rows(conn, project_id, user_id)]
 
 
 @router.delete("", status_code=status.HTTP_204_NO_CONTENT)

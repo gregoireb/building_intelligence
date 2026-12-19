@@ -2,7 +2,7 @@ import { useId, useState } from 'react'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 
 import { useCan } from '../../hooks/useAccess'
-import { AUDIT_PAGE_SIZE, getAuditEvents, getErrorMessage, getTenantUsers } from '../../services/api'
+import { getAuditEvents, getErrorMessage, getTenantUsers } from '../../services/api'
 import type { AuditEventQuery } from '../../types'
 import { TENANT_USERS_QUERY_KEY } from './TenantUsers'
 
@@ -14,18 +14,18 @@ export function AuditLog(): JSX.Element {
   const canListUsers = useCan()('tenant.manage_users')
   const [draft, setDraft] = useState<Filters>({})
   const [filters, setFilters] = useState<Filters>({})
-  // Keyset paging: `before_id` of each page visited, to go back.
-  const [cursors, setCursors] = useState<(number | undefined)[]>([undefined])
-  const beforeId = cursors[cursors.length - 1]
+  // Keyset paging: the cursor of each page visited, to go back.
+  const [cursors, setCursors] = useState<(string | undefined)[]>([undefined])
+  const cursor = cursors[cursors.length - 1]
 
   const eventsQuery = useQuery({
-    queryKey: ['audit-events', filters, beforeId],
-    queryFn: () => getAuditEvents({ ...filters, before_id: beforeId }),
+    queryKey: ['audit-events', filters, cursor],
+    queryFn: () => getAuditEvents({ ...filters, cursor }),
     placeholderData: keepPreviousData,
   })
   const usersQuery = useQuery({ queryKey: TENANT_USERS_QUERY_KEY, queryFn: getTenantUsers, enabled: canListUsers })
-  const events = eventsQuery.data ?? []
-  const hasNext = events.length === AUDIT_PAGE_SIZE
+  const events = eventsQuery.data?.items ?? []
+  const nextCursor = eventsQuery.data?.nextCursor ?? null
 
   return (
     <section className="space-y-4" aria-labelledby="audit-title">
@@ -178,8 +178,10 @@ export function AuditLog(): JSX.Element {
         </button>
         <button
           type="button"
-          disabled={!hasNext || eventsQuery.isFetching}
-          onClick={() => setCursors((prev) => [...prev, events[events.length - 1]?.id])}
+          disabled={!nextCursor || eventsQuery.isFetching}
+          onClick={() => {
+            if (nextCursor) setCursors((prev) => [...prev, nextCursor])
+          }}
           className="rounded-lg border border-slate-200 px-3 py-2 text-sm disabled:opacity-50"
         >
           Older

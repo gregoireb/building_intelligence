@@ -15,10 +15,11 @@ from __future__ import annotations
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from backend.api.authorization import AuthContext, require_local_identity, require_permission
 from backend.api.dependencies import RequestConnection
+from backend.api.pagination import PageRequest, page_params
 from backend.api.schemas.sessions import RevokedSessions, SessionRevoke, UserSession
 from backend.core import local_auth
 from backend.core.auth import CurrentUser
@@ -83,11 +84,23 @@ def _client_ip(request: Request) -> str:
 # --------------------------------------------------------------------------- own sessions
 
 
+SessionsPage = Annotated[PageRequest, Depends(page_params("sessions", ("datetime", "uuid")))]
+
+
+def _session_page(
+    conn: RequestConnection, user_id: UUID, page: PageRequest, request: Request, response: Response
+) -> list[dict[str, Any]]:
+    rows = auth_sessions.list_sessions(conn, user_id, limit=page.fetch_limit, after=page.after)
+    return page.finish(rows, lambda row: (row["created_at"], row["id"]), request, response)
+
+
 @router.get("", response_model=list[UserSession])
-def get_my_sessions(conn: RequestConnection, user: LocalUserDep) -> list[UserSession]:
-    """The caller's open sessions, most recently used first (`current` marks this one)."""
+def get_my_sessions(
+    request: Request, response: Response, conn: RequestConnection, user: LocalUserDep, page: SessionsPage
+) -> list[UserSession]:
+    """The caller's open sessions, newest first (`current` marks this one; keyset-paginated)."""
     current = _current_session(user)
-    return [_to_session(row, current) for row in auth_sessions.list_sessions(conn, UUID(user.sub))]
+    return [_to_session(row, current) for row in _session_page(conn, UUID(user.sub), page, request, response)]
 
 
 @router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -143,11 +156,16 @@ def _member_id(conn: RequestConnection, auth: AuthContext, user_id: str) -> UUID
 
 @admin_router.get("", response_model=list[UserSession])
 def get_member_sessions(
-    user_id: str, conn: RequestConnection, auth: ManageUsers
+    user_id: str,
+    request: Request,
+    response: Response,
+    conn: RequestConnection,
+    auth: ManageUsers,
+    page: SessionsPage,
 ) -> list[UserSession]:
-    """Open sessions of a tenant member (empty for OIDC-only users)."""
+    """Open sessions of a tenant member, newest first (empty for OIDC-only users; keyset-paginated)."""
     member = _member_id(conn, auth, user_id)
-    return [_to_session(row) for row in auth_sessions.list_sessions(conn, member)]
+    return [_to_session(row) for row in _session_page(conn, member, page, request, response)]
 
 
 @admin_router.post("/revoke", response_model=RevokedSessions)

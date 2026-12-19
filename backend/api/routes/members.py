@@ -5,10 +5,11 @@ from __future__ import annotations
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from backend.api.authorization import ProjectAccess, project_resource, require_project_permission
 from backend.api.dependencies import RequestConnection
+from backend.api.pagination import PageRequest, page_params
 from backend.api.schemas.access import ProjectMember, ProjectMemberCreate, ProjectMemberUpdate
 from backend.core.rbac import ProjectRole
 from backend.db.audit import record_event
@@ -62,13 +63,24 @@ def _member_id_by_email(conn: Connection, email: str) -> UUID:
     return UUID(str(rows[0]["user_id"]))
 
 
+MembersPage = Annotated[PageRequest, Depends(page_params("project_members", ("str", "uuid")))]
+
+
 @router.get("", response_model=list[ProjectMember])
 def get_project_members(
-    conn: RequestConnection, access: Annotated[ProjectAccess, Depends(require_project_permission("projects.read"))]
+    request: Request,
+    response: Response,
+    conn: RequestConnection,
+    access: Annotated[ProjectAccess, Depends(require_project_permission("projects.read"))],
+    page: MembersPage,
 ) -> list[ProjectMember]:
-    """List the project's members and roles (visible to everyone who can see the project)."""
+    """List the project's members and roles by name (visible to everyone who can see the project).
+
+    Keyset-paginated (`limit`, `cursor`; next page in the X-Next-Cursor header).
+    """
     with tenant_tx(conn, access.tenant, read_only=True):
-        rows = list_project_members(conn, access.project_id)
+        rows = list_project_members(conn, access.project_id, limit=page.fetch_limit, after=page.after)
+    rows = page.finish(rows, lambda row: (row["sort_key"], row["user_id"]), request, response)
     return [_to_member(row) for row in rows]
 
 

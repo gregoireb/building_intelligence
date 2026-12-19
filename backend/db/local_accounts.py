@@ -11,6 +11,7 @@ Invitations are tenant-owned (`tenant_invitations`, RLS forced): call those help
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -18,6 +19,7 @@ from uuid import UUID
 
 from backend.core.rbac import TenantRole
 from backend.db.database import Connection
+from backend.db.keyset import keyset_condition, limit_clause
 
 # --------------------------------------------------------------------------- credentials
 
@@ -207,10 +209,19 @@ def create_invitation(
     ).fetchone()
 
 
-def list_invitations(conn: Connection) -> list[dict[str, Any]]:
-    """The current tenant's invitations, newest first (no token material)."""
+def list_invitations(
+    conn: Connection, *, limit: int | None = None, after: Sequence[Any] | None = None
+) -> list[dict[str, Any]]:
+    """The current tenant's invitations, newest first (`created_at`, `id`; no token material).
+
+    `limit` / `after`: keyset page, rows after the `(created_at, id)` key `after`.
+    """
+    keyset, keyset_params = keyset_condition(("created_at", "id"), after, descending=True)
+    limit_sql, limit_params = limit_clause(limit)
     return conn.execute(
-        f"SELECT {_INVITATION_COLUMNS} FROM tenant_invitations ORDER BY created_at DESC, id"
+        f"SELECT {_INVITATION_COLUMNS} FROM tenant_invitations WHERE {keyset} "
+        f"ORDER BY created_at DESC, id DESC {limit_sql}",
+        [*keyset_params, *limit_params],
     ).fetchall()
 
 

@@ -15,8 +15,6 @@ from psycopg.types.json import Jsonb
 from backend.core.log_config import request_id_var
 from backend.db.database import Connection
 
-MAX_PAGE_SIZE = 500
-
 
 def record_event(
     conn: Connection,
@@ -46,7 +44,11 @@ def list_events(
     user_id: UUID | None = None,
     outcome: str | None = None,
 ) -> list[dict[str, Any]]:
-    """The current tenant's events, newest first; page with `before_id` (the last id seen)."""
+    """The current tenant's events, newest first (by `id`, which follows insertion order).
+
+    Keyset page of `limit` rows (the API checks it against PAGINATION_MAX_LIMIT); `before_id`:
+    the smallest id already seen.
+    """
     conditions, params = ["TRUE"], []
     if before_id is not None:
         conditions.append("e.id < %s")
@@ -60,7 +62,7 @@ def list_events(
     if outcome:
         conditions.append("e.outcome = %s")
         params.append(outcome)
-    params.append(max(1, min(int(limit), MAX_PAGE_SIZE)))
+    params.append(max(1, int(limit)))
     # Profile only for users who are (still) members of this tenant: users are shared.
     return conn.execute(
         f"""

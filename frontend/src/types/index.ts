@@ -272,7 +272,7 @@ export interface AuditEvent {
 
 export interface AuditEventQuery {
   limit?: number
-  before_id?: number
+  cursor?: string
   action?: string
   user_id?: string
   outcome?: 'allowed' | 'denied'
@@ -346,4 +346,12 @@ export interface MfaEnrollment {
 
 export interface MfaConfirmation extends TokenResponse {
   recovery_codes: string[]
+}
+
+// --------------------------------------------------------------------------- pagination
+
+/** One page of a keyset-paginated list; `nextCursor` is null on the last page. */
+export interface Page<T> {
+  items: T[]
+  nextCursor: string | null
 }

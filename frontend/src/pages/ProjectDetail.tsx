@@ -11,8 +11,10 @@ import { Chat } from '../components/Chat/Chat'
 import { CarbonDashboard } from '../components/CarbonDashboard/CarbonDashboard'
 import { FileList } from '../components/FileList/FileList'
 import { FileUpload } from '../components/FileList/FileUpload'
+import { LoadMore } from '../components/ui/LoadMore'
 import { useAccess } from '../hooks/useAccess'
-import { getErrorMessage, getFileStatus, getFiles, getProject, isForbiddenError, isNotFoundError } from '../services/api'
+import { usePagedList } from '../hooks/usePagedList'
+import { getErrorMessage, getFileStatus, getFilesPage, getProject, isForbiddenError, isNotFoundError } from '../services/api'
 import { isModuleEnabled } from '../services/modules'
 import { projectRoleLabel, projectRoleOf, tenantRoleLabel } from '../services/permissions'
 import type { PipelineStatus } from '../types'
@@ -46,18 +48,18 @@ export function ProjectDetail(): JSX.Element {
     retry: (failureCount, error) => !isNotFoundError(error) && !isForbiddenError(error) && failureCount < 3,
   })
 
-  const filesQuery = useQuery({
+  const filesQuery = usePagedList({
     queryKey: ['project-files', projectId, refreshTick],
-    queryFn: () => getFiles(projectId),
+    fetchPage: (cursor) => getFilesPage(projectId, cursor),
     enabled: Number.isFinite(projectId),
     refetchInterval: 4000,
   })
+  const files = filesQuery.items
 
   const statusesQuery = useQuery({
-    queryKey: ['file-statuses', projectId, filesQuery.data?.map((file) => file.id).join(',') ?? ''],
-    enabled: Number.isFinite(projectId) && Boolean(filesQuery.data?.length),
+    queryKey: ['file-statuses', projectId, files.map((file) => file.id).join(',')],
+    enabled: Number.isFinite(projectId) && files.length > 0,
     queryFn: async () => {
-      const files = filesQuery.data ?? []
       const statusPairs = await Promise.all(
         files.map(async (file) => {
           const status = await getFileStatus(projectId, file.id)
@@ -140,13 +142,19 @@ export function ProjectDetail(): JSX.Element {
           )}
           <FileList
             projectId={projectId}
-            files={filesQuery.data ?? []}
+            files={files}
             statuses={statuses}
             onDeleted={() => {
               setRefreshTick((value) => value + 1)
               void filesQuery.refetch()
               void statusesQuery.refetch()
             }}
+          />
+          <LoadMore
+            hasMore={filesQuery.hasNextPage}
+            loading={filesQuery.isFetchingNextPage}
+            onClick={() => void filesQuery.fetchNextPage()}
+            label="Load more files"
           />
         </div>
       )}

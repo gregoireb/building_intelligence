@@ -22,6 +22,11 @@ from backend.core.rbac import (
     strongest_tenant_role,
 )
 from backend.db.database import Connection
+from backend.db.keyset import keyset_condition, limit_clause
+
+# Member lists sort by name (email, else display name, case-insensitive), then user id: a total
+# order usable as a keyset (`sort_key`, `user_id`).
+_MEMBER_SORT_KEY = "lower(coalesce(u.email, u.display_name, ''))"
 
 _MEMBER_COLUMNS = """
     m.user_id, u.email, u.display_name, m.tenant_role, m.can_create_projects, m.managed_by,
@@ -158,20 +163,30 @@ def upsert_tenant_membership(
     return get_tenant_membership(conn, user_id)  # type: ignore[return-value]
 
 
-def list_tenant_members(conn: Connection) -> list[dict[str, Any]]:
-    """Members of the current tenant with their profile and project roles."""
+def list_tenant_members(
+    conn: Connection, *, limit: int | None = None, after: Sequence[Any] | None = None
+) -> list[dict[str, Any]]:
+    """Members of the current tenant with their profile and project roles, by name.
+
+    `limit` / `after`: keyset page, rows after the `(sort_key, user_id)` key `after`.
+    """
+    keyset, keyset_params = keyset_condition((_MEMBER_SORT_KEY, "m.user_id"), after, descending=False)
+    limit_sql, limit_params = limit_clause(limit)
     return conn.execute(
         f"""
-        SELECT {_MEMBER_COLUMNS},
+        SELECT {_MEMBER_COLUMNS}, {_MEMBER_SORT_KEY} AS sort_key,
                COALESCE(jsonb_agg(jsonb_build_object('project_id', pm.project_id, 'project_role', pm.project_role)
                                   ORDER BY pm.project_id) FILTER (WHERE pm.project_id IS NOT NULL),
                         '[]'::jsonb) AS project_roles
         FROM tenant_memberships m
         JOIN users u ON u.id = m.user_id
         LEFT JOIN project_memberships pm ON pm.tenant_id = m.tenant_id AND pm.user_id = m.user_id
+        WHERE {keyset}
         GROUP BY m.tenant_id, m.user_id, u.id
-        ORDER BY lower(coalesce(u.email, u.display_name, '')), m.user_id
-        """
+        ORDER BY {_MEMBER_SORT_KEY}, m.user_id
+        {limit_sql}
+        """,
+        [*keyset_params, *limit_params],
     ).fetchall()
 
 
@@ -261,19 +276,27 @@ def project_roles_for_user(conn: Connection, user_id: UUID) -> dict[int, Project
     return {int(row["project_id"]): ProjectRole(row["project_role"]) for row in rows}
 
 
-def list_project_members(conn: Connection, project_id: int) -> list[dict[str, Any]]:
-    """Members of one project with their profile and tenant role."""
+def list_project_members(
+    conn: Connection, project_id: int, *, limit: int | None = None, after: Sequence[Any] | None = None
+) -> list[dict[str, Any]]:
+    """Members of one project with their profile and tenant role, by name.
+
+    `limit` / `after`: keyset page, rows after the `(sort_key, user_id)` key `after`.
+    """
+    keyset, keyset_params = keyset_condition((_MEMBER_SORT_KEY, "pm.user_id"), after, descending=False)
+    limit_sql, limit_params = limit_clause(limit)
     return conn.execute(
-        """
+        f"""
         SELECT pm.user_id, u.email, u.display_name, pm.project_role, pm.granted_by, pm.granted_at,
-               m.tenant_role, m.status
+               m.tenant_role, m.status, {_MEMBER_SORT_KEY} AS sort_key
         FROM project_memberships pm
         JOIN tenant_memberships m ON m.tenant_id = pm.tenant_id AND m.user_id = pm.user_id
         JOIN users u ON u.id = pm.user_id
-        WHERE pm.project_id = %s
-        ORDER BY lower(coalesce(u.email, u.display_name, '')), pm.user_id
+        WHERE pm.project_id = %s AND {keyset}
+        ORDER BY {_MEMBER_SORT_KEY}, pm.user_id
+        {limit_sql}
         """,
-        (project_id,),
+        [project_id, *keyset_params, *limit_params],
     ).fetchall()
 
 
@@ -326,11 +349,19 @@ def remove_project_member(conn: Connection, project_id: int, user_id: UUID) -> b
 # --------------------------------------------------------------------------- IdP role mappings
 
 
-def list_role_mappings(conn: Connection) -> list[dict[str, Any]]:
-    """The current tenant's IdP group/role -> tenant role mappings."""
+def list_role_mappings(
+    conn: Connection, *, limit: int | None = None, after: Sequence[Any] | None = None
+) -> list[dict[str, Any]]:
+    """The current tenant's IdP group/role -> tenant role mappings, by IdP value (unique).
+
+    `limit` / `after`: keyset page, rows after the `(idp_value,)` key `after`.
+    """
+    keyset, keyset_params = keyset_condition(("idp_value",), after, descending=False)
+    limit_sql, limit_params = limit_clause(limit)
     return conn.execute(
         "SELECT idp_value, tenant_role, can_create_projects, created_by, created_at "
-        "FROM tenant_role_mappings ORDER BY idp_value"
+        f"FROM tenant_role_mappings WHERE {keyset} ORDER BY idp_value {limit_sql}",
+        [*keyset_params, *limit_params],
     ).fetchall()
 
 
