@@ -299,6 +299,16 @@ class Settings(BaseSettings):
     # `python -m backend.auth_maintenance purge` (cron).
     AUTH_PURGE_INTERVAL_SECONDS: int = 0
     AUTH_PURGE_RETENTION_DAYS: int = 7
+    # Audit log retention (backend/core/audit_retention.py, migration core/0016). Each tenant
+    # keeps its audit events AUDIT_RETENTION_DEFAULT_DAYS unless a tenant admin sets another
+    # value within [AUDIT_RETENTION_MIN_DAYS, AUDIT_RETENTION_MAX_DAYS] (the database refuses
+    # less than 7 days whatever the settings). AUDIT_PURGE_INTERVAL_SECONDS > 0 runs the purge
+    # periodically inside the API (advisory lock: one replica at a time); 0 leaves it to
+    # `python -m backend.audit_maintenance purge` (cron).
+    AUDIT_RETENTION_DEFAULT_DAYS: int = 365
+    AUDIT_RETENTION_MIN_DAYS: int = 30
+    AUDIT_RETENTION_MAX_DAYS: int = 3650
+    AUDIT_PURGE_INTERVAL_SECONDS: int = 86_400
 
     @property
     def migration_database_url(self) -> str:
@@ -451,6 +461,21 @@ class Settings(BaseSettings):
         """Purge interval and retention are non-negative."""
         if self.AUTH_PURGE_INTERVAL_SECONDS < 0 or self.AUTH_PURGE_RETENTION_DAYS < 0:
             raise ValueError("AUTH_PURGE_INTERVAL_SECONDS and AUTH_PURGE_RETENTION_DAYS must be >= 0.")
+        return self
+
+    @model_validator(mode="after")
+    def _check_audit_retention_settings(self) -> Settings:
+        """7 <= AUDIT_RETENTION_MIN_DAYS <= AUDIT_RETENTION_DEFAULT_DAYS <= AUDIT_RETENTION_MAX_DAYS <= 36500."""
+        if not (
+            7 <= self.AUDIT_RETENTION_MIN_DAYS <= self.AUDIT_RETENTION_DEFAULT_DAYS
+            <= self.AUDIT_RETENTION_MAX_DAYS <= 36_500
+        ):
+            raise ValueError(
+                "Audit retention must satisfy 7 <= AUDIT_RETENTION_MIN_DAYS <= AUDIT_RETENTION_DEFAULT_DAYS "
+                "<= AUDIT_RETENTION_MAX_DAYS <= 36500."
+            )
+        if self.AUDIT_PURGE_INTERVAL_SECONDS < 0:
+            raise ValueError("AUDIT_PURGE_INTERVAL_SECONDS must be >= 0.")
         return self
 
     @property
