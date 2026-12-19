@@ -73,6 +73,15 @@ def purge_credentials(conn: Connection, retention_seconds: int) -> PurgeCounts:
     )
 
 
+def purge_all_invitations(conn: Connection, retention_seconds: int) -> int:
+    """Delete accepted, revoked or expired invitations older than the retention in every tenant
+    (`local_auth_purge_invitations`, outside `tenant_tx`)."""
+    row = conn.execute(
+        "SELECT local_auth_purge_invitations(%s) AS n", (timedelta(seconds=max(0, retention_seconds)),)
+    ).fetchone()
+    return int(row["n"])
+
+
 def purge_invitations(conn: Connection, retention_seconds: int) -> int:
     """Delete the current tenant's accepted, revoked or expired invitations older than the
     retention (inside `tenant_tx`)."""

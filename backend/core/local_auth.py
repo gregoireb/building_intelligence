@@ -51,7 +51,7 @@ from backend.db import local_accounts as db
 from backend.db.audit import record_event
 from backend.db.database import Connection
 from backend.db.memberships import upsert_tenant_membership
-from backend.db.tenancy import TenantContext, get_tenant_by_slug, tenant_tx
+from backend.db.tenancy import TenantContext, find_tenants_by_ids, get_tenant_by_slug, tenant_tx
 
 logger = logging.getLogger(__name__)
 
@@ -491,7 +491,8 @@ def accept_invitation(
     MFA challenge when the existing account has a second factor (the membership is created)."""
     tenant_id = _parse_invitation_token(token)
     hashed = token_hash(token)
-    tenant_row = conn.execute("SELECT id, slug, status FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
+    tenant_rows = find_tenants_by_ids(conn, [str(tenant_id)])
+    tenant_row = tenant_rows[0] if tenant_rows else None
     if tenant_row is None or tenant_row["status"] != "active":
         raise InvalidTokenError("Invalid or expired invitation.")
     tenant = TenantContext(tenant_id=tenant_id, slug=str(tenant_row["slug"]))

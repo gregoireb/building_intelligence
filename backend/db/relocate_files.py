@@ -8,8 +8,10 @@ Before tenancy, uploads were stored as `<STORAGE_ROOT>/projects/<project id>/fil
 and fills `files.storage_key`. `file_path` is left untouched (read-only, dropped in a later
 release). Idempotent: rows that already have a `storage_key` are skipped, so it can be re-run.
 
-It runs tenant by tenant inside `tenant_tx`, so it works under row-level security with the owner
-role (default: DATABASE_MIGRATION_URL) or the app role. From the repository root:
+It runs tenant by tenant inside `tenant_tx` (declared as a job: every project of the tenant), so it
+works under row-level security. It lists every tenant, which only the owner role (default:
+DATABASE_MIGRATION_URL) or a superuser can do since migration core/0015: the app role is refused.
+From the repository root:
 
     python -m backend.db.relocate_files --dry-run
     python -m backend.db.relocate_files
@@ -53,9 +55,12 @@ class RelocationReport:
 def relocate_files(conn: Connection, *, dry_run: bool = False) -> RelocationReport:
     """Move legacy files of every tenant and set their `storage_key`."""
     report = RelocationReport()
+    if conn.execute("SELECT row_security_active('tenants') AS rls").fetchone()["rls"]:
+        msg = "relocate_files lists every tenant: run it with the owner role (DATABASE_MIGRATION_URL)."
+        raise PermissionError(msg)
     tenants = conn.execute("SELECT id, slug FROM tenants ORDER BY slug").fetchall()
     for tenant_row in tenants:
-        tenant = TenantContext(tenant_id=tenant_row["id"], slug=str(tenant_row["slug"]))
+        tenant = TenantContext(tenant_id=tenant_row["id"], slug=str(tenant_row["slug"])).for_job("relocate_files")
         with tenant_tx(conn, tenant):
             rows = conn.execute(
                 """
@@ -113,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with get_connection(args.database_url or settings.migration_database_url) as conn:
             report = relocate_files(conn, dry_run=args.dry_run)
-    except psycopg.Error as exc:
+    except (psycopg.Error, PermissionError) as exc:
         print(f"ERROR {exc}", file=sys.stderr)
         return 1
     prefix = "would move" if args.dry_run else "moved"

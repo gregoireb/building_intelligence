@@ -17,6 +17,7 @@ from backend.db.audit import record_event
 from backend.db.database import (
     APPEND_ONLY_TABLE_NAMES,
     PRIVATE_TABLE_NAMES,
+    PROJECT_SCOPED_TABLE_NAMES,
     SHARED_TABLE_NAMES,
     TENANT_TABLE_NAMES,
     create_carbon_report,
@@ -35,6 +36,7 @@ from tests.conftest import SeededTenants, ThrowAwayDatabase
 
 # Tables that are deliberately not tenant-owned (read before the tenant is known).
 NOT_TENANT_OWNED = {*SHARED_TABLE_NAMES, "schema_migrations"}
+BREAK_GLASS_QUAL = "( SELECT app_break_glass_active() AS app_break_glass_active)"
 
 
 def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
@@ -207,17 +209,39 @@ def test_every_tenant_table_has_forced_rls_with_both_clauses(connection: psycopg
     for row in tenant_owned:
         assert row["has_tenant_id"], row["relname"]
         assert row["relrowsecurity"] and row["relforcerowsecurity"], row["relname"]
-        policies = connection.execute(
-            "SELECT policyname, permissive, cmd, qual, with_check FROM pg_policies "
-            "WHERE schemaname = 'public' AND tablename = %s",
-            (row["relname"],),
-        ).fetchall()
-        assert policies, row["relname"]
-        for policy in policies:
-            # Only the generic tenant policy: an extra permissive policy would widen access.
+        policies = {
+            policy["policyname"]: policy
+            for policy in connection.execute(
+                "SELECT policyname, permissive, cmd, qual, with_check FROM pg_policies "
+                "WHERE schemaname = 'public' AND tablename = %s",
+                (row["relname"],),
+            ).fetchall()
+        }
+        expected = {"tenant_isolation", "ops_break_glass"}
+        if row["relname"] in PROJECT_SCOPED_TABLE_NAMES:
+            expected.add("project_access")
+        # Exactly these: an extra permissive policy would widen access.
+        assert set(policies) == expected, row["relname"]
+        for policy in policies.values():
             assert policy["cmd"] == "ALL", (row["relname"], policy)
-            assert policy["qual"] == "(tenant_id = app_current_tenant())", (row["relname"], policy)
-            assert policy["with_check"] == "(tenant_id = app_current_tenant())", (row["relname"], policy)
+        tenant_policy, ops_policy = policies["tenant_isolation"], policies["ops_break_glass"]
+        assert tenant_policy["permissive"] == "PERMISSIVE"
+        assert tenant_policy["qual"] == "(tenant_id = app_current_tenant())", row["relname"]
+        assert tenant_policy["with_check"] == "(tenant_id = app_current_tenant())", row["relname"]
+        assert ops_policy["permissive"] == "PERMISSIVE"
+        assert ops_policy["qual"] == BREAK_GLASS_QUAL and ops_policy["with_check"] == BREAK_GLASS_QUAL, row["relname"]
+        if "project_access" in policies:
+            assert policies["project_access"]["permissive"] == "RESTRICTIVE", row["relname"]
+
+
+def test_every_table_with_a_project_has_the_membership_policy(connection: psycopg.Connection) -> None:
+    """A new tenant table carrying project_id must be listed in PROJECT_SCOPED_TABLE_NAMES."""
+    rows = connection.execute(
+        "SELECT table_name FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND column_name = 'project_id' ORDER BY table_name"
+    ).fetchall()
+    # project_memberships is the access control list itself (tenant-scoped only).
+    assert {row["table_name"] for row in rows} - {"project_memberships"} == set(PROJECT_SCOPED_TABLE_NAMES) - {"projects"}
 
 
 def test_shared_tables_carry_no_tenant_data(connection: psycopg.Connection) -> None:
@@ -419,3 +443,4 @@ def test_audit_log_is_append_only(
         assert connection.execute(
             "SELECT outcome FROM audit_events WHERE id = %s", (ids_a["audit_events"],)
         ).fetchone()["outcome"] == "allowed"
+

@@ -6,9 +6,11 @@
    BYPASSRLS (directly or through a role it belongs to), or own application tables, because
    row-level security does not apply to such roles.
 3. The runtime role must be able to read and write every application table.
-   It must only *read* the tenant registry (`tenants`, `tenant_identities`), only insert into
+   It must only *read* the tenant registry (`tenants`, RLS: its own tenant), only insert into
    and read the audit log (`audit_events`), have no privilege at all on the local-account
-   credential tables and be able to execute the `local_auth_*` functions that front them.
+   credential tables, `tenant_identities` and `ops_access_log`, and be able to execute the
+   `local_auth_*` and `tenant_lookup_*` functions that front them. It must not be a member of
+   the break-glass role `bi_ops`.
 4. Every migration on disk is applied unchanged (`backend.db.migrate.verify_migrations`).
 5. The stored embedding dimension matches `EMBEDDING_MODEL`.
 6. Development mode (AUTH_ENABLED=false): the AUTH_DEV_TENANT tenant exists (created with the
@@ -62,6 +64,11 @@ def runtime_role_problems(conn: Connection) -> list[str]:
     if privileged_parents:
         names = ", ".join(row["rolname"] for row in privileged_parents)
         problems.append(f"role '{role['name']}' is a member of superuser/BYPASSRLS role(s): {names}")
+    break_glass = conn.execute(
+        "SELECT 1 FROM pg_roles WHERE rolname = 'bi_ops' AND pg_has_role(current_user, oid, 'MEMBER')"
+    ).fetchone()
+    if break_glass:
+        problems.append(f"role '{role['name']}' is a member of the break-glass role bi_ops")
     if role["rolsuper"]:
         return problems  # a superuser "owns" everything; the ownership check adds nothing
     owned = conn.execute(
@@ -157,7 +164,8 @@ def check_table_privileges(conn: Connection) -> None:
 
 
 def check_credential_privileges(conn: Connection) -> None:
-    """The runtime role must not touch the credential tables directly, only through functions."""
+    """The runtime role must not touch the private tables (credentials, identity mappings,
+    break-glass log) directly, only through functions."""
     readable = conn.execute(
         """
         SELECT t AS name FROM unnest(%s::text[]) AS t
@@ -169,15 +177,16 @@ def check_credential_privileges(conn: Connection) -> None:
     if readable and not settings.DB_ALLOW_PRIVILEGED_RUNTIME_ROLE:
         names = ", ".join(row["name"] for row in readable)
         msg = (
-            f"DATABASE_URL role has privileges on the credential table(s) {names}; it must reach them "
-            "only through the local_auth_* functions. Re-run python -m backend.db.roles."
+            f"DATABASE_URL role has privileges on the private table(s) {names}; it must reach them "
+            "only through the local_auth_* / tenant_lookup_* functions. Re-run python -m backend.db.roles."
         )
         raise UnsafeDatabaseRoleError(msg)
     missing = conn.execute(
         """
         SELECT p.oid::regprocedure::text AS name FROM pg_proc p
         WHERE p.pronamespace = to_regnamespace(current_schema())
-          AND (p.proname LIKE 'local\\_auth\\_%' OR p.proname = 'tenant_set_name')
+          AND (p.proname LIKE 'local\\_auth\\_%' OR p.proname = 'tenant_set_name'
+               OR p.proname LIKE 'tenant\\_lookup\\_%')
           AND NOT has_function_privilege(current_user, p.oid, 'EXECUTE')
         ORDER BY 1
         """

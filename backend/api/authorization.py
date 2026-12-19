@@ -364,9 +364,13 @@ def require_permission(*permissions: str) -> Callable[..., AuthContext]:
 
 
 def load_project_access(conn: Connection, auth: AuthContext, project_id: int) -> ProjectAccess | None:
-    """The caller's access to a project, or None when the project does not exist in the tenant."""
+    """The caller's access to a project, or None when the project does not exist in the tenant.
+
+    Existence is checked with `app_project_exists` (a boolean only): project-membership RLS
+    hides the row from non-members, and the caller still audits a hidden project as a denial.
+    """
     with tenant_tx(conn, auth.tenant, read_only=True):
-        if conn.execute("SELECT 1 FROM projects WHERE id = %s", (project_id,)).fetchone() is None:
+        if not conn.execute("SELECT app_project_exists(%s) AS ok", (project_id,)).fetchone()["ok"]:
             return None
         role = get_project_role(conn, project_id, auth.user_id)
     return ProjectAccess(auth=auth, project_id=project_id, project_role=role, permissions=auth.project_permissions(role))

@@ -38,11 +38,14 @@ TENANT_TABLE_NAMES: tuple[str, ...] = (
 )
 # Tenant tables the runtime role may only INSERT into and SELECT from (migration 0007).
 APPEND_ONLY_TABLE_NAMES: tuple[str, ...] = ("audit_events",)
-# Shared tables read before the tenant is known (no RLS). The runtime role may only read
-# READ_ONLY_TABLE_NAMES; tenants are managed by the owner role (`python -m backend.tenants`).
-READ_ONLY_TABLE_NAMES: tuple[str, ...] = ("tenants", "tenant_identities")
-# Shared credential tables of local accounts (migrations 0008 and 0009, MFA): the runtime role has no privilege
-# at all on them; it reaches them only through the `local_auth_*` SECURITY DEFINER functions.
+# Shared tables the runtime role may only read: the tenant registry, managed by the owner role
+# (`python -m backend.tenants`). Since migration 0015 RLS shows the runtime role only the row of
+# the transaction's tenant; lookups before the tenant is known use the `tenant_lookup_*` functions.
+READ_ONLY_TABLE_NAMES: tuple[str, ...] = ("tenants",)
+# Shared tables on which the runtime role has no privilege at all: the credential tables of local
+# accounts (migrations 0008 and 0009, reached through the `local_auth_*` SECURITY DEFINER
+# functions), the identity mappings of the registry (`tenant_lookup_*` functions) and the
+# break-glass log of `bi_ops` (migration 0015).
 PRIVATE_TABLE_NAMES: tuple[str, ...] = (
     "local_credentials",
     "refresh_token_families",
@@ -51,6 +54,19 @@ PRIVATE_TABLE_NAMES: tuple[str, ...] = (
     "local_mfa_totp",
     "local_mfa_recovery_codes",
     "local_mfa_challenges",
+    "tenant_identities",
+    "ops_access_log",
+)
+# Tenant tables carrying `project_id` with the RESTRICTIVE `project_access` policy (migration
+# 0015): rows of a project are visible only to its members, tenant-wide roles and declared jobs.
+PROJECT_SCOPED_TABLE_NAMES: tuple[str, ...] = (
+    "projects",
+    "files",
+    "chunks",
+    "chunk_embeddings",
+    "chat_messages",
+    "carbon_reports",
+    "pipeline_runs",
 )
 SHARED_TABLE_NAMES: tuple[str, ...] = (*READ_ONLY_TABLE_NAMES, "users", "user_identities", *PRIVATE_TABLE_NAMES)
 TABLE_NAMES: tuple[str, ...] = (*TENANT_TABLE_NAMES, *SHARED_TABLE_NAMES)
@@ -157,12 +173,19 @@ def create_project(
     description: str | None = None,
     address: str | None = None,
 ) -> int:
-    """Insert one project and return its id."""
-    return _insert_returning_id(
-        connection,
-        "INSERT INTO projects (name, description, address) VALUES (%s, %s, %s)",
-        (name, description, address),
+    """Insert one project and return its id.
+
+    The id is reserved first and the row inserted without `RETURNING`: with project-membership
+    RLS (migration 0015) the creator may not see the row until they are added as its member.
+    """
+    project_id = int(
+        connection.execute("SELECT nextval(pg_get_serial_sequence('projects', 'id')) AS id").fetchone()["id"]
     )
+    connection.execute(
+        "INSERT INTO projects (id, name, description, address) VALUES (%s, %s, %s, %s)",
+        (project_id, name, description, address),
+    )
+    return project_id
 
 
 def get_project(connection: Connection, project_id: int) -> dict[str, Any] | None:

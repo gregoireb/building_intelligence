@@ -171,6 +171,7 @@ def embed_project_chunks(
     file_id: int | None = None,
 ) -> int:
     """Embed already-persisted project chunks that do not yet have vectors."""
+    tenant = tenant.for_job("ingestion")
     with tenant_tx(conn, tenant):
         pending_chunks = _load_unembedded_chunks(conn, project_id, source_type=source_type, file_id=file_id)
     if not pending_chunks:
@@ -211,6 +212,7 @@ def ingest_project_address(
     embed_vectors: bool = True,
 ) -> dict[str, Any]:
     """Enrich one project from its address and optionally embed persisted chunks."""
+    tenant = tenant.for_job("ingestion")
     start = time.perf_counter()
     source_type = SourceType.API
     chunk_count = 0
@@ -299,6 +301,9 @@ async def ingest_file(
        run audit row.
     6. Trigger post-ingestion retrieval refresh hook.
     """
+    # Background job: declared, so the project-membership RLS policies let it work on the project
+    # whatever the uploader's memberships when it runs (migration 0015).
+    tenant = tenant.for_job("ingestion")
     start = time.perf_counter()
     timeout = _get_timeout_seconds()
     with tenant_tx(conn, tenant):

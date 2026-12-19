@@ -49,7 +49,7 @@ from backend.db.memberships import (
     update_tenant_membership,
     upsert_role_mapping,
 )
-from backend.db.tenancy import get_tenant_by_slug, rename_current_tenant, tenant_tx
+from backend.db.tenancy import get_current_tenant, rename_current_tenant, tenant_tx
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 ManageUsers = Annotated[AuthContext, Depends(require_permission("tenant.manage_users"))]
@@ -107,7 +107,8 @@ def _member(conn: RequestConnection, auth: AuthContext, user_id: UUID) -> Tenant
 @router.get("/tenant", response_model=TenantSettings)
 def get_tenant_settings(conn: RequestConnection, auth: ManageSettings) -> TenantSettings:
     """The active tenant (id, slug, display name)."""
-    row = get_tenant_by_slug(conn, auth.tenant.slug)
+    with tenant_tx(conn, auth.tenant, read_only=True):
+        row = get_current_tenant(conn)
     if row is None or row["id"] != auth.tenant_id:  # pragma: no cover - resolved for this request
         raise HTTPException(status_code=404, detail="Tenant not found.")
     return TenantSettings(id=str(row["id"]), slug=str(row["slug"]), name=str(row["name"]))
