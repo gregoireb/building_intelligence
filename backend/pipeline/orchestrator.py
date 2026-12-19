@@ -29,6 +29,7 @@ from backend.db.tenancy import TenantContext, tenant_tx
 from backend.modules import registry
 from backend.modules.base import ChunksPersistedEvent
 from backend.pipeline.connectors.base import Chunk, ConnectorStatus, DataConnector, ExtractionResult
+from backend.pipeline.sandbox import run_connector
 from backend.rag.embedder import embed_chunks, store_embeddings
 
 logger = logging.getLogger(__name__)
@@ -291,8 +292,9 @@ async def ingest_file(
     Flow:
     1. Mark the file `processing` (own transaction).
     2. Detect source type from file content/extension and pick the connector.
-    3. Run connector lifecycle (`extract -> validate -> to_chunks`) in a worker thread, with a
-       timeout and no transaction open.
+    3. Run connector lifecycle (`extract -> validate -> to_chunks`) with a timeout and no
+       transaction open: file connectors in the parser sandbox (`backend/pipeline/sandbox.py`,
+       a resource-limited child process), others in a worker thread.
     4. Embed chunk texts in batch (no transaction open).
     5. In one tenant transaction: persist chunks and vectors, fire the enabled modules'
        `on_chunks_persisted` hooks (carbon reports for IFC), the file status and the pipeline
@@ -328,9 +330,10 @@ async def ingest_file(
         }
 
     try:
-        # Connector extraction can take seconds: run it in a worker thread with a timeout so
-        # request handlers are never blocked, and without holding a transaction.
-        result: ExtractionResult = await asyncio.wait_for(asyncio.to_thread(connector.run), timeout=timeout)
+        # Connector extraction can take seconds: run it with a timeout, without holding a
+        # transaction, and for untrusted files in the resource-limited parser sandbox (a child
+        # process), so request handlers are never blocked and a hostile file cannot crash the API.
+        result: ExtractionResult = await run_connector(connector, timeout)
     except asyncio.TimeoutError:
         duration_ms = int((time.perf_counter() - start) * 1000)
         error_msg = f"Ingestion timed out after {timeout} seconds."

@@ -132,6 +132,11 @@ def security_warnings(config: Settings) -> list[str]:
     warnings.extend(_rate_limit_warnings(config))
     if config.UPLOAD_SCAN == "none":
         warnings.append("UPLOAD_SCAN=none: uploads are not scanned for malware (set UPLOAD_SCAN=clamav).")
+    if not config.PARSER_SANDBOX_ENABLED:
+        warnings.append(
+            "PARSER_SANDBOX_ENABLED=false: untrusted PDF/IFC files are parsed inside the API process "
+            "without resource limits."
+        )
     return warnings
 
 

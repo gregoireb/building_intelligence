@@ -121,6 +121,18 @@ class Settings(BaseSettings):
     # `auto` rejects in staging/prod and accepts in dev/test, `reject` always answers 503,
     # `accept` stores the file unscanned (logged and audited; refused in staging/prod).
     UPLOAD_SCAN_ON_ERROR: Literal["auto", "reject", "accept"] = "auto"
+
+    # Sandboxed parsing: PDF/IFC connectors run in a child process with resource limits, so a
+    # malicious or huge file cannot take down the API worker. The wall-clock limit is
+    # PIPELINE_TIMEOUT_SECONDS.
+    PARSER_SANDBOX_ENABLED: bool = True
+    # CPU seconds (RLIMIT_CPU), address space in MB (RLIMIT_AS, Linux only; 0: no limit), and the
+    # size of any file the parser writes, e.g. OCR temporary images (RLIMIT_FSIZE).
+    PARSER_SANDBOX_CPU_SECONDS: int = 600
+    PARSER_SANDBOX_MEMORY_MB: int = 3072
+    PARSER_SANDBOX_MAX_FILE_WRITE_MB: int = 512
+    # Largest result (JSON chunks) accepted from the parser process.
+    PARSER_SANDBOX_MAX_OUTPUT_MB: int = 256
     # Root of stored files. Layout: <STORAGE_ROOT>/tenants/<tenant id>/projects/<project id>/
     # files/<file id>_<name>; the database stores the path relative to this root (`storage_key`).
     STORAGE_ROOT: Path = DATA_DIR
@@ -408,11 +420,15 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _check_upload_hardening_settings(self) -> Settings:
-        """Scanner port and timeout must be usable values."""
+        """Scanner port/timeout and sandbox limits must be usable values."""
         if not 0 < self.CLAMAV_PORT < 65536 or self.CLAMAV_TIMEOUT_SECONDS <= 0:
             raise ValueError("CLAMAV_PORT must be a TCP port and CLAMAV_TIMEOUT_SECONDS positive.")
         if self.UPLOAD_SCAN == "clamav" and not self.CLAMAV_HOST.strip():
             raise ValueError("UPLOAD_SCAN=clamav requires CLAMAV_HOST.")
+        if min(self.PARSER_SANDBOX_CPU_SECONDS, self.PARSER_SANDBOX_MAX_FILE_WRITE_MB) < 1:
+            raise ValueError("PARSER_SANDBOX_CPU_SECONDS and PARSER_SANDBOX_MAX_FILE_WRITE_MB must be >= 1.")
+        if self.PARSER_SANDBOX_MEMORY_MB < 0 or self.PARSER_SANDBOX_MAX_OUTPUT_MB < 1:
+            raise ValueError("PARSER_SANDBOX_MEMORY_MB must be >= 0 and PARSER_SANDBOX_MAX_OUTPUT_MB >= 1.")
         return self
 
     @model_validator(mode="after")

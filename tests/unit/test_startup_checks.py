@@ -146,6 +146,7 @@ def test_upload_scanner_fail_open_refuses_prod() -> None:
     enforce_security_baseline(_settings(ENVIRONMENT="dev", UPLOAD_SCAN="clamav", UPLOAD_SCAN_ON_ERROR="accept"))
 
 
-def test_upload_scan_warnings() -> None:
+def test_upload_scan_and_parser_sandbox_warnings() -> None:
     assert any("UPLOAD_SCAN=none" in w for w in security_warnings(_settings()))
+    assert any("PARSER_SANDBOX_ENABLED=false" in w for w in security_warnings(_settings(PARSER_SANDBOX_ENABLED=False)))
     assert not any("UPLOAD_SCAN" in w for w in security_warnings(_settings(UPLOAD_SCAN="clamav")))
