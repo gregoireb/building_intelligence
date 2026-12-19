@@ -34,6 +34,7 @@ TENANT_TABLE_NAMES: tuple[str, ...] = (
     "audit_events",
     "tenant_invitations",
     "tenant_modules",
+    "tenant_audit_settings",
     "tenant_security_policies",
 )
 # Tenant tables the runtime role may only INSERT into and SELECT from (migration 0007).

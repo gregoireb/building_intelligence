@@ -71,6 +71,7 @@ def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
         policy = conn.execute(
             "INSERT INTO tenant_security_policies (mfa_required) VALUES (true) RETURNING tenant_id"
         ).fetchone()["tenant_id"]
+        conn.execute("INSERT INTO tenant_audit_settings (retention_days) VALUES (90)")
     return {
         "projects": project,
         "files": file_id,
@@ -87,6 +88,7 @@ def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
         "tenant_invitations": invitation,
         "tenant_modules": module_key,
         "tenant_security_policies": policy,
+        "tenant_audit_settings": policy,
     }
 
 
@@ -152,6 +154,10 @@ def _foreign_insert(table: str, other: dict[str, int], tenant_id: Any) -> tuple[
             "INSERT INTO tenant_security_policies (tenant_id, mfa_required) VALUES (%s, false)",
             (tenant_id,),
         ),
+        "tenant_audit_settings": (
+            "INSERT INTO tenant_audit_settings (tenant_id, retention_days) VALUES (%s, 7)",
+            (tenant_id,),
+        ),
     }
     return statements[table]
 
@@ -164,6 +170,7 @@ def _id_column(table: str) -> str:
         "tenant_role_mappings": "idp_value",
         "tenant_modules": "module_key",
         "tenant_security_policies": "tenant_id",
+        "tenant_audit_settings": "tenant_id",
     }.get(table, "id")
 
 
@@ -176,6 +183,7 @@ NO_TENANT_PARENT = {
     "tenant_invitations",
     "tenant_modules",
     "tenant_security_policies",
+    "tenant_audit_settings",
 }
 # Tables the app role cannot UPDATE or DELETE at all (audit log).
 REWRITABLE_TENANT_TABLES = [t for t in TENANT_TABLE_NAMES if t not in APPEND_ONLY_TABLE_NAMES]
