@@ -147,3 +147,21 @@ class AuditEvent(BaseModel):
     at: str
     request_id: str | None = None
     details: dict = Field(default_factory=dict)
+
+
+class AuditRetention(BaseModel):
+    """The tenant's audit log retention (events older than this are purged)."""
+
+    retention_days: int = Field(description="Effective retention in days.")
+    is_default: bool = Field(description="True when the tenant uses the deployment default.")
+    default_days: int
+    min_days: int
+    max_days: int
+    updated_by: str | None = None
+    updated_at: str | None = None
+
+
+class AuditRetentionUpdate(BaseModel):
+    retention_days: int | None = Field(
+        description="Retention in days within [min_days, max_days]; null restores the deployment default.",
+    )
