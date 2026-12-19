@@ -124,6 +124,11 @@ hits are merged by distance (top `AGENT_RETRIEVAL_TOP_K`). A corpus hit carries
 ask the model to cite the corpus and licence. Chat `sources` entries of type `corpus_chunk`
 carry the same `corpus` object, and provenance bundles add a `corpus` entry to each corpus source.
 
+UI: Administration > Licensed corpora (tenant admins, shown when the module is on) creates and
+deletes corpora and their documents; the project **Norms** tab lists the corpora and lets users
+with `corpora.enable_for_project` switch them on or off; chat sources from a corpus are labelled
+`NORM - <corpus> (licensed corpus; licence: ...)`.
+
 Limitations: stored chat citations are not purged when a corpus is deleted or expires (they hold
 ids and licence metadata, not corpus text; the bundle then reports the chunk as unavailable); no
 per-tenant LLM provider override for licensed content yet; eval datasets never include corpora.

@@ -8,6 +8,10 @@ import type {
   ChatMessage,
   ChatResponse,
   ChatScope,
+  Corpus,
+  CorpusCreate,
+  CorpusFile,
+  ProjectCorpus,
   ProvenanceBundleFormat,
   AuthConfig,
   CurrentUser,
@@ -395,6 +399,49 @@ export async function getModules(): Promise<ModuleInfo[]> {
 
 export async function setModuleEnabled(key: string, enabled: boolean): Promise<ModuleInfo> {
   const { data } = await api.put<ModuleInfo>(`/api/v1/admin/modules/${encodeURIComponent(key)}`, { enabled })
+  return data
+}
+
+// --------------------------------------------------------------------------- licensed corpora (#85)
+
+export async function getCorpora(): Promise<Corpus[]> {
+  const { data } = await api.get<Corpus[]>('/api/v1/corpora')
+  return data
+}
+
+export async function createCorpus(payload: CorpusCreate): Promise<Corpus> {
+  const { data } = await api.post<Corpus>('/api/v1/corpora', payload)
+  return data
+}
+
+export async function deleteCorpus(corpusId: number): Promise<void> {
+  await api.delete(`/api/v1/corpora/${corpusId}`)
+}
+
+export async function getCorpusFiles(corpusId: number): Promise<CorpusFile[]> {
+  const { data } = await api.get<CorpusFile[]>(`/api/v1/corpora/${corpusId}/files`)
+  return data
+}
+
+export async function uploadCorpusFile(corpusId: number, file: File): Promise<CorpusFile> {
+  const formData = new FormData()
+  formData.append('uploaded_file', file)
+  const { data } = await api.post<CorpusFile>(`/api/v1/corpora/${corpusId}/files`, formData)
+  return data
+}
+
+export async function deleteCorpusFile(corpusId: number, fileId: number): Promise<void> {
+  await api.delete(`/api/v1/corpora/${corpusId}/files/${fileId}`)
+}
+
+export async function getProjectCorpora(projectId: number): Promise<ProjectCorpus[]> {
+  const { data } = await api.get<ProjectCorpus[]>(`/api/v1/projects/${projectId}/corpora`)
+  return data
+}
+
+export async function setProjectCorpusEnabled(projectId: number, corpusId: number, enabled: boolean): Promise<ProjectCorpus> {
+  const url = `/api/v1/projects/${projectId}/corpora/${corpusId}`
+  const { data } = enabled ? await api.put<ProjectCorpus>(url) : await api.delete<ProjectCorpus>(url)
   return data
 }
 

@@ -43,6 +43,17 @@ export interface SourceChunk {
   page?: number | null
   storey?: string | null
   score?: number | null
+  /** Set when the chunk comes from a licensed corpus (`source_type` `corpus_chunk`). */
+  corpus?: CorpusCitation | null
+}
+
+export interface CorpusCitation {
+  corpus_id: number
+  corpus_name: string
+  licence_name: string
+  licensor?: string | null
+  licence_expires_at?: string | null
+  document?: string | null
 }
 
 // Machine-readable marker of AI-generated content (EU AI Act Art. 50).
@@ -346,4 +357,58 @@ export interface MfaEnrollment {
 
 export interface MfaConfirmation extends TokenResponse {
   recovery_codes: string[]
+}
+
+// --------------------------------------------------------------------------- licensed corpora (#85)
+
+export interface Corpus {
+  id: number
+  name: string
+  description?: string | null
+  licence_name: string
+  licensor?: string | null
+  licence_expires_at?: string | null
+  licence_notes?: string | null
+  licence_active: boolean
+  file_count: number
+  chunk_count: number
+  project_count: number
+  created_by?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface CorpusCreate {
+  name: string
+  licence_name: string
+  description?: string | null
+  licensor?: string | null
+  licence_expires_at?: string | null
+  licence_notes?: string | null
+}
+
+export interface CorpusFile {
+  id: number
+  corpus_id: number
+  filename: string
+  file_type: string
+  status: string
+  chunk_count: number
+  error_msg?: string | null
+  sha256?: string | null
+  uploaded_by?: string | null
+  created_at: string
+  processed_at?: string | null
+}
+
+export interface ProjectCorpus {
+  id: number
+  name: string
+  description?: string | null
+  licence_name: string
+  licensor?: string | null
+  licence_expires_at?: string | null
+  licence_active: boolean
+  enabled: boolean
+  enabled_at?: string | null
 }
