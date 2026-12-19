@@ -27,7 +27,8 @@ BUNDLE_FORMAT = "building-intelligence/answer-provenance"
 BUNDLE_FORMAT_VERSION = 1
 
 # Stored `sources[].source_type` values that reference a chunk id in `source_id`.
-CHUNK_SOURCE_TYPES = frozenset({"chunk"} | {member.value for member in SourceType})
+# `corpus_chunk`: a chunk of a licensed corpus (ids share the chunk sequence, see core/0014).
+CHUNK_SOURCE_TYPES = frozenset({"chunk", "corpus_chunk"} | {member.value for member in SourceType})
 
 FileHashResolver = Callable[[dict[str, Any]], tuple[str | None, str]]
 
@@ -128,6 +129,20 @@ def _source_entry(
         "unchanged_since_answer": (hash_at_answer == current_hash) if hash_at_answer else None,
         "distance": recorded.get("distance") if recorded else None,
         "file": file_entry,
+        "corpus": _corpus_entry(row),
+    }
+
+
+def _corpus_entry(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Corpus and licence of a licensed-corpus chunk (None for project chunks)."""
+    if row.get("corpus_id") is None:
+        return None
+    return {
+        "corpus_id": int(row["corpus_id"]),
+        "corpus_name": row.get("corpus_name"),
+        "licence_name": row.get("licence_name"),
+        "licensor": row.get("licensor"),
+        "licence_expires_at": _iso(row.get("licence_expires_at")),
     }
 
 

@@ -8,10 +8,11 @@ from typing import Any
 from langchain_core.tools import BaseTool, tool
 
 from backend.core.config import settings
+from backend.db.corpora import CORPUS_CHUNK_SOURCE_TYPE, citation_label
 from backend.db.database import json_value
 from backend.modules.base import ToolContext
 from backend.rag.embedder import embed_text
-from backend.rag.tooling import ToolQuery, read_only_tool_tx, search_project_chunks
+from backend.rag.tooling import CORPORA_MODULE_KEY, ToolQuery, read_only_tool_tx, search_project_chunks
 
 _SQL_METRICS_QUERY = """
     WITH m AS (
@@ -43,28 +44,38 @@ _SQL_METRICS_QUERY = """
 
 def vector_search_tool(ctx: ToolContext) -> BaseTool:
     conn, tenant, project_id = ctx.conn, ctx.tenant, ctx.project_id
+    include_corpora = None if ctx.modules is None else CORPORA_MODULE_KEY in ctx.modules
 
     @tool("vector_search", args_schema=ToolQuery)
     def vector_search(query: str) -> str:
-        """Retrieve semantically similar chunks (pgvector) for narrative questions."""
+        """Retrieve semantically similar chunks (pgvector) for narrative questions. Results with a
+        `corpus` field come from a licensed norms corpus: cite its corpus name and licence."""
         query_embedding = embed_text(query)  # before the transaction: no DB work while encoding
         with read_only_tool_tx(conn, tenant):
             result, distances_available = search_project_chunks(
-                conn, project_id, query_embedding, limit=int(settings.AGENT_RETRIEVAL_TOP_K)
+                conn,
+                project_id,
+                query_embedding,
+                limit=int(settings.AGENT_RETRIEVAL_TOP_K),
+                include_corpora=include_corpora,
             )
-        rows = [
-            {
+        rows = []
+        sources = []
+        for row in result:
+            item: dict[str, Any] = {
                 "id": int(row["id"]),
                 "text": str(row["text"]),
                 "metadata": json_value(row["metadata"], {}),
                 "distance": float(row["distance"]) if distances_available else None,
             }
-            for row in result
-        ]
-        response_payload = {
-            "results": rows,
-            "sources": [{"type": "chunk", "id": item["id"]} for item in rows],
-        }
+            corpus = row.get("corpus")
+            if corpus:
+                item["corpus"] = {**corpus, "cite_as": citation_label(corpus)}
+                sources.append({"type": CORPUS_CHUNK_SOURCE_TYPE, "id": item["id"], "corpus": corpus})
+            else:
+                sources.append({"type": "chunk", "id": item["id"]})
+            rows.append(item)
+        response_payload = {"results": rows, "sources": sources}
         return json.dumps(response_payload, ensure_ascii=False)
 
     return vector_search

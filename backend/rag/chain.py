@@ -13,6 +13,7 @@ from langchain_core.tools import BaseTool
 from langgraph.prebuilt import create_react_agent
 
 from backend.core.config import settings
+from backend.db.corpora import CORPUS_CHUNK_SOURCE_TYPE, citation_label
 from backend.db.database import Connection, json_value
 from backend.db.modules import enabled_module_keys
 from backend.db.tenancy import TenantContext, tenant_tx
@@ -182,10 +183,16 @@ def _build_grounded_fallback_answer(
     source_refs: list[dict[str, Any]] = []
     for row in rows:
         chunk_id = int(row["id"])
-        source_refs.append({"type": "chunk", "id": chunk_id})
+        corpus = row.get("corpus")
         text = str(row["text"]).strip()
+        if corpus:
+            source_refs.append({"type": CORPUS_CHUNK_SOURCE_TYPE, "id": chunk_id, "corpus": corpus})
+            label = f"[chunk {chunk_id} | {citation_label(corpus)}]"
+        else:
+            source_refs.append({"type": "chunk", "id": chunk_id})
+            label = f"[chunk {chunk_id}]"
         if text:
-            context_blocks.append(f"[chunk {chunk_id}] {text}")
+            context_blocks.append(f"{label} {text}")
 
     prompt = GROUNDED_FALLBACK_TEMPLATE.format(
         question=question, facts=facts, context="\n\n".join(context_blocks)
@@ -305,7 +312,7 @@ def _build_tools(
     if modules is None:
         with tenant_tx(conn, tenant, read_only=True):
             modules = enabled_module_keys(conn)
-    context = ToolContext(conn=conn, tenant=tenant, project_id=int(project_id))
+    context = ToolContext(conn=conn, tenant=tenant, project_id=int(project_id), modules=frozenset(modules))
     return [
         spec.factory(context)
         for spec in registry.tool_specs(modules)
