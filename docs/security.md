@@ -345,6 +345,50 @@ Set `CSP_API_ORIGIN` (defaults to `http://localhost:${API_PORT}`) and, with logi
 Downloads that need the bearer token (chat export, answer provenance bundles, cadastre KML) are fetched through the API client
 as blobs, never through plain links.
 
+### Third-party licence registry (`licences/registry.yaml`, `backend/licence_check.py`)
+
+Datasets, emission-factor databases, model weights, LLM services and runtime components that
+package metadata does not cover are listed in `licences/registry.yaml` with their licence, source
+URL, usage and a `commercial_use` flag. `backend/licence_check.py` runs in CI (backend job:
+registry + installed Python packages pinned by `backend/uv.lock`; frontend job: npm production
+packages of `frontend/package-lock.json`, licences read from the lockfile or `node_modules`) and
+fails when:
+
+- an `in-use` registry entry has a forbidden licence or `commercial_use: false`;
+- a dependency is blocked (Ultralytics YOLO, AGPL-3.0), whatever its metadata says;
+- a dependency declares a forbidden licence: AGPL, SSPL, non-commercial (CC-BY-NC, "Other
+  (Non-Commercial)" such as CODEBRIM), research-, academic- or educational-only;
+- a dependency declares no licence and has no `overrides` entry.
+
+The forbidden families live in the checker, not in the registry, so a registry edit cannot relax
+the policy. A known case is accepted only through an `exception` with a `reason` and a
+`review_by` date; once the date passes the check fails again. Current exceptions (see
+[What is planned](#what-is-planned)): ICE v3 emission factors, PyMuPDF (AGPL-3.0) and the
+`redis:7` image (RSALv2/SSPL since 7.4).
+
+Run it locally:
+
+```bash
+cd backend && uv run python licence_check.py --skip-npm      # registry + Python
+cd frontend && npm ci && uv run --no-project --with pyyaml python ../backend/licence_check.py --skip-python
+```
+
+**Adding a dataset, model or service.** Before using it, add an entry under `entries`:
+
+```yaml
+  - name: RF-DETR Small
+    kind: model            # dataset | emission-factors | model | service | runtime
+    licence: Apache-2.0    # SPDX id when there is one, otherwise the licence's own name
+    source: https://roboflow.com/model-licenses/rf-detr
+    usage: Defect detection (vision module).
+    commercial_use: true   # read the licence: SaaS, API and derived-weights clauses
+    status: in-use         # or rejected, with a `reason`, to record a refused candidate
+```
+
+Check each variant (model sizes and dataset mirrors can carry different licences). A new Python or
+npm dependency needs no entry unless its metadata has no licence (`overrides`, with a source URL)
+or it is forbidden but must be kept for a while (`exceptions`, with a reason and `review_by`).
+
 ### Production checklist
 
 1. `ENVIRONMENT=prod`, `AUTH_ENABLED=true` with `OIDC_*` set (and/or `LOCAL_AUTH_ENABLED=true` with
@@ -376,3 +420,4 @@ as blobs, never through plain links.
 | Per-module enablement so disabled features are unreachable | [ADR 0003](adr/0003-module-registry.md) |
 | Pagination on list endpoints | - |
 | Non-root containers, malware scanning of uploads, sandboxed parsing of untrusted files | - |
+| Clear the licence exceptions: licensed or open emission factors instead of ICE v3 (educational-only terms), PyMuPDF replaced (pypdfium2, pdfplumber) or commercially licensed, `valkey/valkey` or `redis:7.2` instead of `redis:7` | [Licence registry](#third-party-licence-registry-licencesregistryyaml-backendlicence_checkpy) |
