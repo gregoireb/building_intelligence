@@ -40,15 +40,46 @@ services:
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:-building}
 
+  # Malware scanner for uploads (clamd), off by default: `docker compose --profile clamav up -d`,
+  # then UPLOAD_SCAN=clamav in .env (the backend container reaches it as clamav:3310; a backend
+  # run on the host uses CLAMAV_HOST=localhost). The first start downloads the signatures (a few
+  # minutes, ~300 MB, kept in the clamav-db volume); freshclam then updates them. The stream
+  # limit must exceed MAX_UPLOAD_SIZE_MB, otherwise large files are refused as unscannable.
+  clamav:
+    image: clamav/clamav-debian:stable
+    profiles: ["clamav"]
+    environment:
+      CLAMD_CONF_StreamMaxLength: ${CLAMAV_STREAM_MAX_LENGTH:-110M}
+      CLAMD_CONF_MaxFileSize: ${CLAMAV_STREAM_MAX_LENGTH:-110M}
+      CLAMD_CONF_MaxScanSize: ${CLAMAV_MAX_SCAN_SIZE:-400M}
+    ports:
+      - "127.0.0.1:${CLAMAV_PORT:-3310}:3310"
+    volumes:
+      - clamav-db:/var/lib/clamav
+
   backend:
     build:
       context: .
       dockerfile: backend/Dockerfile
+      args:
+        # Owner of the files written to ./data (set to `id -u` / `id -g` on a Linux host).
+        APP_UID: ${APP_UID:-10001}
+        APP_GID: ${APP_GID:-10001}
     ports:
       - "${API_PORT:-8000}:8000"
     volumes:
       - ./data:/app/data
-      - hf-cache:/root/.cache/huggingface
+      - hf-cache:/app/models/huggingface
+    # Non-root (Dockerfile USER), read-only root filesystem, no Linux capabilities, no privilege
+    # escalation. Writable: ./data (uploads), the model cache volume and a /tmp tmpfs (OCR images,
+    # parser sandbox working directories).
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     env_file:
       - .env
     environment:
@@ -59,6 +90,8 @@ services:
       # Local stack: apply pending migrations at startup. Production: run
       # `python -m backend.db.migrate upgrade` as a deploy step and keep "verify".
       DB_MIGRATE_ON_STARTUP: ${DB_MIGRATE_ON_STARTUP:-apply}
+      # Used only with UPLOAD_SCAN=clamav (service of the `clamav` profile).
+      CLAMAV_HOST: ${COMPOSE_CLAMAV_HOST:-clamav}
     depends_on:
       db:
         condition: service_healthy
@@ -84,7 +117,17 @@ services:
       CSP_API_ORIGIN: ${CSP_API_ORIGIN:-http://localhost:${API_PORT:-8000}}
       CSP_OIDC_ORIGIN: ${CSP_OIDC_ORIGIN:-}
     ports:
-      - "${FRONTEND_PORT:-5173}:80"
+      - "${FRONTEND_PORT:-5173}:8080"
+    # nginx-unprivileged (uid 101, port 8080): read-only root filesystem; the rendered config and
+    # nginx's pid/temp files go to tmpfs mounts.
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /etc/nginx/conf.d:uid=101,gid=101
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       backend:
         condition: service_healthy
@@ -92,3 +135,4 @@ services:
 volumes:
   pgdata:
   hf-cache:
+  clamav-db:
