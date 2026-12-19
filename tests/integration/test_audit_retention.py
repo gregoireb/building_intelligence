@@ -128,13 +128,12 @@ def test_purge_job_covers_every_tenant_and_skips_when_locked(
         assert audit_retention.purge(database_url) is None
         assert audit_maintenance.main(["--database-url", database_url, "purge"]) == 0
         assert "Skipped" in capsys.readouterr().out
-    results = {r.slug: r for r in audit_retention.purge(database_url)}
-    assert results["tenant-a"].deleted == 1 and results["tenant-b"].deleted == 1
-    assert results["tenant-a"].retention_days == 30
+    totals = audit_retention.purge(database_url)
+    assert totals.deleted == 2 and totals.tenants >= 2
     for tenant in (two_tenants.a, two_tenants.b):
         assert _actions(connection, tenant) == ["kept", "audit.purge"]
     assert audit_maintenance.main(["--database-url", database_url, "purge"]) == 0
-    assert "tenant-a: 0 event(s) deleted (retention 30 days)" in capsys.readouterr().out
+    assert "0 event(s) deleted across" in capsys.readouterr().out
 
 
 # --------------------------------------------------------------------------- API
@@ -303,8 +302,7 @@ def test_retention_change_is_applied_by_the_next_purge(api: Api, database_url: s
     assert api.client.put(
         "/api/v1/admin/audit-retention", json={"retention_days": 30}, headers=api.admin
     ).status_code == 200
-    results = {r.slug: r for r in audit_retention.purge(database_url)}
-    assert results["tenant-a"].deleted == 1 and results["tenant-b"].deleted == 0
+    assert audit_retention.purge(database_url).deleted == 1  # tenant A's (30 days), not B's (default)
     purges = api.events("audit.purge")
     assert len(purges) == 1 and purges[0]["details"]["retention_days"] == 30
     assert api.client.get(

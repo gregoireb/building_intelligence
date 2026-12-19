@@ -532,6 +532,8 @@ def _project_rows(conn: psycopg.Connection, project: int, slug: str) -> None:
     create_chat_message(conn, project, "user", "question")
     create_carbon_report(conn, project, file_id, "concrete", 1.0, 2.0, "ICE v3")
     create_pipeline_run(conn, project, file_id, "success")
+    corpus = create_corpus(conn, {"name": f"Norms of {slug}", "licence_name": "licence"})
+    enable_corpus_for_project(conn, project, corpus)
 
 
 @pytest.fixture()

@@ -30,6 +30,16 @@ ALTER TABLE tenant_audit_settings FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON tenant_audit_settings
     USING (tenant_id = app_current_tenant())
     WITH CHECK (tenant_id = app_current_tenant());
+-- Break-glass access for bi_ops (migration 0015), as on every tenant table.
+CREATE POLICY ops_break_glass ON tenant_audit_settings
+    USING ((SELECT app_break_glass_active()))
+    WITH CHECK ((SELECT app_break_glass_active()));
+DO $$
+BEGIN
+    IF to_regrole('bi_ops') IS NOT NULL THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON tenant_audit_settings TO bi_ops;
+    END IF;
+END $$;
 
 -- Purge and date-range export scan by time.
 CREATE INDEX idx_audit_events_tenant_at ON audit_events (tenant_id, at);
@@ -73,6 +83,30 @@ BEGIN
     RETURN NEXT;
 END $$;
 
+-- Every tenant in one call, for the purge job: the runtime role cannot list the tenant registry
+-- (migration 0015), so the loop runs on the owner side (like local_auth_purge_invitations) and only
+-- totals come back; each tenant's own `audit.purge` event carries its detail.
+CREATE FUNCTION audit_events_purge_all(p_default_days INTEGER)
+RETURNS TABLE (tenant_count INTEGER, deleted_count BIGINT)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_previous TEXT := current_setting('app.tenant_id', true);
+    v_tenant   UUID;
+    v_deleted  BIGINT;
+BEGIN
+    tenant_count := 0;
+    deleted_count := 0;
+    FOR v_tenant IN SELECT t.id FROM tenants t ORDER BY t.slug LOOP
+        PERFORM set_config('app.tenant_id', v_tenant::TEXT, true);
+        SELECT p.deleted INTO v_deleted FROM audit_events_purge(p_default_days) p;
+        tenant_count := tenant_count + 1;
+        deleted_count := deleted_count + v_deleted;
+    END LOOP;
+    PERFORM set_config('app.tenant_id', coalesce(v_previous, ''), true);
+    RETURN NEXT;
+END $$;
+
 -- Privileges: as in 0008/0011, only the runtime role (every role holding INSERT on `users`,
 -- owner excepted) may execute the function. backend/db/roles.sql does the same when re-run.
 DO $$
@@ -80,6 +114,7 @@ DECLARE
     r RECORD;
 BEGIN
     REVOKE ALL ON FUNCTION audit_events_purge(INTEGER) FROM PUBLIC;
+    REVOKE ALL ON FUNCTION audit_events_purge_all(INTEGER) FROM PUBLIC;
     FOR r IN
         SELECT DISTINCT a.grantee::regrole::text AS grantee
         FROM pg_class c
@@ -90,5 +125,6 @@ BEGIN
           AND a.privilege_type = 'INSERT'
     LOOP
         EXECUTE format('GRANT EXECUTE ON FUNCTION audit_events_purge(INTEGER) TO %s', r.grantee);
+        EXECUTE format('GRANT EXECUTE ON FUNCTION audit_events_purge_all(INTEGER) TO %s', r.grantee);
     END LOOP;
 END $$;

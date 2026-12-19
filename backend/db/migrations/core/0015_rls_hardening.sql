@@ -235,7 +235,7 @@ BEGIN
             'WITH CHECK ((SELECT app_sees_all_projects()) OR id = ANY ((SELECT app_member_project_ids())::BIGINT[]) '
             'OR (created_by IS NOT NULL AND created_by = app_current_user()))';
     FOREACH t IN ARRAY ARRAY['files', 'chunks', 'chunk_embeddings', 'chat_messages', 'carbon_reports',
-                             'pipeline_runs']
+                             'pipeline_runs', 'project_corpora']
     LOOP
         EXECUTE format(
             'CREATE POLICY project_access ON %I AS RESTRICTIVE '

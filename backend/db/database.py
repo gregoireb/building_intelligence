@@ -76,6 +76,7 @@ PROJECT_SCOPED_TABLE_NAMES: tuple[str, ...] = (
     "chat_messages",
     "carbon_reports",
     "pipeline_runs",
+    "project_corpora",
 )
 SHARED_TABLE_NAMES: tuple[str, ...] = (*READ_ONLY_TABLE_NAMES, "users", "user_identities", *PRIVATE_TABLE_NAMES)
 TABLE_NAMES: tuple[str, ...] = (*TENANT_TABLE_NAMES, *SHARED_TABLE_NAMES)

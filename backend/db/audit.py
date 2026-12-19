@@ -119,6 +119,14 @@ def purge_expired(conn: Connection, default_days: int) -> dict[str, Any]:
     ).fetchone()
 
 
+def purge_expired_all_tenants(conn: Connection, default_days: int) -> dict[str, Any]:
+    """`purge_expired` for every tenant (`audit_events_purge_all`, owner side): totals only,
+    `tenant_count` and `deleted_count` (the runtime role cannot list the tenant registry)."""
+    return conn.execute(
+        "SELECT tenant_count, deleted_count FROM audit_events_purge_all(%s)", (default_days,)
+    ).fetchone()
+
+
 # --------------------------------------------------------------------------- export
 
 

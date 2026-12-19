@@ -41,8 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     if results is None:
         print("Skipped: another audit purge is running.")
         return 0
-    for result in results:
-        print(f"{result.slug}: {result.deleted} event(s) deleted (retention {result.retention_days} days).")
+    print(f"{results.deleted} event(s) deleted across {results.tenants} tenant(s).")
     return 0
 
 

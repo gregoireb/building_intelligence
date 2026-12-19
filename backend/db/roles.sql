@@ -172,9 +172,9 @@ BEGIN
         FROM pg_proc p
         WHERE p.pronamespace = 'public'::regnamespace
           -- tenant_set_name (migration 0011): a tenant admin renames their own tenant only.
-          -- audit_events_purge (migration 0016): retention purge of the transaction's tenant.
+          -- audit_events_purge(_all) (migration 0016): retention purge of the transaction's tenant / of every tenant.
           -- tenant_lookup_* (migration 0015): registry lookups before the tenant is known.
-          AND (p.proname LIKE 'local\_auth\_%' OR p.proname IN ('tenant_set_name', 'audit_events_purge')
+          AND (p.proname LIKE 'local\_auth\_%' OR p.proname IN ('tenant_set_name', 'audit_events_purge', 'audit_events_purge_all')
                OR p.proname LIKE 'tenant\_lookup\_%')
     LOOP
         EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', obj.signature);

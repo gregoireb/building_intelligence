@@ -74,23 +74,17 @@ def current_policy(conn: Any) -> RetentionPolicy:
 
 
 @dataclass(frozen=True, slots=True)
-class TenantPurge:
-    slug: str
+class PurgeTotals:
+    tenants: int
     deleted: int
-    retention_days: int
 
 
-def _purge_locked(conn: Any) -> list[TenantPurge]:
-    results = []
-    for tenant in conn.execute("SELECT id, slug FROM tenants ORDER BY slug").fetchall():
-        with tenant_tx(conn, TenantContext(tenant_id=tenant["id"], slug=str(tenant["slug"]))):
-            row = audit.purge_expired(conn, settings.AUDIT_RETENTION_DEFAULT_DAYS)
-        results.append(TenantPurge(str(tenant["slug"]), int(row["deleted"]), int(row["retention_days"])))
-    return results
+def purge(database_url: str | None = None) -> PurgeTotals | None:
+    """Purge every tenant's expired audit events; None when another process holds the lock.
 
-
-def purge(database_url: str | None = None) -> list[TenantPurge] | None:
-    """Purge every tenant's expired audit events; None when another process holds the lock."""
+    One owner-side call (`audit_events_purge_all`): the runtime role cannot list the tenant
+    registry (migration 0015). Each tenant with deletions gets its own `audit.purge` event.
+    """
     with get_connection(database_url) as conn:
         locked = conn.execute(
             "SELECT pg_try_advisory_lock(%s) AS ok", (AUDIT_PURGE_LOCK_KEY,)
@@ -99,12 +93,13 @@ def purge(database_url: str | None = None) -> list[TenantPurge] | None:
             logger.info("Audit purge skipped: another process is running it.")
             return None
         try:
-            results = _purge_locked(conn)
+            with conn.transaction():
+                row = audit.purge_expired_all_tenants(conn, settings.AUDIT_RETENTION_DEFAULT_DAYS)
         finally:
             conn.execute("SELECT pg_advisory_unlock(%s)", (AUDIT_PURGE_LOCK_KEY,))
-    deleted = sum(r.deleted for r in results)
-    logger.info("Audit purge: %d event(s) deleted across %d tenant(s).", deleted, len(results))
-    return results
+    totals = PurgeTotals(int(row["tenant_count"]), int(row["deleted_count"]))
+    logger.info("Audit purge: %d event(s) deleted across %d tenant(s).", totals.deleted, totals.tenants)
+    return totals
 
 
 # --------------------------------------------------------------------------- export
