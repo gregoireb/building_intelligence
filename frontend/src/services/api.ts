@@ -496,14 +496,14 @@ export async function getAuditEvents(query: AuditEventQuery = {}): Promise<Page<
   return getPage<AuditEvent>('/api/v1/admin/audit-events', { limit: AUDIT_PAGE_SIZE, ...query })
 }
 
-function definedParams<T extends object>(query: T): Record<string, unknown> {
+function exportParams<T extends object>(query: T): Record<string, unknown> {
   return Object.fromEntries(Object.entries(query).filter(([, value]) => value !== undefined && value !== ''))
 }
 
 /** The audit log as a CSV or JSON Lines file (audit.read). The export itself is audited. */
 export async function exportAuditEvents(query: AuditExportQuery): Promise<Blob> {
   const { data } = await api.get<Blob>('/api/v1/admin/audit-events/export', {
-    params: definedParams(query),
+    params: exportParams(query),
     responseType: 'blob',
   })
   return data
