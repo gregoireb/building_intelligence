@@ -139,6 +139,15 @@ refresh cookie) for the same explicit origins (`ScopedCORSMiddleware`); `*` is t
   Keys are validated (tenant prefix, no `.`/`..`/empty segments, no backslash or NUL), resolved
   (symlinks included) and must stay inside the tenant's directory; tenant ids must be UUIDs and
   project ids numeric. A `CHECK` constraint binds `files.storage_key` to the row's tenant and project.
+- **Licensed corpora** ([modules.md](modules.md#licensed-corpora), ticket #85): tenant-owned
+  tables (`corpora`, `project_corpora`, `corpus_files`, `corpus_chunks`,
+  `corpus_chunk_embeddings`) with forced RLS and composite foreign keys; documents stored under
+  `tenants/<tenant uuid>/corpora/<corpus id>/files/` (`CHECK` on the key). Retrieval searches only
+  the corpora enabled for the request's project (computed server-side from `project_corpora`
+  inside the tenant transaction, never from the model) whose licence has not expired; disabled
+  module → no corpus retrieval. Citations carry the corpus name and licence, never the licence
+  notes. Chat `sources` store chunk ids and citations, not corpus text. Canary test:
+  `tests/integration/test_corpora.py`.
 - **Tests**: `tests/integration/test_row_level_security.py` (catalog: every table except the
   shared allow-list has forced RLS with both clauses; fail-closed; cross-tenant INSERT/UPDATE
   rejected), `tests/integration/test_tenant_isolation_api.py` (every project route enumerated
@@ -374,5 +383,6 @@ as blobs, never through plain links.
 | Local accounts: WebAuthn / passkeys, "new sign-in" security emails, email retry queue, admin UI for MFA reset / MFA policy / member sessions | [authentication.md](authentication.md#limitations-and-follow-ups) |
 | Audit log retention policy and export | ADR 0002 |
 | Per-module enablement so disabled features are unreachable | [ADR 0003](adr/0003-module-registry.md) |
+| Licensed corpora: done (corpora, project enablement, retrieval with licence citations, expiry stops retrieval). Planned: purge of stored chat citations when a corpus is deleted or its licence expires, per-tenant LLM provider override for licensed content, per-tenant bucket / KMS key for corpus files, export of corpus usage for licensors | [ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md#licensed-corpora-85-leak-paths-beyond-the-database), [modules.md](modules.md#licensed-corpora) |
 | Pagination on list endpoints | - |
 | Non-root containers, malware scanning of uploads, sandboxed parsing of untrusted files | - |

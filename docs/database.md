@@ -66,6 +66,8 @@ backend/db/migrations/<module_key>/NNNN_<snake_case_name>.sql
   defaulting `name` to the slug, `tenant_set_name()`); `core/0012_tenant_modules`: per-tenant module
   enablement ([modules.md](modules.md)). `core/0013_file_content_hash`: `files.sha256`, the
   SHA-256 of the stored bytes computed at upload (answer provenance bundles; NULL for older rows).
+  `core/0014_licensed_corpora`: tenant-owned licensed corpora (`corpora`, `project_corpora`,
+  `corpus_files`, `corpus_chunks`, `corpus_chunk_embeddings`, see [modules.md](modules.md#licensed-corpora)).
 - Module migrations (ADR 0003, plan step 14): add a `MigrationSource(key, directory)` to
   `MIGRATION_SOURCES` (the directory may live under `backend/modules/<key>/migrations`). Every
   new table must be tenant-owned: `tenant_id uuid NOT NULL DEFAULT app_current_tenant()`, RLS
@@ -113,6 +115,7 @@ Shared schema, `tenant_id` on every tenant-owned row, PostgreSQL row-level secur
 | `tenant_invitations` | tenant-owned, RLS forced | Migration `0008`: invitations of local accounts (email, tenant role, SHA-256 of the one-time token, expiry, accepted/revoked). |
 | `tenant_modules` | tenant-owned, RLS forced | Migration `0012` ([modules.md](modules.md)): `(tenant, module_key) -> enabled, settings`. No row: the module's `default_enabled`; existing tenants get explicit `carbon` / `cadastre` rows. |
 | `tenant_security_policies` | tenant-owned, RLS forced | Migration `0009`: one row per tenant (`tenant_id` primary key), `mfa_required` for local accounts, `updated_by`/`updated_at`. |
+| `corpora`, `project_corpora`, `corpus_files`, `corpus_chunks`, `corpus_chunk_embeddings` | tenant-owned, RLS forced | Migration `0014` ([licensed corpora](modules.md#licensed-corpora)): corpus + licence metadata, per-project enablement, documents (`storage_key` bound to tenant and corpus), chunks (ids from the `chunks` sequence) and vectors (`tenant_id`, `corpus_id` denormalized, own HNSW index). |
 | `audit_events` | tenant-owned, RLS forced, **append-only** | Migration `0007`. `bi_app` has `INSERT`/`SELECT` only (startup check); a trigger refuses `UPDATE`/`DELETE`/`TRUNCATE` for every role, the owner included. |
 
 Children reference their project with composite foreign keys `(tenant_id, project_id) ->

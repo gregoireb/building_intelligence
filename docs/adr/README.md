@@ -48,7 +48,7 @@ the runtime role instead (needed to resolve the tenant before one is set).
 | 16 | Extract module hooks: carbon (`_insert_carbon_reports`) and cadastre enrichment (project creation) into `on_chunks_persisted` / `on_project_created`. | 0003 | 14 | Done |
 | 17 | Frontend module manifests: dynamic project tabs and routes in `ProjectDetail.tsx` / `App.tsx`. | 0003 | 13, 15 | - |
 | 18 | Audit log: `audit_events` append-only table, writes and denials recorded, `audit.read` endpoint. | 0002 | 11 | Done |
-| 19 | Licensed corpora (#85): `corpora`, `project_corpora`, corpus upload, retrieval over enabled corpora, licence-expiry purge, canary isolation test. | 0001 | 8, 9, 15 | - |
+| 19 | Licensed corpora (#85): `corpora`, `project_corpora`, corpus upload, retrieval over enabled corpora, licence-expiry purge, canary isolation test. | 0001 | 8, 9, 15 | Done except the purge: module `corpora` (migration `core/0014`, [modules.md](../modules.md#licensed-corpora)); an expired licence stops retrieval, stored chat citations are not purged yet |
 | 20 | Cross-tenant API isolation suite enumerating all routes, run in CI against a non-bypass role. | 0001 | 11 | Started: tenant-level suite in `tests/integration/test_tenant_isolation_api.py`; role-level matrix in `tests/integration/test_rbac_api.py` |
 
 Local password accounts (#206, outside the numbered plan): backend-issued tokens next to OIDC,

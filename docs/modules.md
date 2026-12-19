@@ -12,6 +12,7 @@ modules, declared in a static registry, and each tenant enables the non-core mod
 | `core` | yes | on | `/me`, `/projects`, members, files, chat, `/modules`, `/admin` | `vector_search`, `sql_query` (`chat.ask`) | PDF, IFC | - |
 | `carbon` | no | on | `/projects/{id}/carbon` | `carbon_summary` (`chat.ask` + `carbon.read`) | - | `on_chunks_persisted`: carbon reports for IFC files |
 | `cadastre` | no | on | `/projects/{id}/cadastre[/kml]` | - | API (Geoportail) | `on_project_created`: Geoportail enrichment of the address |
+| `corpora` | no | **off** | `/corpora[...]`, `/projects/{id}/corpora[/{corpus_id}]` | - (extends `vector_search`) | - (reuses PDF) | - |
 
 A module is a `ModuleSpec` (`backend/modules/base.py`): `key`, `name`, `version`, `description`,
 `core`, `default_enabled`, `depends_on`, `routers`, `tools` (`ToolSpec`: name, description,
@@ -75,6 +76,57 @@ python -m backend.tenants enable-module acme cadastre
 ```
 
 Toggles are audited (`details.via = "cli"`).
+
+## Licensed corpora
+
+Module `corpora` (ticket #85, [ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md#licensed-corpora-85-leak-paths-beyond-the-database)):
+"bring your own norms". A tenant uploads norms it holds a licence for (DTU, Eurocodes, DIN, label
+referentials) into **corpora** it owns; each project chooses which corpora its assistant may
+retrieve from. The module is **off by default** (licensed content is opt-in): a tenant admin
+enables it in Administration > Modules or with `python -m backend.tenants enable-module <tenant> corpora`.
+
+Data (migration `core/0014_licensed_corpora`, every table tenant-owned with forced RLS):
+
+| Table | Content |
+|---|---|
+| `corpora` | name (unique per tenant, case-insensitive), description, `licence_name`, `licensor`, `licence_expires_at` (NULL: no expiry), `licence_notes`, author, timestamps |
+| `project_corpora` | `(tenant, project, corpus)` enablement, who and when; cascades from both sides |
+| `corpus_files` | documents: `storage_key` under `tenants/<t>/corpora/<c>/files/<id>_<name>` (`CHECK` bound to the row's tenant and corpus), SHA-256, ingestion `status` / `chunk_count` / `error_msg` |
+| `corpus_chunks`, `corpus_chunk_embeddings` | extracted text and vectors, linked to the corpus (not a project); chunk ids come from the `chunks` sequence, so an id is unique across project and corpus chunks; own HNSW index |
+
+Separate tables rather than a nullable `project_id` on `files` / `chunks` (the ADR sketch):
+project code paths (file lists, metrics, carbon, provenance) cannot pick up corpus rows by
+accident and every composite foreign key stays fully enforced.
+
+API (all module-gated: `404` while the module is off):
+
+| Endpoint | Permission |
+|---|---|
+| `POST /api/v1/corpora`, `GET /api/v1/corpora`, `GET/PATCH/DELETE /api/v1/corpora/{corpus_id}` | `corpora.manage` (tenant admins) |
+| `POST/GET /api/v1/corpora/{corpus_id}/files`, `DELETE /api/v1/corpora/{corpus_id}/files/{corpus_file_id}` | `corpora.manage` |
+| `GET /api/v1/projects/{id}/corpora` | `projects.read`: callers who may enable see every corpus with `enabled`; others only the enabled ones (no licence notes) |
+| `PUT/DELETE /api/v1/projects/{id}/corpora/{corpus_id}` | `corpora.enable_for_project` (tenant admins, project managers); idempotent |
+
+Writes are audited (`corpora.manage` with `details.op`, `corpora.enable_for_project`). Uploads
+follow the project upload checks (sanitized name, `MAX_UPLOAD_SIZE_MB`, magic bytes) with their
+own allow-list `CORPUS_UPLOAD_EXTENSIONS` (default `.pdf`), then are ingested in the background by
+`backend/pipeline/corpus_ingestion.py` (same connectors and embedder as project files, no project
+hooks). Deleting a document or a corpus cascades its chunks, vectors and enablements and removes
+the stored files.
+
+Retrieval: `vector_search` and the grounded fallback (`backend/rag/tooling.py`
+`search_project_chunks`) also search the corpora enabled for the request's project whose licence
+has not expired, when the module is on. Corpus ids are derived server-side from
+`project_corpora` in the tenant transaction; the model cannot choose them. Project and corpus
+hits are merged by distance (top `AGENT_RETRIEVAL_TOP_K`). A corpus hit carries
+`corpus` = `{corpus_id, corpus_name, licence_name, licensor, licence_expires_at, document}` and a
+`cite_as` label; the agent prompt (`agent-v2`) and the fallback prompt (`grounded-fallback-v2`)
+ask the model to cite the corpus and licence. Chat `sources` entries of type `corpus_chunk`
+carry the same `corpus` object, and provenance bundles add a `corpus` entry to each corpus source.
+
+Limitations: stored chat citations are not purged when a corpus is deleted or expires (they hold
+ids and licence metadata, not corpus text; the bundle then reports the chunk as unavailable); no
+per-tenant LLM provider override for licensed content yet; eval datasets never include corpora.
 
 ## Adding a module
 

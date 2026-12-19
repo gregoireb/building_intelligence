@@ -90,6 +90,19 @@ GET    /api/v1/projects/{id}/chat/{message_id}/provenance
 DELETE /api/v1/projects/{id}/chat
 
 GET    /api/v1/projects/{id}/carbon
+
+GET    /api/v1/projects/{id}/corpora
+PUT    /api/v1/projects/{id}/corpora/{corpus_id}
+DELETE /api/v1/projects/{id}/corpora/{corpus_id}
+
+POST   /api/v1/corpora
+GET    /api/v1/corpora
+GET    /api/v1/corpora/{corpus_id}
+PATCH  /api/v1/corpora/{corpus_id}
+DELETE /api/v1/corpora/{corpus_id}
+POST   /api/v1/corpora/{corpus_id}/files
+GET    /api/v1/corpora/{corpus_id}/files
+DELETE /api/v1/corpora/{corpus_id}/files/{corpus_file_id}
 GET    /health
 ```
 
