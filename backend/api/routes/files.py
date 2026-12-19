@@ -13,8 +13,10 @@ from backend.api.authorization import ProjectAccess, project_resource, require_p
 from backend.api.dependencies import RequestConnection, upload_rate_limit
 from backend.api.schemas import FileResponse, PipelineStatus
 from backend.core.config import settings
+from backend.core.malware_scan import ScannerUnavailableError, get_scanner
 from backend.db.audit import record_event
 from backend.core.storage import (
+    StagedUpload,
     UploadRejectedError,
     commit_upload,
     delete_file,
@@ -23,6 +25,7 @@ from backend.core.storage import (
     save_upload,
 )
 from backend.db.database import (
+    Connection,
     allocate_file_id,
     create_file,
     get_db_connection,
@@ -61,6 +64,72 @@ async def _run_ingestion_task(tenant: TenantContext, project_id: int, file_id: i
         conn.close()
 
 
+def _reject_upload(
+    conn: Connection, access: ProjectAccess, staged: StagedUpload, status_code: int, detail: str, **why: str
+) -> HTTPException:
+    """Discard a staged upload, audit the refusal (outcome `denied`) and build the HTTP error."""
+    discard_upload(staged)
+    with tenant_tx(conn, access.tenant):
+        record_event(
+            conn,
+            "files.upload",
+            project_resource(access.project_id),
+            outcome="denied",
+            details={"filename": staged.filename, "sha256": staged.sha256, **why},
+        )
+    return HTTPException(status_code=status_code, detail=detail)
+
+
+async def _scan_upload(conn: Connection, access: ProjectAccess, staged: StagedUpload) -> str:
+    """Scan a staged upload for malware before it is accepted for ingestion.
+
+    Returns the scan outcome stored in the audit event (`clean`, `not_scanned`, `unscanned`).
+    Raises HTTPException 422 for an infected file, 503 when the scanner cannot answer and
+    UPLOAD_SCAN_ON_ERROR fails closed; the staged file is removed in both cases.
+    """
+    if settings.UPLOAD_SCAN == "none":
+        return "not_scanned"
+    scanner = get_scanner()
+    try:
+        result = await scanner.scan(staged.temp_path)
+    except ScannerUnavailableError as exc:
+        if settings.upload_scan_fail_closed:
+            logger.warning("Upload refused: malware scanner %s unavailable (%s).", scanner.name, exc)
+            raise _reject_upload(
+                conn,
+                access,
+                staged,
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "The malware scanner is unavailable; try again later.",
+                reason="scanner_unavailable",
+                scanner=scanner.name,
+            ) from exc
+        logger.warning("Upload accepted unscanned: malware scanner %s unavailable (%s).", scanner.name, exc)
+        return "unscanned"
+    except BaseException:
+        discard_upload(staged)
+        raise
+    if not result.clean:
+        logger.warning(
+            "Upload refused: %s detected %s in %s (project %s).",
+            result.scanner,
+            result.signature,
+            staged.filename,
+            access.project_id,
+        )
+        raise _reject_upload(
+            conn,
+            access,
+            staged,
+            422,  # Unprocessable Content
+            "File rejected: the malware scanner flagged it.",
+            reason="malware",
+            scanner=result.scanner,
+            signature=result.signature or "unknown",
+        )
+    return "clean"
+
+
 FilesRead = Annotated[ProjectAccess, Depends(require_project_permission("files.read"))]
 
 
@@ -79,7 +148,9 @@ async def upload_file(
     """Upload one PDF/IFC file and trigger async ingestion pipeline for that file.
 
     The name is sanitized, the size capped by MAX_UPLOAD_SIZE_MB, the extension checked against
-    ALLOWED_UPLOAD_EXTENSIONS and the content against its magic bytes. The file is stored under
+    ALLOWED_UPLOAD_EXTENSIONS and the content against its magic bytes, then the file is scanned
+    for malware (UPLOAD_SCAN; 422 when infected, 503 when the scanner is down and
+    UPLOAD_SCAN_ON_ERROR fails closed). The file is stored under
     `tenants/<tenant>/projects/<project>/files/<file id>_<name>`.
     """
     tenant, project_id = access.tenant, access.project_id
@@ -101,6 +172,8 @@ async def upload_file(
     finally:
         await uploaded_file.close()
 
+    scan = await _scan_upload(conn, access, staged)
+
     storage_key: str | None = None
     try:
         with tenant_tx(conn, tenant):
@@ -121,7 +194,7 @@ async def upload_file(
                 conn,
                 "files.upload",
                 project_resource(project_id, f"file:{file_id}"),
-                details={"filename": staged.filename},
+                details={"filename": staged.filename, "scan": scan},
             )
     except psycopg.errors.ForeignKeyViolation as exc:  # project deleted meanwhile
         discard_upload(staged, storage_key)

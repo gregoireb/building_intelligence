@@ -70,6 +70,11 @@ def find_security_problems(config: Settings) -> list[str]:
             f"RATE_LIMIT_STORE must be 'redis' with API_INSTANCES={config.API_INSTANCES}: the memory "
             "store is per process, so every rate limit would be multiplied by the instance count."
         )
+    if config.UPLOAD_SCAN != "none" and config.UPLOAD_SCAN_ON_ERROR == "accept":
+        problems.append(
+            "UPLOAD_SCAN_ON_ERROR must not be 'accept': uploads would be stored unscanned whenever "
+            "the malware scanner is down (use 'auto' or 'reject')."
+        )
     return problems
 
 
@@ -125,6 +130,8 @@ def security_warnings(config: Settings) -> list[str]:
             "to delete expired sessions and used tokens."
         )
     warnings.extend(_rate_limit_warnings(config))
+    if config.UPLOAD_SCAN == "none":
+        warnings.append("UPLOAD_SCAN=none: uploads are not scanned for malware (set UPLOAD_SCAN=clamav).")
     return warnings
 
 

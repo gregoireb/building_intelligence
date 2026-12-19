@@ -129,5 +129,23 @@ def test_rate_limit_store_warnings() -> None:
         LOCAL_AUTH_ENABLED=True,
     )
     assert any("RATE_LIMIT_ON_STORE_ERROR=open" in w for w in security_warnings(fail_open))
-    secure = _settings(RATE_LIMIT_STORE="redis", REDIS_URL="rediss://:pw@redis:6380/0")
+    secure = _settings(RATE_LIMIT_STORE="redis", REDIS_URL="rediss://:pw@redis:6380/0", UPLOAD_SCAN="clamav")
     assert security_warnings(secure) == []
+
+
+def test_upload_scanner_fail_open_refuses_prod() -> None:
+    assert find_security_problems(_settings(UPLOAD_SCAN="clamav")) == []
+    assert find_security_problems(_settings(UPLOAD_SCAN="clamav", UPLOAD_SCAN_ON_ERROR="reject")) == []
+    with pytest.raises(InsecureConfigurationError, match="UPLOAD_SCAN_ON_ERROR"):
+        enforce_security_baseline(_settings(UPLOAD_SCAN="clamav", UPLOAD_SCAN_ON_ERROR="accept"))
+    # Only a warning in dev, where accepting unscanned files keeps local work going.
+    assert any(
+        "UPLOAD_SCAN_ON_ERROR" in problem
+        for problem in find_security_problems(_settings(ENVIRONMENT="dev", UPLOAD_SCAN="clamav", UPLOAD_SCAN_ON_ERROR="accept"))
+    )
+    enforce_security_baseline(_settings(ENVIRONMENT="dev", UPLOAD_SCAN="clamav", UPLOAD_SCAN_ON_ERROR="accept"))
+
+
+def test_upload_scan_warnings() -> None:
+    assert any("UPLOAD_SCAN=none" in w for w in security_warnings(_settings()))
+    assert not any("UPLOAD_SCAN" in w for w in security_warnings(_settings(UPLOAD_SCAN="clamav")))

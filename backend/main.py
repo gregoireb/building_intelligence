@@ -19,6 +19,7 @@ from backend.core.local_tokens import get_keyring
 from backend.core.mfa import get_mfa_keyring
 from backend.db.bootstrap import prepare_database
 from backend.core.log_config import configure_logging
+from backend.core.malware_scan import log_scanner_status
 from backend.core.rate_limit import check_store_at_startup
 from backend.core.startup_checks import enforce_security_baseline
 from backend.modules.registry import get_modules
@@ -36,6 +37,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         get_mfa_keyring()  # and on an unreadable or malformed MFA encryption key
     prepare_database()
     check_store_at_startup()  # logs only: an unreachable Redis never stops the API
+    await log_scanner_status()  # logs only: uploads apply UPLOAD_SCAN_ON_ERROR while it is down
     purge_task = None
     if settings.local_auth_enabled and settings.AUTH_PURGE_INTERVAL_SECONDS > 0:
         purge_task = asyncio.create_task(run_periodic_purge(settings.AUTH_PURGE_INTERVAL_SECONDS))

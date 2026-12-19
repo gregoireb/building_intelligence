@@ -109,6 +109,18 @@ class Settings(BaseSettings):
         default_factory=lambda: [".pdf", ".ifc"]
     )
     MAX_FILENAME_LENGTH: int = 200
+    # Malware scanning of uploads, before a file is accepted for ingestion (docs/security.md).
+    # `none`: no scan. `clamav`: stream the file to clamd (INSTREAM over TCP); infected files are
+    # refused with 422 and an audit event.
+    UPLOAD_SCAN: Literal["none", "clamav"] = "none"
+    CLAMAV_HOST: str = "localhost"
+    CLAMAV_PORT: int = 3310
+    # Connect / read timeout of one scan (large files take a few seconds).
+    CLAMAV_TIMEOUT_SECONDS: float = 60.0
+    # When the scanner cannot answer (down, timeout, clamd error such as its StreamMaxLength):
+    # `auto` rejects in staging/prod and accepts in dev/test, `reject` always answers 503,
+    # `accept` stores the file unscanned (logged and audited; refused in staging/prod).
+    UPLOAD_SCAN_ON_ERROR: Literal["auto", "reject", "accept"] = "auto"
     # Root of stored files. Layout: <STORAGE_ROOT>/tenants/<tenant id>/projects/<project id>/
     # files/<file id>_<name>; the database stores the path relative to this root (`storage_key`).
     STORAGE_ROOT: Path = DATA_DIR
@@ -312,6 +324,8 @@ class Settings(BaseSettings):
         "RATE_LIMIT_ON_STORE_ERROR",
         "LOCAL_AUTH_NOTIFIER",
         "SMTP_TLS",
+        "UPLOAD_SCAN",
+        "UPLOAD_SCAN_ON_ERROR",
         mode="before",
     )
     @classmethod
@@ -384,6 +398,22 @@ class Settings(BaseSettings):
     @property
     def max_upload_size_bytes(self) -> int:
         return self.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+
+    @property
+    def upload_scan_fail_closed(self) -> bool:
+        """Whether an upload is refused when the malware scanner cannot answer."""
+        if self.UPLOAD_SCAN_ON_ERROR == "auto":
+            return self.is_strict_environment
+        return self.UPLOAD_SCAN_ON_ERROR == "reject"
+
+    @model_validator(mode="after")
+    def _check_upload_hardening_settings(self) -> Settings:
+        """Scanner port and timeout must be usable values."""
+        if not 0 < self.CLAMAV_PORT < 65536 or self.CLAMAV_TIMEOUT_SECONDS <= 0:
+            raise ValueError("CLAMAV_PORT must be a TCP port and CLAMAV_TIMEOUT_SECONDS positive.")
+        if self.UPLOAD_SCAN == "clamav" and not self.CLAMAV_HOST.strip():
+            raise ValueError("UPLOAD_SCAN=clamav requires CLAMAV_HOST.")
+        return self
 
     @model_validator(mode="after")
     def _check_cors_settings(self) -> Settings:
