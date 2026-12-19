@@ -6,6 +6,8 @@ Runs as the NOSUPERUSER NOBYPASSRLS app role of the test session, like productio
 from __future__ import annotations
 
 import os
+import uuid
+from dataclasses import dataclass
 from typing import Any
 
 import psycopg
@@ -444,3 +446,307 @@ def test_audit_log_is_append_only(
             "SELECT outcome FROM audit_events WHERE id = %s", (ids_a["audit_events"],)
         ).fetchone()["outcome"] == "allowed"
 
+
+# --- project membership (core/0015, ADR 0002 "Optional hardening") ---------------------------
+
+
+@dataclass(frozen=True)
+class ProjectWorld:
+    """Tenant A with two projects (rows in every project table) and users of every kind."""
+
+    visible: int  # project where `member` holds a role
+    hidden: int  # project where `member` holds none
+    users: dict[str, uuid.UUID]
+    tenant: TenantContext
+
+    def as_user(self, name: str) -> TenantContext:
+        return TenantContext(self.tenant.tenant_id, self.tenant.slug, self.users[name])
+
+
+def _project_rows(conn: psycopg.Connection, project: int, slug: str) -> None:
+    dim = embedding_dimension_for_model(settings.EMBEDDING_MODEL)
+    file_id = create_file(conn, project, "report.pdf", "pdf", file_path="/legacy/report.pdf")
+    chunk = create_chunk(conn, project, file_id, "pdf", f"secret of {slug}")
+    upsert_chunk_embedding(conn, chunk, [0.1] * dim)
+    create_chat_message(conn, project, "user", "question")
+    create_carbon_report(conn, project, file_id, "concrete", 1.0, 2.0, "ICE v3")
+    create_pipeline_run(conn, project, file_id, "success")
+
+
+@pytest.fixture()
+def project_world(connection: psycopg.Connection, two_tenants: SeededTenants) -> ProjectWorld:
+    from backend.core.rbac import ProjectRole, TenantRole
+    from backend.db.memberships import add_project_member, update_tenant_membership, upsert_tenant_membership
+
+    users = {
+        name: provision_user(connection, issuer="https://idp.test/projects", subject=name)
+        for name in ("member", "outsider", "admin", "auditor", "disabled")
+    }
+    seed = two_tenants.a  # seeding context: every project
+    with tenant_tx(connection, seed):
+        roles = {"admin": TenantRole.TENANT_ADMIN, "auditor": TenantRole.AUDITOR}
+        for name, user in users.items():
+            upsert_tenant_membership(connection, user, roles.get(name, TenantRole.MEMBER))
+        visible = create_project(connection, name="Visible")
+        hidden = create_project(connection, name="Hidden")
+        for project in (visible, hidden):
+            _project_rows(connection, project, f"project {project}")
+        add_project_member(connection, visible, users["member"], ProjectRole.INSPECTOR)
+        add_project_member(connection, visible, users["disabled"], ProjectRole.PROJECT_MANAGER)
+        add_project_member(connection, hidden, users["admin"], ProjectRole.VIEWER)
+        update_tenant_membership(connection, users["disabled"], status="disabled")
+    with tenant_tx(connection, two_tenants.b):  # another tenant's project, never visible
+        _project_rows(connection, create_project(connection, name="Other tenant"), "tenant-b")
+    return ProjectWorld(visible=visible, hidden=hidden, users=users, tenant=two_tenants.a)
+
+
+def _project_ids(conn: psycopg.Connection, table: str) -> set[int]:
+    column = "id" if table == "projects" else "project_id"
+    return {row["p"] for row in conn.execute(f"SELECT DISTINCT {column} AS p FROM {table}").fetchall()}
+
+
+@pytest.mark.parametrize("table", PROJECT_SCOPED_TABLE_NAMES)
+def test_project_rows_follow_project_membership(
+    connection: psycopg.Connection, project_world: ProjectWorld, table: str
+) -> None:
+    """Defence in depth: even if an API check were skipped, the database only returns the rows
+    of the projects the user may see."""
+    world = project_world
+    both = {world.visible, world.hidden}
+    expected = {
+        "member": {world.visible},  # project role on `visible` only
+        "outsider": set(),  # tenant member without any project role
+        "admin": both,  # tenant-wide roles see every project of the tenant
+        "auditor": both,
+        "disabled": set(),  # disabled membership: project roles no longer count
+    }
+    for name, projects in expected.items():
+        with tenant_tx(connection, world.as_user(name), read_only=True):
+            assert _project_ids(connection, table) == projects, name
+    # No user and no declared job: nothing (fail closed).
+    with tenant_tx(connection, TenantContext(world.tenant.tenant_id, world.tenant.slug), read_only=True):
+        assert _project_ids(connection, table) == set()
+    # A declared job sees every project of its tenant, still never another tenant's.
+    with tenant_tx(connection, world.as_user("outsider").for_job("test"), read_only=True):
+        assert _project_ids(connection, table) == both
+
+
+def test_non_member_cannot_write_project_rows(connection: psycopg.Connection, project_world: ProjectWorld) -> None:
+    world = project_world
+    outsider = world.as_user("outsider")
+    with tenant_tx(connection, outsider):
+        for table in PROJECT_SCOPED_TABLE_NAMES:
+            column = "id" if table == "projects" else "project_id"
+            assert connection.execute(f"UPDATE {table} SET tenant_id = tenant_id WHERE {column} = %s", (world.visible,)).rowcount == 0
+            assert connection.execute(f"DELETE FROM {table} WHERE {column} = %s", (world.visible,)).rowcount == 0
+    for insert in (
+        lambda: create_chat_message(connection, world.visible, "user", "smuggled question"),
+        lambda: create_file(connection, world.visible, "x.pdf", "pdf", file_path="/x"),
+        lambda: create_chunk(connection, world.visible, None, "pdf", "smuggled"),
+        lambda: create_pipeline_run(connection, world.visible, None, "success"),
+    ):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="project_access"):
+            with tenant_tx(connection, outsider):
+                insert()
+    # A member writes in their project.
+    with tenant_tx(connection, world.as_user("member")):
+        create_chat_message(connection, world.visible, "user", "allowed question")
+
+
+def test_creator_creates_a_project_then_needs_a_membership(
+    connection: psycopg.Connection, project_world: ProjectWorld
+) -> None:
+    from backend.core.rbac import ProjectRole
+    from backend.db.memberships import add_project_member
+
+    world = project_world
+    with tenant_tx(connection, world.as_user("outsider")):
+        project = create_project(connection, name="Mine")  # created_by = the user: insert allowed
+        assert connection.execute("SELECT count(*) AS n FROM projects WHERE id = %s", (project,)).fetchone()["n"] == 0
+        add_project_member(connection, project, world.users["outsider"], ProjectRole.PROJECT_MANAGER)
+        assert _project_ids(connection, "projects") == {project}
+    # Creating a project in somebody else's name is refused.
+    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="project_access"):
+        with tenant_tx(connection, world.as_user("member")):
+            connection.execute(
+                "INSERT INTO projects (name, created_by) VALUES ('forged', %s)", (world.users["admin"],)
+            )
+
+
+def test_project_exists_check_reveals_only_a_boolean(connection: psycopg.Connection, project_world: ProjectWorld) -> None:
+    world = project_world
+    with tenant_tx(connection, world.as_user("outsider"), read_only=True):
+        exists = connection.execute(
+            "SELECT app_project_exists(%s) AS hidden, app_project_exists(-1) AS missing", (world.hidden,)
+        ).fetchone()
+        assert exists == {"hidden": True, "missing": False}
+        # The temporary scope does not leak into the rest of the transaction.
+        assert connection.execute("SELECT app_all_projects_reason() AS r").fetchone()["r"] is None
+        assert _project_ids(connection, "projects") == set()
+
+
+def test_background_ingestion_works_for_a_non_member_context(
+    connection: psycopg.Connection, project_world: ProjectWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The orchestrator declares itself a job: it ingests whatever the user's memberships when
+    it runs (e.g. the uploader was removed from the project meanwhile)."""
+    import asyncio
+
+    from pathlib import Path
+
+    from backend.core.types import SourceType
+    from backend.pipeline.connectors.base import Chunk, ConnectorStatus, ExtractionResult, ValidationReport
+    from backend.pipeline.orchestrator import ingest_file
+
+    world = project_world
+    dim = embedding_dimension_for_model(settings.EMBEDDING_MODEL)
+
+    class _Connector:
+        def run(self) -> ExtractionResult:
+            chunk = Chunk(text="Crack on the north facade.", source_type=SourceType.PDF, source_id="pdf:1", metadata={})
+            return ExtractionResult(
+                status=ConnectorStatus.SUCCESS, chunks=[chunk], validation=ValidationReport(is_valid=True)
+            )
+
+    def _embed(chunks):  # noqa: ANN001, ANN202
+        for chunk in chunks:
+            chunk.embedding = [0.02] * dim
+        return chunks
+
+    monkeypatch.setattr("backend.pipeline.orchestrator.detect_file_type", lambda _path: SourceType.PDF)
+    monkeypatch.setattr("backend.pipeline.orchestrator._get_connector", lambda *_a, **_k: _Connector())
+    monkeypatch.setattr("backend.pipeline.orchestrator.embed_chunks", _embed)
+    with tenant_tx(connection, world.tenant):
+        file_id = create_file(connection, world.hidden, "late.pdf", "pdf", file_path="/late.pdf", status="pending")
+
+    outsider = world.as_user("outsider")  # no role on `hidden`
+    result = asyncio.run(
+        ingest_file(project_id=world.hidden, file_id=file_id, file_path=Path("/late.pdf"), conn=connection, tenant=outsider)
+    )
+    assert result["status"] == "success" and result["chunk_count"] == 1, result
+    with tenant_tx(connection, world.tenant, read_only=True):
+        assert connection.execute(
+            "SELECT count(*) AS n FROM chunk_embeddings e JOIN chunks c ON c.id = e.chunk_id WHERE c.file_id = %s",
+            (file_id,),
+        ).fetchone()["n"] == 1
+        assert connection.execute("SELECT status FROM files WHERE id = %s", (file_id,)).fetchone()["status"] == "success"
+    with tenant_tx(connection, outsider, read_only=True):  # and the user still sees nothing of it
+        assert connection.execute("SELECT count(*) AS n FROM chunks WHERE file_id = %s", (file_id,)).fetchone()["n"] == 0
+
+
+def test_all_projects_reason_must_not_be_blank(connection: psycopg.Connection, two_tenants: SeededTenants) -> None:
+    with pytest.raises(ValueError, match="non-empty"):
+        with tenant_tx(connection, TenantContext(two_tenants.a.tenant_id, all_projects="  ")):
+            pass
+
+
+# --- tenant registry (core/0015, ADR 0001 hardening) ------------------------------------------
+
+
+def test_app_role_cannot_enumerate_the_tenant_registry(
+    connection: psycopg.Connection, two_tenants: SeededTenants
+) -> None:
+    assert connection.execute("SELECT count(*) AS n FROM tenants").fetchone()["n"] == 0
+    with tenant_tx(connection, two_tenants.a, read_only=True):
+        assert [row["slug"] for row in connection.execute("SELECT slug FROM tenants").fetchall()] == ["tenant-a"]
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        connection.execute("SELECT count(*) FROM tenant_identities")
+    for statement in (
+        "UPDATE tenants SET status = 'suspended'",
+        "DELETE FROM tenants",
+        "INSERT INTO tenants (slug, name) VALUES ('evil', 'Evil')",
+    ):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            connection.execute(statement)
+
+
+def test_registry_lookups_answer_one_question_each(
+    connection: psycopg.Connection, two_tenants: SeededTenants
+) -> None:
+    from backend.db.tenancy import find_tenants_by_ids, find_tenants_for_identity, get_tenant_by_slug
+
+    from tests.conftest import TEST_OIDC_ISSUER
+
+    assert [r["slug"] for r in find_tenants_for_identity(connection, TEST_OIDC_ISSUER, ["org-b", "org-a", "x"])] == [
+        "tenant-a",
+        "tenant-b",
+    ]
+    assert find_tenants_for_identity(connection, "https://other.test", ["org-a"]) == []
+    ids = [str(two_tenants.b.tenant_id), str(uuid.uuid4())]
+    assert [r["slug"] for r in find_tenants_by_ids(connection, ids)] == ["tenant-b"]
+    assert get_tenant_by_slug(connection, "tenant-a")["id"] == two_tenants.a.tenant_id
+    assert get_tenant_by_slug(connection, "nope") is None
+    # At most 64 values per call: no bulk probing.
+    many = [str(uuid.uuid4()) for _ in range(64)] + [str(two_tenants.a.tenant_id)]
+    assert find_tenants_by_ids(connection, many) == []
+    functions = connection.execute(
+        "SELECT p.proname, p.prosecdef, has_function_privilege('public', p.oid, 'EXECUTE') AS public_exec "
+        "FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND p.proname LIKE 'tenant\\_lookup\\_%'"
+    ).fetchall()
+    assert {f["proname"] for f in functions} == {"tenant_lookup_by_identity", "tenant_lookup_by_ids", "tenant_lookup_by_slug"}
+    assert all(f["prosecdef"] and not f["public_exec"] for f in functions)
+
+
+# --- break-glass role bi_ops (core/0015) ----------------------------------------------------------
+
+
+def _ops_connection(admin_url: str) -> psycopg.Connection:
+    """A superuser session acting as bi_ops (`SET ROLE`), as an operator's own login role would."""
+    conn = get_connection(admin_url)
+    conn.execute("SET ROLE bi_ops")
+    return conn
+
+
+def test_bi_ops_role_is_nologin_and_cannot_bypass_rls(connection: psycopg.Connection) -> None:
+    role = connection.execute(
+        "SELECT rolcanlogin, rolsuper, rolbypassrls, pg_has_role(current_user, oid, 'MEMBER') AS app_is_member "
+        "FROM pg_roles WHERE rolname = 'bi_ops'"
+    ).fetchone()
+    assert role == {"rolcanlogin": False, "rolsuper": False, "rolbypassrls": False, "app_is_member": False}
+    # The runtime role can neither open a window nor read the log.
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        connection.execute("SELECT ops_break_glass_begin('INC-1 trying to escalate')")
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        connection.execute("SELECT count(*) FROM ops_access_log")
+    # Setting the session token by hand gives nothing either.
+    connection.execute("SELECT set_config('app.break_glass_token', %s, false)", (str(uuid.uuid4()),))
+    assert connection.execute("SELECT app_break_glass_active() AS a").fetchone()["a"] is False
+
+
+def test_break_glass_window_is_required_and_logged(
+    empty_database: ThrowAwayDatabase, connection: psycopg.Connection, seeded  # noqa: ANN001
+) -> None:
+    ids_a, ids_b = seeded
+    with _ops_connection(empty_database.admin_url) as ops:
+        # Without an open window bi_ops is an ordinary role: RLS shows nothing.
+        for table in ("projects", "chunks", "tenants", "tenant_identities"):
+            assert ops.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"] == 0, table
+        with pytest.raises(psycopg.errors.RaiseException, match="reason"):
+            ops.execute("SELECT ops_break_glass_begin('short')")
+        with pytest.raises(psycopg.errors.RaiseException, match="4 hours"):
+            ops.execute("SELECT ops_break_glass_begin('INC-42 corrupted chunk rows', interval '1 day')")
+        # A window opened in the current transaction does not count (a rollback would erase it).
+        with ops.transaction(force_rollback=True):
+            ops.execute("SELECT ops_break_glass_begin('INC-42 corrupted chunk rows')")
+            assert ops.execute("SELECT count(*) AS n FROM projects").fetchone()["n"] == 0
+        window = ops.execute("SELECT ops_break_glass_begin('INC-42 corrupted chunk rows') AS id").fetchone()["id"]
+        projects = {row["id"] for row in ops.execute("SELECT id FROM projects").fetchall()}
+        assert {ids_a["projects"], ids_b["projects"]} <= projects  # across tenants
+        assert ops.execute("SELECT count(*) AS n FROM tenants").fetchone()["n"] >= 3
+        assert ops.execute("SELECT count(*) AS n FROM tenant_identities").fetchone()["n"] >= 2
+        assert ops.execute("SELECT ops_break_glass_end() AS n").fetchone()["n"] == 1
+        assert ops.execute("SELECT count(*) AS n FROM projects").fetchone()["n"] == 0
+        log = ops.execute(
+            "SELECT event, session_role, acting_role, reason, begin_id FROM ops_access_log "
+            "WHERE id = %s OR begin_id = %s ORDER BY id",
+            (window, window),
+        ).fetchall()
+        assert [(row["event"], row["acting_role"]) for row in log] == [("begin", "bi_ops"), ("end", "bi_ops")]
+        assert log[0]["session_role"] == ops.info.user and log[0]["reason"] == "INC-42 corrupted chunk rows"
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            ops.execute("UPDATE ops_access_log SET reason = 'rewritten'")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            ops.execute("DELETE FROM ops_access_log")
+    with get_connection(empty_database.owner_url) as owner:  # append-only for the owner too
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="append-only"):
+            owner.execute("DELETE FROM ops_access_log")
