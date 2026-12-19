@@ -48,6 +48,28 @@ def record_session_client(conn: Connection, session_id: UUID) -> None:
         logger.exception("Could not record the client of a session.")
 
 
+def sign_in_notice_due(conn: Connection, user_id: UUID, session_id: UUID) -> bool:
+    """Whether a "new sign-in" email goes out for this new session (LOCAL_AUTH_SIGNIN_NOTICE).
+
+    `new_client`: only when the user had other sessions and none came from the current client
+    (same User-Agent and IP prefix). Never raises: on a database error no notice is sent.
+    """
+    mode = settings.LOCAL_AUTH_SIGNIN_NOTICE
+    if mode == "off":
+        return False
+    if mode == "always":
+        return True
+    client = current_client()
+    try:
+        seen = auth_sessions.session_client_seen(
+            conn, user_id, session_id, user_agent=client.user_agent, ip_prefix=client.ip_prefix
+        )
+    except Exception:  # noqa: BLE001 - a notice must never break a sign-in
+        logger.exception("Could not compare the client of a new session.")
+        return False
+    return seen == "new"
+
+
 def _purge_locked(conn: Connection, retention_seconds: int) -> PurgeCounts:
     counts = auth_sessions.purge_credentials(conn, retention_seconds)
     invitations = 0

@@ -178,6 +178,12 @@ def challenge_response(challenge: local_auth.MfaChallenge) -> MfaChallengeRespon
     return MfaChallengeResponse(mfa_token=challenge.mfa_token, expires_in=challenge.expires_in, methods=challenge.methods)
 
 
+def _send_sign_in_notice(background: BackgroundTasks, session: local_auth.Session) -> None:
+    """Email the "new sign-in" notice after the response (never blocks or fails the sign-in)."""
+    if session.sign_in_notice is not None:
+        background.add_task(get_notifier().send, session.sign_in_notice)
+
+
 def _login_audit(conn: RequestConnection, session: local_auth.Session, ip: str) -> None:
     local_auth.audit_for_user(
         conn,
@@ -219,7 +225,12 @@ def get_auth_config(_: Anonymous) -> AuthConfig:
 
 @router.post("/login", response_model=TokenResponse | MfaChallengeResponse, dependencies=GUARDS)
 def login(
-    payload: LoginRequest, request: Request, response: Response, conn: RequestConnection, _: Anonymous
+    payload: LoginRequest,
+    request: Request,
+    response: Response,
+    background: BackgroundTasks,
+    conn: RequestConnection,
+    _: Anonymous,
 ) -> TokenResponse | MfaChallengeResponse:
     """Email + password → access token (+ refresh cookie), or an MFA challenge when the account
     has a second factor (no token before `/login/mfa`). Any failure: 401, same message."""
@@ -241,6 +252,7 @@ def login(
         local_auth.audit_for_user(conn, session.user_id, "auth.mfa_challenge", details={"ip": ip})
         return challenge_response(session)
     _login_audit(conn, session, ip)
+    _send_sign_in_notice(background, session)
     return token_response(response, session, payload.token_delivery)
 
 
@@ -252,7 +264,12 @@ def _second_factor_failure(conn: RequestConnection, exc: local_auth.SecondFactor
 
 @router.post("/login/mfa", response_model=TokenResponse, dependencies=GUARDS)
 def login_mfa(
-    payload: MfaVerifyRequest, request: Request, response: Response, conn: RequestConnection, _: Anonymous
+    payload: MfaVerifyRequest,
+    request: Request,
+    response: Response,
+    background: BackgroundTasks,
+    conn: RequestConnection,
+    _: Anonymous,
 ) -> TokenResponse:
     """Second login step: the challenge token + a TOTP or recovery code → access token.
 
@@ -274,6 +291,7 @@ def login_mfa(
     except local_auth.SecondFactorError as exc:
         raise _second_factor_failure(conn, exc, "auth.mfa_verify", ip) from exc
     _login_audit(conn, session, ip)
+    _send_sign_in_notice(background, session)
     return token_response(response, session, payload.token_delivery)
 
 

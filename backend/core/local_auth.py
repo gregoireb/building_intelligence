@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
@@ -35,10 +35,11 @@ from uuid import UUID
 import psycopg
 
 from backend.core import mfa
-from backend.core.auth_housekeeping import record_session_client
+from backend.core.auth_housekeeping import record_session_client, sign_in_notice_due
 from backend.core.config import settings
 from backend.core.local_tokens import issue_access_token, new_opaque_token, token_hash
 from backend.core.notifier import Notification, link_for
+from backend.core.request_context import current_client
 from backend.core.passwords import (
     check_password_policy,
     dummy_verify,
@@ -122,6 +123,8 @@ class Session:
     amr: list[str] = field(default_factory=lambda: list(AMR_PASSWORD))
     # A tenant of the user requires MFA and this session has no second factor (enrol first).
     mfa_enrollment_required: bool = False
+    # "New sign-in" security email to send in the background (LOCAL_AUTH_SIGNIN_NOTICE).
+    sign_in_notice: Notification | None = None
 
 
 @dataclass(frozen=True)
@@ -241,10 +244,35 @@ def _access_session(
     )
 
 
+def _sign_in_notice(email: str) -> Notification:
+    client = current_client()
+    when = datetime.now(timezone.utc)
+    details = [f"on {when:%Y-%m-%d %H:%M} UTC"]
+    if client.user_agent:
+        details.append(f"with {client.user_agent}")
+    if client.ip_prefix:
+        details.append(f"from network {client.ip_prefix}")
+    return Notification(
+        kind="security_notice",
+        email=email,
+        message=f"A new sign-in to your account was made {', '.join(details)}.",
+    )
+
+
 def open_session(
-    conn: Connection, user_id: UUID, email: str, display_name: str | None, amr: list[str] | None = None
+    conn: Connection,
+    user_id: UUID,
+    email: str,
+    display_name: str | None,
+    amr: list[str] | None = None,
+    *,
+    sign_in: bool = False,
 ) -> Session:
-    """A new session (refresh token family) and its first access token."""
+    """A new session (refresh token family) and its first access token.
+
+    `sign_in`: the session follows a password (+ second factor) sign-in; the returned session
+    may carry a "new sign-in" notice for the caller to send in the background.
+    """
     methods = list(amr or AMR_PASSWORD)
     refresh = new_opaque_token()
     session_id = db.open_session(
@@ -254,10 +282,11 @@ def open_session(
         token_ttl=settings.LOCAL_AUTH_REFRESH_TOKEN_TTL_SECONDS,
         session_ttl=settings.LOCAL_AUTH_SESSION_MAX_SECONDS,
     )
+    notice = _sign_in_notice(email) if sign_in and sign_in_notice_due(conn, user_id, session_id) else None
     record_session_client(conn, session_id)
     if methods != AMR_PASSWORD:
         db.set_session_amr(conn, session_id, user_id, methods)
-    return _access_session(
+    session = _access_session(
         conn,
         user_id=user_id,
         session_id=session_id,
@@ -266,6 +295,7 @@ def open_session(
         display_name=display_name,
         amr=methods,
     )
+    return replace(session, sign_in_notice=notice) if notice else session
 
 
 def _challenge(conn: Connection, user_id: UUID) -> MfaChallenge:
@@ -280,7 +310,7 @@ def login(conn: Connection, email: str, password: str) -> Session | MfaChallenge
     credential = authenticate(conn, email, password)
     if mfa_enabled(conn, credential.user_id):
         return _challenge(conn, credential.user_id)
-    return open_session(conn, credential.user_id, credential.email, credential.display_name)
+    return open_session(conn, credential.user_id, credential.email, credential.display_name, sign_in=True)
 
 
 def verify_mfa_login(
@@ -317,7 +347,7 @@ def verify_mfa_login(
         raise SecondFactorError("challenge", user_id)
     db.register_success(conn, user_id, None)
     amr = AMR_TOTP if method == "totp" else AMR_RECOVERY_CODE
-    return open_session(conn, user_id, credential.email, credential.display_name, amr)
+    return open_session(conn, user_id, credential.email, credential.display_name, amr, sign_in=True)
 
 
 def refresh(conn: Connection, refresh_token: str) -> Session:

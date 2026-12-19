@@ -299,6 +299,11 @@ class Settings(BaseSettings):
     # `python -m backend.auth_maintenance purge` (cron).
     AUTH_PURGE_INTERVAL_SECONDS: int = 0
     AUTH_PURGE_RETENTION_DAYS: int = 7
+    # "New sign-in" security email (`security_notice`) when a local session opens after the
+    # password (+ second factor) step: `new_client` only when no other session of the user came
+    # from the same User-Agent and IP prefix (not for the very first session), `always` at every
+    # sign-in, `off` never. Sent in the background: a delivery failure never blocks the sign-in.
+    LOCAL_AUTH_SIGNIN_NOTICE: Literal["new_client", "always", "off"] = "new_client"
 
     @property
     def migration_database_url(self) -> str:
@@ -311,6 +316,7 @@ class Settings(BaseSettings):
         "RATE_LIMIT_STORE",
         "RATE_LIMIT_ON_STORE_ERROR",
         "LOCAL_AUTH_NOTIFIER",
+        "LOCAL_AUTH_SIGNIN_NOTICE",
         "SMTP_TLS",
         mode="before",
     )

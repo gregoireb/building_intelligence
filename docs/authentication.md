@@ -487,6 +487,24 @@ Sending happens in a background task after the response, so it never delays or f
 and the exception class (plus the SMTP code), never the link, the token or the message; the
 client is not told. `SMTP_TIMEOUT_SECONDS` (10) bounds each attempt; there is no retry queue.
 
+### "New sign-in" security email
+
+When a local session opens after a sign-in (`POST /login` without MFA, `POST /login/mfa`), the API
+may email the user a `security_notice` ("A new sign-in to your account was made on <date> UTC
+with <User-Agent> from network <IP prefix>."), sent in a background task after the response like
+every other email: a delivery failure never blocks or fails the sign-in.
+`LOCAL_AUTH_SIGNIN_NOTICE` decides when:
+
+| Value | Behaviour |
+|---|---|
+| `new_client` (default) | Only when none of the user's other sessions (open or ended, until the [purge](#sessions) deletes them) came from the same User-Agent and IP prefix (/24, /48). The very first session (accepting an invitation) sends nothing. |
+| `always` | At every sign-in. |
+| `off` | Never. |
+
+Sessions opened by accepting an invitation, by a refresh, or re-issued after an MFA change send
+nothing. The comparison runs in `local_auth_session_client_seen` (core/0017, SECURITY DEFINER:
+the runtime role still cannot read the session table); a database error there skips the notice.
+
 ### SPA sign-in (local accounts)
 
 Ticket #208. Build with `VITE_AUTH_ENABLED=true` and `VITE_AUTH_MODE=local` (or `both` next to
@@ -660,8 +678,6 @@ restart has the same effect): set one even locally if you keep enrolled accounts
   (API and CLI only).
 - No self-service sign-up (invitations only). No retry queue for emails: a failed delivery is
   logged and the user asks again (reset) or the admin re-invites.
-- No "new sign-in" email yet (the `security_notice` template exists; sending it needs a hook at
-  session opening).
 - No admin endpoint to disable a user account globally (`users.status`); tenant admins disable the
   membership instead (immediate effect) and can revoke the user's sessions.
 - Rate limits are per worker process with the default `memory` store; set `RATE_LIMIT_STORE=redis` for several workers or replicas (auth endpoints then fail closed when Redis is down in staging/prod; see [security.md](security.md#bucket-store-rate_limit_store)).

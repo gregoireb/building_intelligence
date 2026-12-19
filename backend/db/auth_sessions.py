@@ -24,6 +24,18 @@ def set_session_client(
     )
 
 
+def session_client_seen(
+    conn: Connection, user_id: UUID, session_id: UUID, *, user_agent: str | None, ip_prefix: str | None
+) -> str:
+    """`first` (no other session), `known` (another session had this client) or `new`."""
+    return str(
+        conn.execute(
+            "SELECT local_auth_session_client_seen(%s, %s, %s, %s) AS seen",
+            (user_id, session_id, user_agent, ip_prefix),
+        ).fetchone()["seen"]
+    )
+
+
 def list_sessions(conn: Connection, user_id: UUID) -> list[dict[str, Any]]:
     """Open sessions of a user, most recently used first (no token material)."""
     return conn.execute("SELECT * FROM local_auth_list_sessions(%s)", (user_id,)).fetchall()
