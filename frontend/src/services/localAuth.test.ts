@@ -150,7 +150,10 @@ describe('refresh', () => {
         ? { status: 200, data: [{ id: 1 }] }
         : { status: 401, data: { detail: 'Token has expired.' } }
     })
-    await expect(Promise.all([getProjects(), getProjects()])).resolves.toEqual([[{ id: 1 }], [{ id: 1 }]])
+    await expect(Promise.all([getProjects(), getProjects()])).resolves.toEqual([
+      { items: [{ id: 1 }], nextCursor: null },
+      { items: [{ id: 1 }], nextCursor: null },
+    ])
     expect(paths().filter((path) => path.endsWith('/refresh'))).toHaveLength(1)
   })
 

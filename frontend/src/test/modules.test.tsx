@@ -17,12 +17,14 @@ vi.mock('../services/api', async (importOriginal) => {
     ...actual,
     getProject: vi.fn(),
     getFiles: vi.fn(),
+    getFilesPage: vi.fn(),
     getFileStatus: vi.fn(),
     getCadastreSummary: vi.fn(),
     getCarbonSummary: vi.fn(),
     getChatHistory: vi.fn(),
     getProjectMembers: vi.fn(),
     getModules: vi.fn(),
+    getAuditEvents: vi.fn(),
     setModuleEnabled: vi.fn(),
   }
 })
@@ -39,11 +41,13 @@ beforeEach(() => {
   vi.clearAllMocks()
   mocked.getProject.mockResolvedValue({ id: 1, name: 'Acme tower', created_at: '2026-01-01T00:00:00Z', file_count: 0 })
   mocked.getFiles.mockResolvedValue([])
+  mocked.getFilesPage.mockResolvedValue({ items: [], nextCursor: null })
   mocked.getCadastreSummary.mockReturnValue(new Promise(() => {}))
   mocked.getCarbonSummary.mockReturnValue(new Promise(() => {}))
-  mocked.getChatHistory.mockResolvedValue([])
+  mocked.getChatHistory.mockResolvedValue({ items: [], nextCursor: null })
   mocked.getProjectMembers.mockResolvedValue([])
   mocked.getModules.mockResolvedValue(MODULES)
+  mocked.getAuditEvents.mockResolvedValue({ items: [], nextCursor: null })
 })
 
 function renderProject(modules?: string[]) {

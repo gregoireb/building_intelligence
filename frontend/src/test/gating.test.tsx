@@ -43,7 +43,7 @@ const PROJECT = { id: 1, name: 'Acme tower', created_at: '2026-01-01T00:00:00Z',
 
 beforeEach(() => {
   vi.clearAllMocks()
-  mocked.getProjects.mockResolvedValue([PROJECT])
+  mocked.getProjects.mockResolvedValue({ items: [PROJECT], nextCursor: null })
   mocked.getProjectMembers.mockResolvedValue([])
 })
 
@@ -65,6 +65,20 @@ describe('project list actions', () => {
     renderWithProviders(<Projects />, { access })
     expect(await screen.findByRole('button', { name: 'New project' })).toBeInTheDocument()
     expect(await screen.findByRole('button', { name: 'Delete project Acme tower' })).toBeInTheDocument()
+  })
+
+  it('loads the next page of projects on demand', async () => {
+    const older = { ...PROJECT, id: 2, name: 'Old depot' }
+    mocked.getProjects.mockImplementation(async (cursor?: string) =>
+      cursor === 'page-2' ? { items: [older], nextCursor: null } : { items: [PROJECT], nextCursor: 'page-2' },
+    )
+    renderWithProviders(<Projects />, { access: makeAccess('member') })
+    expect(await screen.findByText('Acme tower')).toBeInTheDocument()
+    expect(screen.queryByText('Old depot')).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Load more projects' }))
+    expect(await screen.findByText('Old depot')).toBeInTheDocument()
+    expect(screen.getByText('Acme tower')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Load more projects' })).not.toBeInTheDocument()
   })
 })
 
@@ -97,7 +111,10 @@ describe('chat scope', () => {
   ]
 
   it('offers "All conversations" with chat.read_all and labels authors', async () => {
-    mocked.getChatHistory.mockImplementation(async (_id, scope) => (scope === 'all' ? messages : [messages[0]]))
+    mocked.getChatHistory.mockImplementation(async (_id, scope) => ({
+      items: scope === 'all' ? messages : [messages[0]],
+      nextCursor: null,
+    }))
     mocked.getProjectMembers.mockResolvedValue([
       { user_id: OTHER_ID, email: 'ines@example.com', display_name: 'Ines', project_role: 'inspector', tenant_role: 'member', status: 'active', granted_at: '' },
     ])
@@ -105,18 +122,33 @@ describe('chat scope', () => {
     renderWithProviders(<Chat projectId={1} />, { access })
 
     expect(await screen.findByText('Mine?')).toBeInTheDocument()
-    expect(mocked.getChatHistory).toHaveBeenLastCalledWith(1, 'own')
+    expect(mocked.getChatHistory).toHaveBeenLastCalledWith(1, 'own', undefined)
     await userEvent.click(screen.getByRole('button', { name: 'All conversations' }))
 
     expect(await screen.findByText('Theirs?')).toBeInTheDocument()
-    expect(mocked.getChatHistory).toHaveBeenLastCalledWith(1, 'all')
+    expect(mocked.getChatHistory).toHaveBeenLastCalledWith(1, 'all', undefined)
     expect(await screen.findByLabelText('Message from Ines')).toBeInTheDocument()
     expect(screen.getByLabelText('Message from You')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'All conversations' })).toHaveAttribute('aria-pressed', 'true')
   })
 
+  it('loads earlier messages above the latest ones', async () => {
+    const earlier: ChatMessage = { id: 0, role: 'user', content: 'Earlier?', sources: [], created_at: '2025-12-31', user_id: ME_ID }
+    mocked.getChatHistory.mockImplementation(async (_id, _scope, cursor) =>
+      cursor === 'older' ? { items: [earlier], nextCursor: null } : { items: [messages[0]], nextCursor: 'older' },
+    )
+    const access = makeAccess('member', [{ id: 1, role: 'viewer', permissions: ROLE_PERMISSIONS.viewer }])
+    renderWithProviders(<Chat projectId={1} />, { access })
+    expect(await screen.findByText('Mine?')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Load earlier messages' }))
+    const earlierText = await screen.findByText('Earlier?')
+    expect(earlierText.compareDocumentPosition(screen.getByText('Mine?')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(mocked.getChatHistory).toHaveBeenLastCalledWith(1, 'own', 'older')
+    expect(screen.queryByRole('button', { name: 'Load earlier messages' })).not.toBeInTheDocument()
+  })
+
   it('shows a viewer only their own thread, with ask and clear', async () => {
-    mocked.getChatHistory.mockResolvedValue([])
+    mocked.getChatHistory.mockResolvedValue({ items: [], nextCursor: null })
     const access = makeAccess('member', [{ id: 1, role: 'viewer', permissions: ROLE_PERMISSIONS.viewer }])
     renderWithProviders(<Chat projectId={1} />, { access })
     expect(await screen.findByText(/No conversation yet/)).toBeInTheDocument()
@@ -126,11 +158,11 @@ describe('chat scope', () => {
   })
 
   it('gives an auditor a read-only view of every thread', async () => {
-    mocked.getChatHistory.mockResolvedValue(messages)
+    mocked.getChatHistory.mockResolvedValue({ items: messages, nextCursor: null })
     const access = makeAccess('auditor', [{ id: 1, role: null, permissions: ['chat.read_all', 'carbon.export', 'projects.read'] }])
     renderWithProviders(<Chat projectId={1} />, { access })
     expect(await screen.findByText('Theirs?')).toBeInTheDocument()
-    expect(mocked.getChatHistory).toHaveBeenCalledWith(1, 'all')
+    expect(mocked.getChatHistory).toHaveBeenCalledWith(1, 'all', undefined)
     expect(screen.queryByLabelText('Question for the AI assistant')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Clear my history' })).not.toBeInTheDocument()
   })

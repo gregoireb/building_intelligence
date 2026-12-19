@@ -76,10 +76,13 @@ describe('MessageBubble AI marking', () => {
 
 describe('Chat provenance download', () => {
   it('downloads the bundle of an answer through the API service', async () => {
-    mocked.getChatHistory.mockResolvedValue([
-      { id: 1, role: 'user', content: 'Any corrosion?', sources: [], created_at: '2026-01-01', user_id: ME_ID },
-      assistant(2, 'Corrosion on level 2.', llmProvenance),
-    ])
+    mocked.getChatHistory.mockResolvedValue({
+      items: [
+        { id: 1, role: 'user', content: 'Any corrosion?', sources: [], created_at: '2026-01-01', user_id: ME_ID },
+        assistant(2, 'Corrosion on level 2.', llmProvenance),
+      ],
+      nextCursor: null,
+    })
     const blob = new Blob(['{}'], { type: 'application/json' })
     mocked.getAnswerProvenance.mockResolvedValue(blob)
     const access = makeAccess('member', [{ id: 1, role: 'viewer', permissions: ROLE_PERMISSIONS.viewer }])

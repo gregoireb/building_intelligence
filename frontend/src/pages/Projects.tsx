@@ -1,9 +1,11 @@
-import { useMemo, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useState } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
 
 import { Can } from '../components/auth/Can'
+import { LoadMore } from '../components/ui/LoadMore'
 import { ACCESS_QUERY_KEY } from '../hooks/useAccess'
+import { usePagedList } from '../hooks/usePagedList'
 import { createProject, deleteProject, getErrorMessage, getProjects } from '../services/api'
 import type { ProjectCreate } from '../types'
 
@@ -19,9 +21,9 @@ export function Projects(): JSX.Element {
   const [isModalOpen, setIsModalOpen] = useState(false)
   const [form, setForm] = useState<ProjectCreate>(EMPTY_FORM)
 
-  const projectsQuery = useQuery({
+  const projectsQuery = usePagedList({
     queryKey: ['projects'],
-    queryFn: getProjects,
+    fetchPage: getProjects,
     retry: 3,
     retryDelay: (attemptIndex) => Math.min(1000 * (attemptIndex + 1), 5000),
     refetchOnReconnect: true,
@@ -46,7 +48,7 @@ export function Projects(): JSX.Element {
     },
   })
 
-  const projects = useMemo(() => projectsQuery.data ?? [], [projectsQuery.data])
+  const projects = projectsQuery.items
 
   return (
     <section className="space-y-5">
@@ -119,6 +121,12 @@ export function Projects(): JSX.Element {
           </article>
         ))}
       </div>
+      <LoadMore
+        hasMore={projectsQuery.hasNextPage}
+        loading={projectsQuery.isFetchingNextPage}
+        onClick={() => void projectsQuery.fetchNextPage()}
+        label="Load more projects"
+      />
 
       {projectsQuery.isSuccess && projects.length === 0 && (
         <div className="panel p-6 text-center text-sm text-slate-600">

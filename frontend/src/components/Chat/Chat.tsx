@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { useAccess, useCan } from '../../hooks/useAccess'
+import { usePagedList } from '../../hooks/usePagedList'
 import { downloadBlob } from '../../services/export'
 import {
   clearChat,
@@ -13,6 +14,7 @@ import {
   sendMessage,
 } from '../../services/api'
 import type { ChatMessage, ChatScope, ProjectMember, ProvenanceBundleFormat } from '../../types'
+import { LoadMore } from '../ui/LoadMore'
 import { AIDisclosureBanner } from './AIDisclosureBanner'
 import { MessageBubble } from './MessageBubble'
 
@@ -42,9 +44,10 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
   const [latestRouteUsed, setLatestRouteUsed] = useState<string | undefined>(undefined)
   const scrollRef = useRef<HTMLDivElement | null>(null)
 
-  const historyQuery = useQuery({
+  // Pages go back in time: the first holds the latest messages, each next one earlier messages.
+  const historyQuery = usePagedList({
     queryKey: ['chat-history', projectId, scope],
-    queryFn: () => getChatHistory(projectId, scope),
+    fetchPage: (cursor) => getChatHistory(projectId, scope, cursor),
   })
 
   const membersQuery = useQuery({
@@ -82,7 +85,12 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
       downloadBlob(blob, `project-${projectId}-answer-${messageId}-provenance.${format}`),
   })
 
-  const messages = useMemo<ChatMessage[]>(() => historyQuery.data ?? [], [historyQuery.data])
+  const historyPages = historyQuery.pages
+  const messages = useMemo<ChatMessage[]>(
+    () => [...historyPages].reverse().flatMap((page) => page.items),
+    [historyPages],
+  )
+  const lastMessageId = messages[messages.length - 1]?.id
   const latestAssistantMessageId = useMemo(() => {
     const assistant = [...messages].reverse().find((message) => message.role === 'assistant')
     return assistant?.id
@@ -92,7 +100,8 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight
     }
-  }, [messages, sendMutation.isPending])
+    // Only on a new latest message: loading earlier messages keeps the scroll position.
+  }, [lastMessageId, sendMutation.isPending])
 
   function handleSend(): void {
     const question = input.trim()
@@ -158,6 +167,12 @@ export function Chat({ projectId }: ChatProps): JSX.Element {
         aria-live="polite"
         aria-label="Conversation with the AI assistant"
       >
+        <LoadMore
+          hasMore={historyQuery.hasNextPage}
+          loading={historyQuery.isFetchingNextPage}
+          onClick={() => void historyQuery.fetchNextPage()}
+          label="Load earlier messages"
+        />
         {messages.map((message) => (
           <MessageBubble
             key={message.id}

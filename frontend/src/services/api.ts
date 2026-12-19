@@ -18,6 +18,7 @@ import type {
   MfaStatus,
   MeAccess,
   ModuleInfo,
+  Page,
   PipelineStatus,
   ProjectCreate,
   ProjectMember,
@@ -113,6 +114,39 @@ api.interceptors.response.use(undefined, async (error: AxiosError) => {
   await login()
   throw error
 })
+
+// --------------------------------------------------------------------------- pagination
+// List endpoints are keyset-paginated: `limit` and an opaque `cursor`; the body is the page (a
+// JSON array) and the X-Next-Cursor header carries the next page's cursor (absent on the last).
+
+export const NEXT_CURSOR_HEADER = 'x-next-cursor'
+/** Page size used when a whole list is needed (pickers, short reference lists). */
+export const FULL_LIST_PAGE_SIZE = 200
+
+type QueryParams = Record<string, string | number | undefined>
+
+function definedParams(params: QueryParams): Record<string, string | number> | undefined {
+  const entries = Object.entries(params).filter(([, value]) => value !== undefined && value !== '')
+  return entries.length ? (Object.fromEntries(entries) as Record<string, string | number>) : undefined
+}
+
+async function getPage<T>(url: string, params: QueryParams = {}): Promise<Page<T>> {
+  const response = await api.get<T[]>(url, { params: definedParams(params) })
+  const next: unknown = response.headers?.[NEXT_CURSOR_HEADER]
+  return { items: response.data, nextCursor: typeof next === 'string' && next ? next : null }
+}
+
+/** Every page of a list, following the cursors (for lists the UI needs in full). */
+async function getAllPages<T>(url: string, params: QueryParams = {}): Promise<T[]> {
+  const items: T[] = []
+  let cursor: string | undefined
+  do {
+    const page = await getPage<T>(url, { ...params, limit: FULL_LIST_PAGE_SIZE, cursor })
+    items.push(...page.items)
+    cursor = page.nextCursor ?? undefined
+  } while (cursor)
+  return items
+}
 
 function errorDetail(error: unknown): unknown {
   return isAxiosError(error) ? error.response?.data?.detail : undefined
@@ -220,9 +254,9 @@ export function getErrorMessage(error: unknown, fallback = 'Something went wrong
   return fallback
 }
 
-export async function getProjects(): Promise<ProjectResponse[]> {
-  const { data } = await api.get<ProjectResponse[]>('/api/v1/projects')
-  return data
+/** One page of the projects, newest first. */
+export async function getProjects(cursor?: string): Promise<Page<ProjectResponse>> {
+  return getPage<ProjectResponse>('/api/v1/projects', { cursor })
 }
 
 export async function createProject(payload: ProjectCreate): Promise<ProjectResponse> {
@@ -246,9 +280,14 @@ export async function uploadFile(projectId: number, file: File): Promise<FileRes
   return data
 }
 
+/** One page of a project's files, newest first. */
+export async function getFilesPage(projectId: number, cursor?: string): Promise<Page<FileResponse>> {
+  return getPage<FileResponse>(`/api/v1/projects/${projectId}/files`, { cursor })
+}
+
+/** Every file of a project. */
 export async function getFiles(projectId: number): Promise<FileResponse[]> {
-  const { data } = await api.get<FileResponse[]>(`/api/v1/projects/${projectId}/files`)
-  return data
+  return getAllPages<FileResponse>(`/api/v1/projects/${projectId}/files`)
 }
 
 export async function getFileStatus(projectId: number, fileId: number): Promise<PipelineStatus> {
@@ -265,11 +304,12 @@ export async function sendMessage(projectId: number, question: string): Promise<
   return data
 }
 
-export async function getChatHistory(projectId: number, scope?: ChatScope): Promise<ChatMessage[]> {
-  const { data } = await api.get<ChatMessage[]>(`/api/v1/projects/${projectId}/chat`, {
-    params: scope ? { scope } : undefined,
-  })
-  return data
+/**
+ * One page of the conversation: the first page holds the latest messages, `nextCursor` loads
+ * the earlier ones. Messages are oldest first within a page.
+ */
+export async function getChatHistory(projectId: number, scope?: ChatScope, cursor?: string): Promise<Page<ChatMessage>> {
+  return getPage<ChatMessage>(`/api/v1/projects/${projectId}/chat`, { scope, cursor })
 }
 
 export async function clearChat(projectId: number): Promise<void> {
@@ -321,8 +361,7 @@ export async function getCarbonSummary(projectId: number): Promise<CarbonSummary
 // --------------------------------------------------------------------------- project members
 
 export async function getProjectMembers(projectId: number): Promise<ProjectMember[]> {
-  const { data } = await api.get<ProjectMember[]>(`/api/v1/projects/${projectId}/members`)
-  return data
+  return getAllPages<ProjectMember>(`/api/v1/projects/${projectId}/members`)
 }
 
 export async function addProjectMember(projectId: number, payload: ProjectMemberCreate): Promise<ProjectMember> {
@@ -359,8 +398,7 @@ export async function renameTenant(name: string): Promise<TenantSettings> {
 }
 
 export async function getTenantUsers(): Promise<TenantMember[]> {
-  const { data } = await api.get<TenantMember[]>('/api/v1/admin/users')
-  return data
+  return getAllPages<TenantMember>('/api/v1/admin/users')
 }
 
 export async function updateTenantUser(userId: string, payload: TenantMemberUpdate): Promise<TenantMember> {
@@ -373,8 +411,7 @@ export async function removeTenantUser(userId: string): Promise<void> {
 }
 
 export async function getRoleMappings(): Promise<RoleMappingResponse[]> {
-  const { data } = await api.get<RoleMappingResponse[]>('/api/v1/admin/role-mappings')
-  return data
+  return getAllPages<RoleMappingResponse>('/api/v1/admin/role-mappings')
 }
 
 export async function saveRoleMapping(payload: RoleMapping): Promise<RoleMappingResponse> {
@@ -400,19 +437,15 @@ export async function setModuleEnabled(key: string, enabled: boolean): Promise<M
 
 export const AUDIT_PAGE_SIZE = 50
 
-export async function getAuditEvents(query: AuditEventQuery = {}): Promise<AuditEvent[]> {
-  const params = Object.fromEntries(
-    Object.entries({ limit: AUDIT_PAGE_SIZE, ...query }).filter(([, value]) => value !== undefined && value !== ''),
-  )
-  const { data } = await api.get<AuditEvent[]>('/api/v1/admin/audit-events', { params })
-  return data
+/** One page of the audit log, newest first; pass `nextCursor` back as `cursor` for the next. */
+export async function getAuditEvents(query: AuditEventQuery = {}): Promise<Page<AuditEvent>> {
+  return getPage<AuditEvent>('/api/v1/admin/audit-events', { limit: AUDIT_PAGE_SIZE, ...query })
 }
 
 // --------------------------------------------------------------------------- sessions (local accounts)
 
 export async function getMySessions(): Promise<UserSession[]> {
-  const { data } = await api.get<UserSession[]>('/api/v1/auth/sessions')
-  return data
+  return getAllPages<UserSession>('/api/v1/auth/sessions')
 }
 
 export async function revokeMySession(sessionId: string): Promise<void> {

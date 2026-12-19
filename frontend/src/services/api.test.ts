@@ -6,14 +6,21 @@ import {
   getAnswerProvenance,
   getAvailableTenants,
   getErrorMessage,
+  getAuditEvents,
   getProjects,
   getTenantSelection,
+  getTenantUsers,
+  FULL_LIST_PAGE_SIZE,
   PERMISSION_DENIED_MESSAGE,
   TENANT_HEADER,
 } from './api'
 import { getActiveTenant, setActiveTenant } from './tenant'
 
-type Handler = (config: InternalAxiosRequestConfig) => { status: number; data: unknown }
+type Handler = (config: InternalAxiosRequestConfig) => {
+  status: number
+  data: unknown
+  headers?: Record<string, string>
+}
 
 let seen: InternalAxiosRequestConfig[] = []
 const originalAdapter = api.defaults.adapter
@@ -21,8 +28,8 @@ const originalAdapter = api.defaults.adapter
 function respondWith(handler: Handler): void {
   const adapter: AxiosAdapter = async (config) => {
     seen.push(config)
-    const { status, data } = handler(config)
-    const response = { status, data, statusText: String(status), headers: {}, config }
+    const { status, data, headers = {} } = handler(config)
+    const response = { status, data, statusText: String(status), headers, config }
     if (status >= 400) {
       throw new AxiosError(`HTTP ${status}`, String(status), config, null, response)
     }
@@ -78,7 +85,7 @@ describe('X-Tenant header', () => {
         ? { status: 403, data: { detail: 'No access to a tenant with this identity.' } }
         : { status: 200, data: [{ id: 1 }] },
     )
-    await expect(getProjects()).resolves.toEqual([{ id: 1 }])
+    await expect(getProjects()).resolves.toEqual({ items: [{ id: 1 }], nextCursor: null })
     expect(seen.map(tenantHeader)).toEqual(['gone', undefined])
     expect(getActiveTenant()).toBeNull()
   })
@@ -159,6 +166,45 @@ describe('answer provenance', () => {
     expect(seen.map((config) => [config.url, config.params, config.responseType])).toEqual([
       ['/api/v1/projects/3/chat/42/provenance', { format: 'json' }, 'blob'],
       ['/api/v1/projects/3/chat/42/provenance', { format: 'zip' }, 'blob'],
+    ])
+  })
+})
+
+describe('cursor pagination', () => {
+  it('returns one page with the next cursor from X-Next-Cursor', async () => {
+    respondWith((config) =>
+      config.params?.cursor
+        ? { status: 200, data: [{ id: 1 }] }
+        : { status: 200, data: [{ id: 3 }, { id: 2 }], headers: { 'x-next-cursor': 'abc' } },
+    )
+    await expect(getProjects()).resolves.toEqual({ items: [{ id: 3 }, { id: 2 }], nextCursor: 'abc' })
+    expect(seen[0].params).toBeUndefined()
+    await expect(getProjects('abc')).resolves.toEqual({ items: [{ id: 1 }], nextCursor: null })
+    expect(seen[1].params).toEqual({ cursor: 'abc' })
+  })
+
+  it('passes the audit filters and cursor, without empty values', async () => {
+    respondWith(() => ({ status: 200, data: [] }))
+    await getAuditEvents({ action: '', outcome: 'denied', cursor: 'next' })
+    expect(seen[0].params).toEqual({ limit: 50, outcome: 'denied', cursor: 'next' })
+  })
+
+  it('follows every cursor for lists needed in full', async () => {
+    const pages: Record<string, { data: unknown[]; next?: string }> = {
+      first: { data: [{ user_id: 'a' }], next: 'p2' },
+      p2: { data: [{ user_id: 'b' }], next: 'p3' },
+      p3: { data: [{ user_id: 'c' }] },
+    }
+    respondWith((config) => {
+      const page = pages[config.params?.cursor ?? 'first']
+      const headers: Record<string, string> = page.next ? { 'x-next-cursor': page.next } : {}
+      return { status: 200, data: page.data, headers }
+    })
+    await expect(getTenantUsers()).resolves.toEqual([{ user_id: 'a' }, { user_id: 'b' }, { user_id: 'c' }])
+    expect(seen.map((config) => config.params)).toEqual([
+      { limit: FULL_LIST_PAGE_SIZE },
+      { limit: FULL_LIST_PAGE_SIZE, cursor: 'p2' },
+      { limit: FULL_LIST_PAGE_SIZE, cursor: 'p3' },
     ])
   })
 })
