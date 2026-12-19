@@ -32,7 +32,20 @@ from tests.conftest import ADMIN_ROLE, AUDITOR_ROLE, FakeOIDCProvider, SeededTen
 
 PDF_BYTES = b"%PDF-1.4\n% rbac test\n"
 PUBLIC_ROUTES = {"/health", "/.well-known/jwks.json"}
-IDENTITY_ONLY_ROUTES = {"/api/v1/me", "/api/v1/auth/password/change"}
+IDENTITY_ONLY_ROUTES = {
+    "/api/v1/me",
+    "/api/v1/auth/password/change",
+    "/api/v1/auth/sessions",
+    "/api/v1/auth/sessions/{session_id}",
+    "/api/v1/auth/sessions/revoke-others",
+    # MFA management of the signed-in local account (no tenant: it must work before enrolment
+    # when a tenant's policy requires MFA).
+    "/api/v1/auth/mfa",
+    "/api/v1/auth/mfa/enroll",
+    "/api/v1/auth/mfa/enroll/confirm",
+    "/api/v1/auth/mfa/disable",
+    "/api/v1/auth/mfa/recovery-codes",
+}
 # Pre-login local-account routes (anonymous requirement); covered by tests/integration/test_local_auth_api.py.
 AUTH_PREFIX = "/api/v1/auth/"
 
@@ -127,6 +140,13 @@ class World:
                 metadata={"cadastral_reference": "C-1", "parcel_geometry": [[[6.1, 49.6], [6.2, 49.6], [6.1, 49.7]]]},
             )
 
+    def pam_answer_id(self) -> int:
+        """An answer in pam's thread (provenance bundle route needs chat.read_all for others)."""
+        base = f"/api/v1/projects/{self.project}/chat"
+        assert self.client.post(base, json={"question": "Q?"}, headers=self.pam).status_code == 200
+        history = self.client.get(base, headers=self.pam).json()
+        return next(m["id"] for m in history if m["role"] == "assistant")
+
     def user_id(self, headers: dict[str, str]) -> str:
         response = self.client.get("/api/v1/me/access", headers=headers)
         assert response.status_code == 200, response.text
@@ -167,7 +187,7 @@ def world(database_url: str, two_tenants: SeededTenants, oidc_provider: FakeOIDC
 
     monkeypatch.setattr("backend.api.routes.chat.run_chat_graph", _fake_chat)
     monkeypatch.setattr("backend.api.routes.files._run_ingestion_task", _no_ingestion)
-    monkeypatch.setattr("backend.api.routes.projects.ingest_project_address", lambda **_kw: {"status": "skipped"})
+    monkeypatch.setattr("backend.modules.cadastre.hooks.ingest_project_address", lambda **_kw: {"status": "skipped"})
     with TestClient(app) as client:
         w = World(client, oidc_provider, two_tenants, database_url)
         w.chat_calls = calls
@@ -192,6 +212,8 @@ def _fill(path: str, w: World, subject_id: str) -> str:
         "file_id": str(w.pam_file),
         "user_id": w.pam_id,
         "invitation_id": w.invitation_id,
+        "message_id": str(w.pam_answer),
+        "module_key": "carbon",
     }
     return re.sub(r"\{(\w+)\}", lambda m: values[m.group(1)], path)
 
@@ -211,10 +233,16 @@ def _request_kwargs(method: str, path: str, w: World) -> dict[str, Any]:
         return {"json": {"project_role": "project_manager"}}
     if method == "PATCH" and path == "/api/v1/admin/users/{user_id}":
         return {"json": {"can_create_projects": True}}
+    if method == "PATCH" and path == "/api/v1/admin/tenant":
+        return {"json": {"name": "Tenant A (renamed in matrix)"}}
     if path == "/api/v1/admin/role-mappings" and method == "POST":
         return {"json": {"idp_value": "matrix-group", "tenant_role": "member"}}
     if path == "/api/v1/admin/invitations" and method == "POST":
         return {"json": {"email": "matrix@example.com", "tenant_role": "member"}}
+    if method == "PUT" and path == "/api/v1/admin/modules/{module_key}":
+        return {"json": {"enabled": True}}  # already enabled: a no-op that keeps the world intact
+    if path == "/api/v1/admin/security-policy" and method == "PUT":
+        return {"json": {"mfa_required": False}}
     if path == "/api/v1/admin/role-mappings" and method == "DELETE":
         return {"params": {"idp_value": "matrix-group"}}  # created earlier in the run
     return {}
@@ -228,7 +256,11 @@ def _expected(requirement: RbacRequirement, method: str, path: str, role: str, w
         return None
     if requirement.scope == "tenant":
         perms = rbac.tenant_permissions(tenant_role)
-        return None if any(rbac.has_grant(perms, p) for p in requirement.permissions) else 403
+        if not any(rbac.has_grant(perms, p) for p in requirement.permissions):
+            return 403
+        if (method, path) == ("DELETE", "/api/v1/admin/users/{user_id}/mfa"):
+            return 404  # allowed, but the matrix users are OIDC accounts (no local factor)
+        return None
     if not rbac.can_see_project(tenant_role, project_role):
         return 404
     perms = rbac.permissions_for(tenant_role, project_role)
@@ -236,11 +268,14 @@ def _expected(requirement: RbacRequirement, method: str, path: str, role: str, w
         return 403
     if (method, path) == ("DELETE", "/api/v1/projects/{project_id}/files/{file_id}"):
         return None if rbac.can(perms, "files.delete", owner_id=w.pam_id, user_id=subject_id) else 403
+    if (method, path) == ("GET", "/api/v1/projects/{project_id}/chat/{message_id}/provenance"):
+        return None if subject_id == w.pam_id or rbac.has_grant(perms, "chat.read_all") else 403
     return None
 
 
 @pytest.mark.parametrize("role", ROLES)
 def test_role_endpoint_matrix(world: World, role: str) -> None:
+    world.pam_answer = world.pam_answer_id()
     headers, subject_id = world.subject(role)
     results = []
     for method, path, requirement in sorted(_endpoints(), key=lambda e: (_phase(e[0], e[1]), e[1], e[0])):

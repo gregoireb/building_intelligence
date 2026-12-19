@@ -11,6 +11,7 @@ from backend.core.startup_checks import (
     InsecureConfigurationError,
     enforce_security_baseline,
     find_security_problems,
+    security_warnings,
 )
 
 STRONG_DB_URL = "postgresql://building:Zq8v3LrT9wXk2Pn@db:5432/building_intelligence"
@@ -101,3 +102,32 @@ def test_api_docs_default_off_in_production() -> None:
 def test_upload_extensions_are_normalized() -> None:
     config = _settings(ALLOWED_UPLOAD_EXTENSIONS="PDF, .IFC")
     assert config.ALLOWED_UPLOAD_EXTENSIONS == [".pdf", ".ifc"]
+
+
+def test_memory_rate_limit_store_with_several_instances_refuses_prod() -> None:
+    problems = find_security_problems(_settings(API_INSTANCES=3))
+    assert any("RATE_LIMIT_STORE must be 'redis'" in problem for problem in problems)
+    with pytest.raises(InsecureConfigurationError, match="API_INSTANCES=3"):
+        enforce_security_baseline(_settings(API_INSTANCES=3))
+
+
+def test_redis_store_or_single_instance_is_accepted() -> None:
+    assert find_security_problems(_settings()) == []
+    redis_settings = _settings(API_INSTANCES=4, RATE_LIMIT_STORE="redis", REDIS_URL="redis://:pw@r:6379/0")
+    assert find_security_problems(redis_settings) == []
+    assert find_security_problems(_settings(API_INSTANCES=4, RATE_LIMIT_ENABLED=False)) == []
+
+
+def test_rate_limit_store_warnings() -> None:
+    assert any("RATE_LIMIT_STORE=memory" in w for w in security_warnings(_settings()))
+    no_password = _settings(RATE_LIMIT_STORE="redis", REDIS_URL="redis://redis:6379/0")
+    assert any("no password" in w for w in security_warnings(no_password))
+    fail_open = _settings(
+        RATE_LIMIT_STORE="redis",
+        REDIS_URL="rediss://:pw@redis:6380/0",
+        RATE_LIMIT_ON_STORE_ERROR="open",
+        LOCAL_AUTH_ENABLED=True,
+    )
+    assert any("RATE_LIMIT_ON_STORE_ERROR=open" in w for w in security_warnings(fail_open))
+    secure = _settings(RATE_LIMIT_STORE="redis", REDIS_URL="rediss://:pw@redis:6380/0")
+    assert security_warnings(secure) == []

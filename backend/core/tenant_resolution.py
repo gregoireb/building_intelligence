@@ -39,12 +39,33 @@ class TenantAccessDeniedError(Exception):
 class TenantSelectionRequiredError(Exception):
     """The token asserts several tenants and no `X-Tenant` header selects one (HTTP 400)."""
 
-    def __init__(self, candidates: list[str]) -> None:
+    def __init__(self, candidates: list[dict[str, Any]]) -> None:
         super().__init__("Several tenants are available: select one with the X-Tenant header.")
-        self.candidates = candidates
+        self.tenants = [{"slug": str(row["slug"]), "name": str(row["name"])} for row in candidates]
+        self.candidates = [tenant["slug"] for tenant in self.tenants]
 
 
 _DENIED = "No access to a tenant with this identity."
+
+
+def available_tenants(conn: Connection, user: CurrentUser) -> list[dict[str, Any]]:
+    """Active tenants the caller may select (`id`, `slug`, `name`, `status`), by slug.
+
+    Exactly the candidates `resolve_tenant` chooses from: the tenants asserted by the token (or
+    the development tenant when AUTH_ENABLED is false). Empty when there is none.
+    """
+    if not settings.AUTH_ENABLED:
+        if settings.is_strict_environment:
+            return []
+        tenant = get_tenant_by_slug(conn, settings.AUTH_DEV_TENANT)
+        return [tenant] if tenant is not None and tenant["status"] == "active" else []
+    if not user.issuer or not user.tenant_ids:
+        return []
+    if user.auth_method == "local":
+        rows = find_tenants_by_ids(conn, user.tenant_ids)
+    else:
+        rows = find_tenants_for_identity(conn, user.issuer, user.tenant_ids)
+    return [row for row in rows if row["status"] == "active"]
 
 
 def resolve_tenant(conn: Connection, user: CurrentUser, requested_slug: str | None) -> dict[str, Any]:
@@ -68,11 +89,7 @@ def resolve_tenant(conn: Connection, user: CurrentUser, requested_slug: str | No
 
     if not user.issuer or not user.tenant_ids:
         raise TenantAccessDeniedError("The access token carries no tenant.")
-    if user.auth_method == "local":
-        rows = find_tenants_by_ids(conn, user.tenant_ids)
-    else:
-        rows = find_tenants_for_identity(conn, user.issuer, user.tenant_ids)
-    candidates = [row for row in rows if row["status"] == "active"]
+    candidates = available_tenants(conn, user)
     if requested is not None:
         for row in candidates:
             if row["slug"] == requested:
@@ -81,5 +98,5 @@ def resolve_tenant(conn: Connection, user: CurrentUser, requested_slug: str | No
     if not candidates:
         raise TenantAccessDeniedError(_DENIED)
     if len(candidates) > 1:
-        raise TenantSelectionRequiredError([str(row["slug"]) for row in candidates])
+        raise TenantSelectionRequiredError(candidates)
     return candidates[0]

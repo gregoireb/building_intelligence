@@ -26,6 +26,11 @@ CORE_LABELS = [
     "core/0006_rbac_memberships",
     "core/0007_audit_events",
     "core/0008_local_accounts",
+    "core/0009_local_mfa",
+    "core/0010_auth_sessions_housekeeping",
+    "core/0011_tenant_display_names",
+    "core/0012_tenant_modules",
+    "core/0013_file_content_hash",
 ]
 # Migrations equivalent to the DDL the former init_db() ran (pre-tenancy databases).
 LEGACY_LABELS = CORE_LABELS[:2]
@@ -46,7 +51,8 @@ def _copy_core(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _next_name(directory: Path, name: str) -> str:
     """File name for a migration after the existing ones."""
-    return f"{len(list(directory.glob('*.sql'))) + 1:04d}_{name}.sql"
+    versions = [int(path.name[:4]) for path in directory.glob("*.sql")]
+    return f"{max(versions, default=0) + 1:04d}_{name}.sql"
 
 
 def test_discover_orders_core_migrations() -> None:

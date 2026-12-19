@@ -19,6 +19,7 @@ object storage (one prefix per tenant) by changing only this module.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import re
 import shutil
@@ -198,6 +199,7 @@ class StagedUpload:
     filename: str  # sanitized display name
     source_type: SourceType
     temp_path: Path
+    sha256: str | None = None  # hex SHA-256 of the stored bytes
 
 
 async def save_upload(
@@ -231,6 +233,7 @@ async def save_upload(
     temp_path = _confined(output_dir, output_dir / f".upload-{uuid.uuid4().hex}.part")
     size = 0
     head = b""
+    digest = hashlib.sha256()
     try:
         with open(temp_path, "xb") as handle:
             while chunk := await read(chunk_size):
@@ -240,6 +243,7 @@ async def save_upload(
                     raise UploadTooLargeError(f"File too large (limit {limit_mb:g} MB).")
                 if len(head) < _SNIFF_BYTES:
                     head += chunk[: _SNIFF_BYTES - len(head)]
+                digest.update(chunk)
                 await asyncio.to_thread(handle.write, chunk)
         if size == 0:
             raise UploadRejectedError("The uploaded file is empty.")
@@ -253,7 +257,9 @@ async def save_upload(
     except BaseException:
         temp_path.unlink(missing_ok=True)
         raise
-    return StagedUpload(_tenant_key(tenant_id), str(project_id), safe_filename, detected, temp_path)
+    return StagedUpload(
+        _tenant_key(tenant_id), str(project_id), safe_filename, detected, temp_path, digest.hexdigest()
+    )
 
 
 def commit_upload(staged: StagedUpload, file_id: int) -> tuple[str, Path]:

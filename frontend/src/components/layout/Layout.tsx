@@ -1,7 +1,8 @@
-import { NavLink, Outlet } from 'react-router-dom'
+import { Link, NavLink, Outlet, useLocation } from 'react-router-dom'
 
 import { useAccess, useCan, useCurrentUser, useSwitchTenant } from '../../hooks/useAccess'
-import { getErrorMessage, getTenantSelection, isForbiddenError } from '../../services/api'
+import { useSession } from '../../hooks/useSession'
+import { getErrorMessage, getTenantSelection, isForbiddenError, isMfaRequiredError } from '../../services/api'
 import { tenantRoleLabel } from '../../services/permissions'
 import { TenantPicker } from '../tenancy/TenantPicker'
 import { TenantSwitcher } from '../tenancy/TenantSwitcher'
@@ -21,9 +22,29 @@ export function Layout(): JSX.Element {
   const can = useCan()
   const switchTenant = useSwitchTenant()
   const tenantChoices = getTenantSelection(accessQuery.error)
-  const showAdmin = can('tenant.manage_users') || can('audit.read')
+  const showAdmin = can('tenant.manage_users') || can('tenant.manage_settings') || can('audit.read')
+  const { session, mfaRequired } = useSession()
+  const onAccountPage = useLocation().pathname.startsWith('/account')
+  const needsMfa = mfaRequired || isMfaRequiredError(accessQuery.error)
 
   function renderContent(): JSX.Element {
+    // The account page only uses /api/v1/auth: it works before a tenant is reachable (MFA enrolment).
+    if (onAccountPage && (needsMfa || accessQuery.isError)) {
+      return <Outlet />
+    }
+    if (needsMfa && (accessQuery.isError || !access)) {
+      return (
+        <section role="alert" className="space-y-3 p-2">
+          <h2 className="text-lg font-semibold text-ink">Two-factor authentication required</h2>
+          <p className="text-sm text-slate-600">
+            Your organization requires two-factor authentication. Set it up to access your workspace.
+          </p>
+          <Link to="/account" className="inline-block rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-white">
+            Set up two-factor authentication
+          </Link>
+        </section>
+      )
+    }
     if (tenantChoices) {
       return <TenantPicker tenants={tenantChoices} onSelect={(slug) => void switchTenant(slug)} />
     }
@@ -69,7 +90,11 @@ export function Layout(): JSX.Element {
               {tenantRoleLabel(access.tenant_role)}
             </span>
           )}
-          <UserMenu user={user} roleLabel={access ? tenantRoleLabel(access.tenant_role) : undefined} />
+          <UserMenu
+            user={user}
+            roleLabel={access ? tenantRoleLabel(access.tenant_role) : undefined}
+            localAccount={Boolean(session) || user?.auth_method === 'local'}
+          />
         </div>
       </header>
       <div className="mx-auto grid max-w-7xl grid-cols-1 gap-4 p-4 md:grid-cols-[220px_1fr]">

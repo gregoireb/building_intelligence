@@ -190,6 +190,7 @@ DELETE /api/v1/projects/{id}/files/{file_id}
 POST   /api/v1/projects/{id}/chat
 GET    /api/v1/projects/{id}/chat
 GET    /api/v1/projects/{id}/chat/export
+GET    /api/v1/projects/{id}/chat/{message_id}/provenance
 DELETE /api/v1/projects/{id}/chat
 
 GET    /api/v1/projects/{id}/carbon
@@ -233,6 +234,7 @@ The citation-grounded QA evaluation harness (retrieval recall@k/MRR, opt-in answ
 | `AUTH_ENABLED` | `false` | Require OIDC tokens on `/api/v1` (see [docs/authentication.md](docs/authentication.md)) |
 | `OIDC_ISSUER_URL` / `OIDC_AUDIENCE` | — | Token issuer and accepted audiences |
 | `VITE_AUTH_ENABLED` | `false` | Enable the SPA login (Authorization Code + PKCE) |
+| `VITE_AUTH_MODE` | auto | `oidc`, `local` (password accounts with optional TOTP MFA) or `both`; see [docs/authentication.md](docs/authentication.md) |
 | `ENVIRONMENT` | `dev` | `dev`, `test`, `staging` or `prod`; staging/prod refuse insecure settings at startup (see [docs/security.md](docs/security.md)) |
 | `MAX_UPLOAD_SIZE_MB` / `ALLOWED_UPLOAD_EXTENSIONS` | `100` / `.pdf,.ifc` | Upload limits |
 | `RATE_LIMIT_ENABLED` | `true` | Per-user limits on chat and uploads |

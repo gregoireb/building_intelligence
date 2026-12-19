@@ -1,4 +1,5 @@
-"""Tenant administration API (ADR 0002, plan step 12): members, tenant roles, IdP role mappings.
+"""Tenant administration API (ADR 0002, plan step 12): members, tenant roles, IdP role mappings,
+tenant settings (display name).
 
 Users are shared across tenants; these endpoints only ever list users through the current
 tenant's memberships (row-level security), so an admin sees their own tenant's members only.
@@ -19,7 +20,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, s
 
 from backend.api.authorization import AuthContext, require_permission
 from backend.api.dependencies import RequestConnection
-from backend.api.schemas.auth import Invitation, InvitationCreate
+from backend.api.schemas.auth import Invitation, InvitationCreate, SecurityPolicy, SecurityPolicyUpdate
 from backend.api.schemas.access import (
     AuditEvent,
     ProjectRoleEntry,
@@ -27,6 +28,8 @@ from backend.api.schemas.access import (
     RoleMappingResponse,
     TenantMember,
     TenantMemberUpdate,
+    TenantSettings,
+    TenantSettingsUpdate,
 )
 from backend.core import local_auth
 from backend.core.config import settings
@@ -46,12 +49,13 @@ from backend.db.memberships import (
     update_tenant_membership,
     upsert_role_mapping,
 )
-from backend.db.tenancy import tenant_tx
+from backend.db.tenancy import get_tenant_by_slug, rename_current_tenant, tenant_tx
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 ManageUsers = Annotated[AuthContext, Depends(require_permission("tenant.manage_users"))]
 ManageRoles = Annotated[AuthContext, Depends(require_permission("tenant.manage_roles"))]
 AuditRead = Annotated[AuthContext, Depends(require_permission("audit.read"))]
+ManageSettings = Annotated[AuthContext, Depends(require_permission("tenant.manage_settings"))]
 
 
 def _to_member(row: dict[str, Any]) -> TenantMember:
@@ -95,6 +99,40 @@ def _member(conn: RequestConnection, auth: AuthContext, user_id: UUID) -> Tenant
         if member.user_id == str(user_id):
             return member
     raise HTTPException(status_code=404, detail="User not found.")
+
+
+# --------------------------------------------------------------------------- tenant settings
+
+
+@router.get("/tenant", response_model=TenantSettings)
+def get_tenant_settings(conn: RequestConnection, auth: ManageSettings) -> TenantSettings:
+    """The active tenant (id, slug, display name)."""
+    row = get_tenant_by_slug(conn, auth.tenant.slug)
+    if row is None or row["id"] != auth.tenant_id:  # pragma: no cover - resolved for this request
+        raise HTTPException(status_code=404, detail="Tenant not found.")
+    return TenantSettings(id=str(row["id"]), slug=str(row["slug"]), name=str(row["name"]))
+
+
+@router.patch("/tenant", response_model=TenantSettings)
+def patch_tenant_settings(
+    payload: TenantSettingsUpdate, conn: RequestConnection, auth: ManageSettings
+) -> TenantSettings:
+    """Rename the active tenant (display name only; the slug is immutable). Audited."""
+    try:
+        with tenant_tx(conn, auth.tenant):
+            before = conn.execute("SELECT name FROM tenants WHERE id = %s", (auth.tenant_id,)).fetchone()
+            row = rename_current_tenant(conn, payload.name)
+            if row is None:  # pragma: no cover - tenant_tx always sets the tenant
+                raise HTTPException(status_code=404, detail="Tenant not found.")
+            record_event(
+                conn,
+                "tenant.manage_settings",
+                f"tenant:{auth.tenant.slug}",
+                details={"change": "rename", "before": before["name"] if before else None, "after": row["name"]},
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return TenantSettings(id=str(row["id"]), slug=str(row["slug"]), name=str(row["name"]))
 
 
 # --------------------------------------------------------------------------- users
@@ -316,3 +354,70 @@ def delete_invitation(invitation_id: str, conn: RequestConnection, auth: ManageU
         record_event(
             conn, "tenant.manage_users", f"invitation:{parsed}", details={"change": "revoke_invitation", "email": row["email"]}
         )
+
+
+# --------------------------------------------------------------------------- MFA (local accounts)
+
+
+@router.delete("/users/{user_id}/mfa", status_code=status.HTTP_204_NO_CONTENT)
+def reset_user_mfa(user_id: str, conn: RequestConnection, auth: ManageUsers) -> None:
+    """Reset a member's second factor (lost device): removes it and ends every session.
+
+    The user then signs in with the password alone and enrols again. Refused (`409`) for the
+    caller's own account (use the account settings) and for a user who is also an active member
+    of another tenant (a tenant admin must not weaken another tenant's protection: use
+    `python -m backend.tenants reset-local-mfa`). `404` for non-members and non-local accounts.
+    """
+    _local_auth_on()
+    parsed = _parse_user_id(user_id)
+    with tenant_tx(conn, auth.tenant, read_only=True):
+        membership = get_tenant_membership(conn, parsed)
+    if membership is None or local_accounts.credential_by_user(conn, parsed) is None:
+        raise HTTPException(status_code=404, detail="User not found.")
+    if parsed == auth.user_id:
+        raise HTTPException(status_code=409, detail="Manage your own two-factor authentication in your account settings.")
+    other_tenants = [row for row in local_accounts.member_tenant_policies(conn, parsed) if row["tenant_id"] != auth.tenant_id]
+    if other_tenants:
+        raise HTTPException(
+            status_code=409,
+            detail="This user is a member of other organizations: an operator must reset their MFA.",
+        )
+    found = local_auth.reset_mfa(conn, parsed)
+    with tenant_tx(conn, auth.tenant):
+        record_event(
+            conn, "tenant.manage_users", f"user:{parsed}", details={"change": "reset_mfa", "had_factor": found}
+        )
+
+
+def _to_policy(row: dict[str, Any]) -> SecurityPolicy:
+    return SecurityPolicy(
+        mfa_required=bool(row["mfa_required"]),
+        updated_by=str(row["updated_by"]) if row.get("updated_by") else None,
+        updated_at=iso_timestamp(row.get("updated_at")) or None,
+    )
+
+
+@router.get("/security-policy", response_model=SecurityPolicy)
+def get_security_policy(conn: RequestConnection, auth: ManageUsers) -> SecurityPolicy:
+    """The tenant's security policy for local accounts."""
+    _local_auth_on()
+    with tenant_tx(conn, auth.tenant, read_only=True):
+        return _to_policy(local_accounts.get_security_policy(conn))
+
+
+@router.put("/security-policy", response_model=SecurityPolicy)
+def put_security_policy(payload: SecurityPolicyUpdate, conn: RequestConnection, auth: ManageUsers) -> SecurityPolicy:
+    """Require (or stop requiring) MFA for the tenant's local accounts. Sessions without a second
+    factor then get `403 mfa_required` on this tenant's routes until the user enrols; OIDC users
+    are not affected (their identity provider enforces MFA)."""
+    _local_auth_on()
+    with tenant_tx(conn, auth.tenant):
+        before = local_accounts.get_security_policy(conn)
+        row = local_accounts.set_security_policy(conn, mfa_required=payload.mfa_required)
+        record_event(
+            conn,
+            "tenant.security_policy",
+            f"tenant:{auth.tenant.slug}",
+            details={"mfa_required": {"from": bool(before["mfa_required"]), "to": payload.mfa_required}},
+        )
+    return _to_policy(row)

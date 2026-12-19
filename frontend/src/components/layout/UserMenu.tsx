@@ -1,15 +1,19 @@
 import { useEffect, useId, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 
-import { authEnabled, logout } from '../../services/auth'
+import { isAuthEnabled, logout } from '../../services/auth'
 import type { CurrentUser } from '../../types'
 
 interface UserMenuProps {
   user: CurrentUser | undefined
   roleLabel?: string
+  /** Signed in with a local (password) account: show the account security link. */
+  localAccount?: boolean
 }
 
 /** Account button in the top bar: identity, role and sign-out. */
-export function UserMenu({ user, roleLabel }: UserMenuProps): JSX.Element {
+export function UserMenu({ user, roleLabel, localAccount = false }: UserMenuProps): JSX.Element {
+  const isLocal = localAccount || user?.auth_method === 'local'
   const [open, setOpen] = useState(false)
   const menuId = useId()
   const rootRef = useRef<HTMLDivElement | null>(null)
@@ -50,7 +54,25 @@ export function UserMenu({ user, roleLabel }: UserMenuProps): JSX.Element {
           <p className="font-medium text-ink">{displayName}</p>
           {user?.email && <p className="truncate text-slate-600">{user.email}</p>}
           {roleLabel && <p className="mt-1 text-xs text-slate-500">Tenant role: {roleLabel}</p>}
-          {authEnabled ? (
+          {isLocal && (
+            <Link
+              to="/account"
+              className="mt-3 block w-full rounded-lg border border-slate-200 px-3 py-2 text-center text-sm font-medium text-slate-700 hover:bg-slate-100"
+              onClick={() => setOpen(false)}
+            >
+              Account security
+            </Link>
+          )}
+          {isLocal && (
+            <Link
+              to="/account/sessions"
+              onClick={() => setOpen(false)}
+              className="mt-2 block w-full rounded-lg border border-slate-200 px-3 py-2 text-center text-sm font-medium text-slate-700 hover:bg-slate-100"
+            >
+              Sessions
+            </Link>
+          )}
+          {isAuthEnabled() ? (
             <button
               type="button"
               className="mt-3 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"

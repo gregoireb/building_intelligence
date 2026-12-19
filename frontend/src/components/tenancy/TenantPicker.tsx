@@ -1,15 +1,17 @@
 import { useState } from 'react'
 
+import { tenantLabel } from '../../services/api'
+import type { TenantOption } from '../../types'
 import { Dialog } from '../ui/Dialog'
 
 interface TenantPickerProps {
-  tenants: string[]
+  tenants: TenantOption[]
   onSelect: (slug: string) => void
 }
 
 /** Shown when the backend asks which tenant to work in (400 tenant_selection_required). */
 export function TenantPicker({ tenants, onSelect }: TenantPickerProps): JSX.Element {
-  const [selected, setSelected] = useState(tenants[0] ?? '')
+  const [selected, setSelected] = useState(tenants[0]?.slug ?? '')
 
   return (
     <Dialog title="Choose a tenant" description="Your account has access to several tenants. Pick the one to work in; you can switch later from the top bar.">
@@ -22,16 +24,17 @@ export function TenantPicker({ tenants, onSelect }: TenantPickerProps): JSX.Elem
         <fieldset>
           <legend className="sr-only">Tenant</legend>
           <div className="space-y-2">
-            {tenants.map((slug) => (
-              <label key={slug} className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm">
+            {tenants.map((tenant) => (
+              <label key={tenant.slug} className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm">
                 <input
                   type="radio"
                   name="tenant"
-                  value={slug}
-                  checked={selected === slug}
-                  onChange={() => setSelected(slug)}
+                  value={tenant.slug}
+                  checked={selected === tenant.slug}
+                  onChange={() => setSelected(tenant.slug)}
                 />
-                {slug}
+                <span className="font-medium text-ink">{tenantLabel(tenant)}</span>
+                {tenantLabel(tenant) !== tenant.slug && <span className="text-xs text-slate-500">{tenant.slug}</span>}
               </label>
             ))}
           </div>

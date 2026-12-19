@@ -19,6 +19,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.core.config import Settings
 from backend.core.log_config import request_id_var
+from backend.core.request_context import client_info, client_var
 
 logger = logging.getLogger(__name__)
 access_logger = logging.getLogger("backend.access")
@@ -118,6 +119,8 @@ class SecurityMiddleware:
         request_headers = Headers(scope=scope)
         request_id = _incoming_request_id(request_headers) or uuid.uuid4().hex
         token = request_id_var.set(request_id)
+        client = scope.get("client")
+        client_token = client_var.set(client_info(client[0] if client else None, request_headers.get("user-agent")))
         method = str(scope.get("method", ""))
         path = str(scope.get("path", ""))
         extra_headers = security_headers(self.settings, path)
@@ -177,6 +180,7 @@ class SecurityMiddleware:
                 (time.perf_counter() - started) * 1000,
             )
             request_id_var.reset(token)
+            client_var.reset(client_token)
 
 
 AUTH_PATH_PREFIX = "/api/v1/auth/"

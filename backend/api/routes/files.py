@@ -114,6 +114,7 @@ async def upload_file(
                 storage_key=storage_key,
                 status="pending",
                 file_id=file_id,
+                sha256=staged.sha256,
             )
             created_row = get_file(conn, project_id, file_id)
             record_event(

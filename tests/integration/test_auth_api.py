@@ -80,6 +80,7 @@ def test_me_returns_token_user(client: TestClient, oidc_provider: FakeOIDCProvid
         "tenant_ids": ["tenant-1"],
         "issuer": TEST_OIDC_ISSUER,
         "auth_method": "oidc",
+        "available_tenants": [],  # no database in this test: /me answers from the token alone
     }
 
 

@@ -7,7 +7,7 @@ create one owner role and one NOSUPERUSER NOBYPASSRLS app role per test session
 (`bi_test_<random>_owner` / `_app`, dropped at the end of the session), provision them in each
 test database with `backend/db/roles.sql`, run the migrations as the owner and point
 `settings.DATABASE_URL` to the app role, as in production. Tests needing a database are
-skipped when no server is reachable.
+skipped when no server is reachable, unless `REQUIRE_TEST_DATABASE=1` (CI), which fails them.
 
 Outside those fixtures `settings.DATABASE_URL` points to an unreachable address, so no test can
 touch the developer's real database by accident, and `settings.STORAGE_ROOT` is a per-test
@@ -171,6 +171,8 @@ def empty_database(
     try:
         admin = psycopg.connect(admin_conninfo, autocommit=True, connect_timeout=3)
     except psycopg.OperationalError as exc:
+        if os.getenv("REQUIRE_TEST_DATABASE") == "1":  # CI: a missing server must fail, not skip
+            pytest.fail(f"PostgreSQL not reachable and REQUIRE_TEST_DATABASE=1 ({exc.__class__.__name__}).")
         pytest.skip(f"PostgreSQL not reachable for tests ({exc.__class__.__name__}).")
 
     with admin:
@@ -382,6 +384,7 @@ def local_auth(monkeypatch: pytest.MonkeyPatch) -> Iterator[LocalAuth]:
 
     from backend.core import notifier
     from backend.core.local_tokens import LocalKeyRing, make_local_key, reset_keyring
+    from backend.core.mfa import MfaKeyRing, key_id, reset_mfa_keyring
 
     key = ed25519.Ed25519PrivateKey.generate()
     signing = make_local_key(key)
@@ -397,8 +400,11 @@ def local_auth(monkeypatch: pytest.MonkeyPatch) -> Iterator[LocalAuth]:
     recorder = type("RecordingNotifier", (), {"send": lambda self, notification: sent.append(notification)})()
     notifier.set_notifier(recorder)
     reset_keyring(LocalKeyRing(signing=signing, keys={signing.kid: signing}))
+    mfa_key = os.urandom(32)
+    reset_mfa_keyring(MfaKeyRing(current=mfa_key, keys={key_id(mfa_key): mfa_key}))
     try:
         yield LocalAuth(private_key=key, notifications=sent)
     finally:
         reset_keyring()
+        reset_mfa_keyring()
         notifier.set_notifier(None)

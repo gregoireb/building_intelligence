@@ -60,12 +60,19 @@ class MyConnector(DataConnector):
     def to_chunks(self, raw) -> list[Chunk]: ...      # convert to embeddable units
 ```
 
-Adding a new source = implementing these 3 methods. Nothing else changes.
+Adding a new source = implementing these 3 methods and declaring the connector in a module.
+
+### Modules
+
+Features are modules (`backend/modules/`, ADR 0003, `docs/modules.md`): each `ModuleSpec` declares its routers, agent tools (`ToolSpec`), connectors and hooks (`on_project_created`, `on_chunks_persisted`). The registry mounts routers, builds the agent's tools and fires hooks for the modules enabled for the tenant (`tenant_modules`); routes of a disabled module answer 404.
 
 ### API routes
 
 ```
 GET    /api/v1/me
+GET    /api/v1/me/access
+GET    /api/v1/modules
+PUT    /api/v1/admin/modules/{key}
 GET    /api/v1/projects
 POST   /api/v1/projects
 GET    /api/v1/projects/{id}
@@ -79,6 +86,7 @@ DELETE /api/v1/projects/{id}/files/{file_id}
 POST   /api/v1/projects/{id}/chat
 GET    /api/v1/projects/{id}/chat
 GET    /api/v1/projects/{id}/chat/export
+GET    /api/v1/projects/{id}/chat/{message_id}/provenance
 DELETE /api/v1/projects/{id}/chat
 
 GET    /api/v1/projects/{id}/carbon

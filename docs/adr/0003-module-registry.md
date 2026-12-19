@@ -1,8 +1,8 @@
 # ADR 0003: Modular app architecture (module registry) and per-tenant enablement
 
-- Status: Proposed
+- Status: Accepted (plan steps 14-16 implemented, see [modules.md](../modules.md))
 - Date: 2026-12-13
-- Tickets: #5 (Modular app architecture), shapes #2 and #3
+- Tickets: #5 (Modular app architecture), shapes #2 and #3; implemented by #174, #175, #176
 - Related: [ADR 0001 Multi-tenancy](0001-multi-tenancy-and-data-isolation.md),
   [ADR 0002 RBAC](0002-role-based-access-control.md)
 
@@ -223,3 +223,22 @@ Negative / costs:
 5. Add `tenant_modules`, `require_module`, `/me.modules`; default all existing modules to enabled for
    the default tenant.
 6. Frontend manifests and dynamic tabs/routes.
+
+## Implementation notes (plan steps 14-16)
+
+Implemented as described above with these differences (details in [modules.md](../modules.md)):
+
+- Modules shipped: `core` (projects, members, files, chat, access, tenant admin; tools
+  `vector_search`, `sql_query`; PDF and IFC connectors), `carbon` (tool `carbon_summary`, hook
+  `on_chunks_persisted`) and `cadastre` (Geoportail connector, hook `on_project_created`).
+  `projects`, `files` and `chat` are grouped in `core` for now.
+- `tenant_modules` is migration `core/0012` with `updated_by` instead of `enabled_by`. A missing
+  row means `default_enabled` (no provisioning step for new tenants); existing tenants get
+  explicit `carbon` and `cadastre` rows.
+- The enabled set is read once per request by a FastAPI dependency (`get_enabled_modules`), not
+  stored in `AuthContext`. `/me/access` (not `/me`) returns `modules`; `GET /api/v1/modules` and
+  `PUT /api/v1/admin/modules/{key}` list and toggle them.
+- Module permission grants stay in `backend/core/rbac.py`; route files stay in
+  `backend/api/routes/`; module migrations stay in `core`; `module_entitlements` is not built.
+- Frontend: tabs of disabled modules are hidden using `/me/access` `modules`; full frontend
+  manifests remain plan step 17.

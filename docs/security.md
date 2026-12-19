@@ -29,7 +29,7 @@ OWASP API Security Top 10 (2023) status:
 | Risk | Status |
 |------|--------|
 | API1 Broken object level authorization | **Across tenants: mitigated** (tenant resolved from the token, PostgreSQL RLS forced on every tenant table, tenant-scoped storage, cross-tenant API test suite; see [Tenant isolation](#tenant-isolation)). **Within a tenant: mitigated** (project roles: users only see projects they are members of, `404` otherwise; `:own` checks on file deletion; per-user chat threads; see [Role-based access control](#role-based-access-control)). Project membership is enforced in the API layer, not yet by RLS (ADR 0002 "Optional hardening"). |
-| API2 Broken authentication | OIDC JWT validation (signature, `iss`, `aud`, `exp`); exact issuer allow-list when local accounts issue their own tokens (per-issuer keys and algorithms); local accounts: argon2id, lockout, rate limits, generic errors, rotating refresh tokens with reuse detection, server-side session revocation; startup guard refuses `AUTH_ENABLED=false` in staging/prod. MFA is not implemented yet. |
+| API2 Broken authentication | OIDC JWT validation (signature, `iss`, `aud`, `exp`); exact issuer allow-list when local accounts issue their own tokens (per-issuer keys and algorithms); local accounts: argon2id, lockout, rate limits, generic errors, rotating refresh tokens with reuse detection, server-side session revocation; startup guard refuses `AUTH_ENABLED=false` in staging/prod. TOTP MFA for local accounts (secrets encrypted at rest, replay-proof, attempt- and rate-limited second step, optional per-tenant requirement); WebAuthn is a follow-up. |
 | API3 Broken object property level authorization | Response models are explicit Pydantic schemas; raw token claims are never serialised. |
 | API4 Unrestricted resource consumption | Body size caps, upload size cap, chat timeout, input length limits, per-user rate limits on chat and uploads. List endpoints are not paginated yet. |
 | API5 Broken function level authorization | **Mitigated**: every `/api/v1` route declares one permission from the matrix in `backend/core/rbac.py`; a test fails on any unguarded route and a role x endpoint test checks every route for the seven roles; `AUTH_ENFORCEMENT=enforce` is required in staging/prod. Denials and writes are recorded in an append-only audit log. |
@@ -53,9 +53,14 @@ refuses to start when:
 - `OIDC_ISSUER_URL` is not `https`;
 - with `LOCAL_AUTH_ENABLED`: no signing key file/secret (ephemeral key), `LOCAL_AUTH_ISSUER` not
   `https`, `LOCAL_AUTH_REFRESH_COOKIE_SECURE=false`, access tokens longer than 15 minutes, a
-  minimum password length under 12, or neither lockout nor rate limits. An unreadable or
-  unsupported signing key stops startup in every environment. `LOCAL_AUTH_NOTIFIER=console` is
-  only a warning (it writes one-time links to the server output).
+  minimum password length under 12, neither lockout nor rate limits, or no MFA encryption key
+  (`LOCAL_AUTH_MFA_ENCRYPTION_KEY_FILE`). An unreadable or unsupported signing key, or a malformed
+  MFA key, stops startup in every environment. `LOCAL_AUTH_NOTIFIER` must be
+  `smtp` (with `SMTP_TLS` `starttls` or `ssl`) or `none`: `console` would write one-time links to
+  the server output. `none` and a disabled periodic purge (`AUTH_PURGE_INTERVAL_SECONDS=0`) are
+  warnings.
+- `API_INSTANCES` is above 1 while rate limits use the per-process `memory` store (see
+  [Bucket store](#bucket-store-rate_limit_store)).
 
 In `dev`/`test` the same problems are logged as warnings. A missing `HSTS_ENABLED` is only a warning
 in prod (the TLS proxy may already send the header). The error message names the setting, never
@@ -139,7 +144,16 @@ refresh cookie) for the same explicit origins (`ScopedCORSMiddleware`); `*` is t
   rejected), `tests/integration/test_tenant_isolation_api.py` (every project route enumerated
   from `app.routes`, called by tenant A with tenant B's ids → `404`, a canary string never
   appears, B's data intact; agent tools and the grounded fallback with B's project id),
+  `tests/integration/test_tenant_isolation_routes.py` (ticket #178: **every** `/api/v1` route
+  must declare an isolation case in `ISOLATION_CASES`, else the test fails; tenant A's admin,
+  with an OIDC and with a local-account token, calls each route with B's projects, files,
+  users, invitations and role mappings (`404`), with `X-Tenant: tenant-b` (`403`), and A's
+  lists show only A; afterwards a digest of every tenant-owned row of B, B's registry row and
+  B's stored files is unchanged; catalog check that every table with a `tenant_id` column
+  except the shared `tenant_identities` registry has RLS enabled, forced and a policy),
   `tests/integration/test_tenant_resolution.py`, `tests/integration/test_vector_search_recall.py`.
+  CI runs the isolation tests as their own step, with `REQUIRE_TEST_DATABASE=1` so database
+  tests fail instead of being skipped when PostgreSQL is missing.
 
 ### Role-based access control
 
@@ -164,7 +178,7 @@ first admin in [authentication.md](authentication.md#roles-and-permissions).
   module must call it.
 - **Last admin guard**: demoting, disabling or removing the last active tenant admin answers `409`.
 - **Audit log** (`audit_events`, migration `core/0007`): writes (projects, files, members, roles,
-  role mappings, chat clear/export) in the same transaction as the write, and every denial.
+  role mappings, chat clear/export, answer provenance bundles) in the same transaction as the write, and every denial.
   Append-only: the runtime role has `INSERT`/`SELECT` only (checked at startup) and a trigger
   refuses `UPDATE`/`DELETE`/`TRUNCATE` for every role. Read with
   `GET /api/v1/admin/audit-events` (`audit.read`: tenant admins, auditors).
@@ -196,17 +210,46 @@ Details and API contract: [authentication.md](authentication.md#local-accounts).
   delivered in URL fragments; invitations are tenant-owned under RLS and can only be created by
   tenant admins (`tenant.manage_users`). Tenant membership of local users comes only from accepted
   invitations, is re-checked on every request and never provisioned just in time.
+- **Sessions**: users list and revoke their sessions (user menu → Sessions); tenant admins list and
+  revoke a member's (audited). Revocation is immediate (refresh refused, access tokens fail the
+  `sid` check). Sessions store a cleaned User-Agent and a truncated IP prefix (/24, /48), never the
+  full address.
+- **Housekeeping**: `python -m backend.auth_maintenance purge` or `AUTH_PURGE_INTERVAL_SECONDS`
+  delete dead sessions, used reset tokens and finished invitations after
+  `AUTH_PURGE_RETENTION_DAYS`; an advisory lock serializes replicas.
+- **Email**: `LOCAL_AUTH_NOTIFIER=smtp` sends links over STARTTLS or implicit TLS with certificate
+  verification, from a background task; failures are logged without links or tokens and never
+  reach the client.
+- **MFA (TOTP, RFC 6238)**: enrolment needs the current password and a valid code before the
+  factor is active. Secrets are AES-256-GCM encrypted with a key from settings (user id as
+  associated data, key id for rotation) in a table the runtime role cannot read; recovery codes
+  (~78 bits, single use) are stored as SHA-256. A login of an MFA account issues no token until
+  the second step: a short-lived (5 min), single-use challenge with at most 5 attempts, a per-account
+  rate limit, the shared lockout counter (a correct password does not reset it), and each time
+  step accepted once (replay). Disabling needs password + code; a tenant admin can reset a
+  member's factor (audited, sessions revoked) but not that of a user who belongs to other tenants
+  (operator CLI). A tenant can require MFA: sessions without a second factor get `403
+  mfa_required` on its routes. Sessions carry `amr` (`pwd`, `otp`, `mfa`) from login through refresh.
 - **Audit**: `auth.*` events and invitation changes in `audit_events`, without secrets (tested).
 - **Tests**: `tests/unit/test_passwords.py`, `tests/unit/test_local_tokens.py` (claims, header and
   algorithm confusion, wrong issuer/audience/expiry, key rotation and JWKS, both issuers side by
   side, settings and startup checks), `tests/integration/test_local_auth_api.py` (invitation,
   login, lockout, generic errors, refresh rotation and reuse, logout, password change and reset,
   CSRF, CORS scope, rate limits, cross-tenant isolation, audit without secrets, CLI bootstrap),
-  `tests/integration/test_row_level_security.py` (credential tables unreadable by the runtime role).
+  `tests/integration/test_row_level_security.py` (credential tables unreadable by the runtime role),
+  `tests/integration/test_auth_sessions_api.py` (session listing, metadata, revocation, admin
+  revocation across tenants, purge and its lock), `tests/unit/test_notifier.py` (templates, SMTP
+  against a stub server with STARTTLS/TLS/AUTH, certificate verification, failures without secrets,
+  startup guard),
+  `tests/unit/test_mfa.py` (RFC 6238 vectors, drift window, encryption binding and rotation,
+  recovery codes), `tests/integration/test_local_mfa_api.py` (enrolment, two-step login, replay,
+  challenge expiry and attempts, lockout, rate limit, recovery codes, disable, tenant policy,
+  admin reset scope, secrets at rest and in the audit log, CLI).
 
 ### Rate limiting (`backend/core/rate_limit.py`, `backend/api/dependencies.py`)
 
-In-process token bucket, applied **after** authentication:
+Token bucket per scope and key. Project endpoints are limited **after** authentication; the auth
+endpoints before it:
 
 | Endpoint | Setting | Default |
 |----------|---------|---------|
@@ -216,9 +259,55 @@ In-process token bucket, applied **after** authentication:
 | `POST /api/v1/auth/login`, `/password/reset-request` (per IP + email); `/password/change` (per user) | `RATE_LIMIT_LOGIN_PER_MINUTE` | 5 / min |
 
 The key is the token `sub` when auth is enabled, the client IP otherwise. Excess requests get `429`
-with `Retry-After`. `RATE_LIMIT_ENABLED=false` turns it off (the test suite does). Limits are per
-worker process and reset on restart; behind a reverse proxy, run uvicorn with `--proxy-headers`
-and `FORWARDED_ALLOW_IPS` so the client IP is the real one.
+with `Retry-After`. `RATE_LIMIT_ENABLED=false` turns it off (the test suite does). Behind a reverse
+proxy, run uvicorn with `--proxy-headers` and `FORWARDED_ALLOW_IPS` so the client IP is the real one.
+
+#### Bucket store (`RATE_LIMIT_STORE`)
+
+| Store | Behaviour | Use |
+|-------|-----------|-----|
+| `memory` (default) | Buckets in the worker process (at most 10 000 keys per scope). With N workers or replicas each limit is effectively N times higher; restarts reset it. | Local development, a single API process |
+| `redis` | Buckets in Redis (`REDIS_URL`), shared by every process. One Lua script per request reads, refills and decrements the bucket atomically, using the Redis server clock (replica clock skew does not matter). | Any deployment with more than one worker or replica |
+
+Redis keys are `RATE_LIMIT_REDIS_PREFIX` (default `bi:ratelimit:`) followed by a SHA-256 of
+`<scope>:<key>`, so no email address, IP or user id is stored in clear. Each key expires once its
+bucket would be full again (`burst / rate + 1 s`), so idle clients leave nothing behind. Use a
+dedicated Redis (or database number), with a password (`requirepass` or an ACL user) and TLS
+(`rediss://`) when it is not on a private network; the password in `REDIS_URL` is masked in logs.
+
+**When Redis cannot answer** (down, timeout after `RATE_LIMIT_REDIS_TIMEOUT_SECONDS`, script error)
+the API never crashes and never surfaces a 500. `RATE_LIMIT_ON_STORE_ERROR` decides:
+
+| Value | Behaviour |
+|-------|-----------|
+| `auto` (default) | Fail **closed** on the auth endpoints (`auth_ip`, `login`, `mfa_verify`, `mfa_manage`, `password_change`, `password_reset_request` scopes) in staging/prod; fail **open** everywhere else, and on every endpoint in dev/test. |
+| `open` | Allow the request; log a warning. Availability first. |
+| `closed` | Answer `429` with `Retry-After: RATE_LIMIT_REDIS_RETRY_SECONDS`. |
+
+Rationale: whoever can take Redis down must not gain unlimited password guesses (account lockout
+still applies, but per-IP limits protect against spraying across accounts), whereas refusing chat
+and uploads to authenticated users during a cache outage would turn it into an API outage. After an
+error Redis is skipped for `RATE_LIMIT_REDIS_RETRY_SECONDS` (default 5 s) so a dead server does not
+add its timeout to every request, and one warning is logged per window instead of one per request.
+At startup the API pings Redis and logs the result; an unreachable Redis does not stop startup.
+
+**Startup rule.** Declare the number of API processes serving traffic (replicas x uvicorn workers)
+in `API_INSTANCES` (default 1). In staging/prod, `API_INSTANCES > 1` with `RATE_LIMIT_STORE=memory`
+(and rate limiting on) refuses to start; with `API_INSTANCES=1` the memory store is only a warning.
+A Redis URL without a password, and `RATE_LIMIT_ON_STORE_ERROR=open` with local accounts, are
+warnings. `RATE_LIMIT_STORE=redis` without `REDIS_URL` is a configuration error in every
+environment. The guard cannot count replicas itself: keep `API_INSTANCES` in sync with the
+orchestrator (or simply always use Redis in production).
+
+Local Redis: `docker compose --profile redis up -d redis` (not started by default; password
+`REDIS_PASSWORD`, default `building`, no persistence, port bound to `127.0.0.1`), then
+`RATE_LIMIT_STORE=redis` and `REDIS_URL=redis://:building@localhost:6379/0` (or `@redis:6379/0`
+from the `backend` container; start it with the same `--profile redis`).
+
+Tests: `tests/unit/test_rate_limit.py` (both stores, Redis via `fakeredis` with Lua, key prefix,
+hashing and TTL, shared quota across clients, thread races never exceeding the burst, fail open /
+closed, back-off, startup ping), `tests/integration/test_redis_rate_limit.py` (real Redis at
+`TEST_REDIS_URL`, skipped when unreachable), `tests/unit/test_startup_checks.py` (startup rule).
 
 ### Timeouts and input bounds
 
@@ -253,7 +342,7 @@ Set `CSP_API_ORIGIN` (defaults to `http://localhost:${API_PORT}`) and, with logi
 `CSP_OIDC_ORIGIN` (the identity provider **origin**, e.g. `https://login.microsoftonline.com`) in
 `.env` for docker compose.
 
-Downloads that need the bearer token (chat export, cadastre KML) are fetched through the API client
+Downloads that need the bearer token (chat export, answer provenance bundles, cadastre KML) are fetched through the API client
 as blobs, never through plain links.
 
 ### Production checklist
@@ -262,13 +351,19 @@ as blobs, never through plain links.
    a mounted `LOCAL_AUTH_SIGNING_KEY_FILE` and an https `LOCAL_AUTH_ISSUER`), `VITE_AUTH_ENABLED=true`,
    `AUTH_ENFORCEMENT=enforce` (the default); bootstrap the first tenant admin with
    `python -m backend.tenants add-member`, an IdP role mapping, or `add-local-user`. With local
-   accounts, serve the SPA and the API on the same site (SameSite=Strict refresh cookie).
+   accounts, serve the SPA and the API on the same site (SameSite=Strict refresh cookie), set
+   `LOCAL_AUTH_NOTIFIER=smtp` with the `SMTP_*` relay, schedule the purge
+   (`AUTH_PURGE_INTERVAL_SECONDS` or a `python -m backend.auth_maintenance purge` cron job), mount
+   `LOCAL_AUTH_MFA_ENCRYPTION_KEY_FILE` (`openssl rand -base64 32`, kept out of backups of the
+   database) and consider `python -m backend.tenants mfa-policy <slug> --required`.
 2. Random `POSTGRES_PASSWORD` (12+ characters) in both `POSTGRES_PASSWORD` and `DATABASE_URL`; do
    not publish the database port.
 3. `CORS_ORIGINS` = the exact SPA origin(s); `CSP_API_ORIGIN` / `CSP_OIDC_ORIGIN` set.
 4. TLS in front of both containers; `HSTS_ENABLED=true` (or HSTS at the proxy).
 5. Keep `.env` out of images and version control; rotate LLM keys if exposed.
 6. Run `npm audit --omit=dev` and `uvx pip-audit` before each release.
+7. More than one API worker or replica: `RATE_LIMIT_STORE=redis`, `REDIS_URL` with a password
+   (TLS when not on a private network) and `API_INSTANCES` set to the process count.
 
 ## What is planned
 
@@ -276,8 +371,8 @@ as blobs, never through plain links.
 |------|-----------|
 | Hardening of tenant isolation: RLS (or `SECURITY DEFINER` lookups) on the tenant registry, break-glass `bi_ops` role | [ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md) |
 | Project-membership RLS policies (defence in depth behind the API checks); verification module using the sign-off hook | [ADR 0002](adr/0002-role-based-access-control.md) |
-| Local accounts: MFA (TOTP / WebAuthn), email delivery of invitation/reset links, purge of expired refresh/reset tokens, admin session listing/revocation | [authentication.md](authentication.md#limitations-and-follow-ups) |
+| Local accounts: WebAuthn / passkeys, "new sign-in" security emails, email retry queue, admin UI for MFA reset / MFA policy / member sessions | [authentication.md](authentication.md#limitations-and-follow-ups) |
 | Audit log retention policy and export | ADR 0002 |
 | Per-module enablement so disabled features are unreachable | [ADR 0003](adr/0003-module-registry.md) |
-| Shared rate-limit store (Redis) for multi-instance deployments; pagination on list endpoints | - |
+| Pagination on list endpoints | - |
 | Non-root containers, malware scanning of uploads, sandboxed parsing of untrusted files | - |

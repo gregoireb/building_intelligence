@@ -32,8 +32,8 @@ def test_projects_first_load_persists_and_supports_crud(
         assert tenant.tenant_id == default_tenant.tenant_id and tenant.user_id is not None
         return tenant
 
-    monkeypatch.setattr("backend.api.routes.projects.ingest_project_address", _fake_ingest_project_address)
-    monkeypatch.setattr("backend.api.routes.projects._embed_project_address_chunks", _fake_embed_project_address_chunks)
+    monkeypatch.setattr("backend.modules.cadastre.hooks.ingest_project_address", _fake_ingest_project_address)
+    monkeypatch.setattr("backend.modules.cadastre.hooks.embed_project_address_chunks", _fake_embed_project_address_chunks)
 
     with TestClient(app) as client:
         # First-load regression check: startup init must create schema before first request.
@@ -100,7 +100,7 @@ def test_cadastre_endpoint_returns_latest_geoportail_summary(
     from backend.main import app
 
     monkeypatch.setattr(
-        "backend.api.routes.projects.ingest_project_address",
+        "backend.modules.cadastre.hooks.ingest_project_address",
         lambda *_args, **_kwargs: {"project_id": 1, "status": "success", "chunk_count": 0, "error_msg": "", "duration_ms": 1},
     )
 

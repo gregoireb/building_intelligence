@@ -13,6 +13,11 @@ Security properties:
 - Sessions are refresh token families; tokens rotate on every refresh and presenting a rotated
   token again revokes the whole family (`RefreshReuseError`). Password change/reset revoke every
   session of the user. Local access tokens carry the session id and are refused once it ends.
+- MFA (TOTP, `backend.core.mfa`): when the account has an active factor, a correct password
+  only yields an `MfaChallenge` (short-lived, single-use, attempt-limited token); the session
+  opens after `verify_mfa_login`. The lockout counter is not reset by the password step of an
+  MFA account, so wrong codes and wrong passwords share LOCAL_AUTH_LOCKOUT_THRESHOLD. Sessions
+  remember their methods (`amr`: `pwd`, plus `otp`/`mfa` after a second factor).
 - Audit: events go to `audit_events` of each tenant where the user is an active member (the log
   is tenant-owned); attempts on unknown emails have no tenant and are only logged, without the
   email. Details never contain passwords, tokens or hashes.
@@ -21,6 +26,7 @@ Security properties:
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -28,6 +34,8 @@ from uuid import UUID
 
 import psycopg
 
+from backend.core import mfa
+from backend.core.auth_housekeeping import record_session_client
 from backend.core.config import settings
 from backend.core.local_tokens import issue_access_token, new_opaque_token, token_hash
 from backend.core.notifier import Notification, link_for
@@ -79,6 +87,25 @@ class LocalAccountError(Exception):
     """A rule violation whose message is safe to return (e.g. wrong current password)."""
 
 
+class MfaStateError(LocalAccountError):
+    """The MFA operation does not fit the factor's state (already enabled, not enrolled)."""
+
+
+class SecondFactorError(Exception):
+    """A TOTP or recovery code was refused. `str()` is generic; `reason` is for audit only."""
+
+    def __init__(self, reason: str, user_id: UUID | None = None) -> None:
+        super().__init__("Invalid verification code.")
+        self.reason = reason  # invalid | replayed | not_enrolled | undecryptable | challenge | locked
+        self.user_id = user_id
+
+
+AMR_PASSWORD = ["pwd"]
+AMR_TOTP = ["pwd", "otp", "mfa"]
+AMR_RECOVERY_CODE = ["pwd", "mfa"]
+MFA_METHODS = ["totp", "recovery_code"]
+
+
 @dataclass(frozen=True)
 class Session:
     """A signed-in local session: access token, the new refresh token and who it is for."""
@@ -92,6 +119,23 @@ class Session:
     email: str
     display_name: str | None
     tenants: list[dict[str, Any]] = field(default_factory=list)  # {"id", "slug"}
+    amr: list[str] = field(default_factory=lambda: list(AMR_PASSWORD))
+    # A tenant of the user requires MFA and this session has no second factor (enrol first).
+    mfa_enrollment_required: bool = False
+
+
+@dataclass(frozen=True)
+class MfaChallenge:
+    """Password accepted, second factor pending: no access token yet."""
+
+    mfa_token: str
+    expires_in: int
+    user_id: UUID
+    methods: list[str] = field(default_factory=lambda: list(MFA_METHODS))
+
+
+def has_second_factor(amr: list[str] | tuple[str, ...] | None) -> bool:
+    return "mfa" in (amr or ())
 
 
 # --------------------------------------------------------------------------- audit
@@ -140,24 +184,47 @@ def authenticate(conn: Connection, email: str, password: str) -> db.Credential:
         raise InvalidCredentialsError("locked_now" if locked else "password", credential.user_id)
     if not credential.active:
         raise InvalidCredentialsError("disabled", credential.user_id)
-    db.register_success(conn, credential.user_id, hash_password(password) if needs_rehash(credential.password_hash) else None)
+    if not mfa_enabled(conn, credential.user_id):
+        db.register_success(
+            conn, credential.user_id, hash_password(password) if needs_rehash(credential.password_hash) else None
+        )
+    # MFA accounts: the failure counter is only cleared after the second factor (and an
+    # outdated hash is upgraded at the next password change), so alternating a correct password
+    # with wrong codes cannot escape the lockout.
     return credential
 
 
-def _tenants(conn: Connection, user_id: UUID) -> list[dict[str, Any]]:
-    return [{"id": row["tenant_id"], "slug": row["slug"]} for row in db.member_tenants(conn, user_id)]
+def mfa_enabled(conn: Connection, user_id: UUID) -> bool:
+    state = db.mfa_state(conn, user_id)
+    return state is not None and state.enabled
+
+
+def _tenant_policies(conn: Connection, user_id: UUID) -> list[dict[str, Any]]:
+    return [
+        {"id": row["tenant_id"], "slug": row["slug"], "mfa_required": bool(row["mfa_required"])}
+        for row in db.member_tenant_policies(conn, user_id)
+    ]
 
 
 def _access_session(
-    conn: Connection, *, user_id: UUID, session_id: UUID, refresh_token: str, email: str, display_name: str | None
+    conn: Connection,
+    *,
+    user_id: UUID,
+    session_id: UUID,
+    refresh_token: str,
+    email: str,
+    display_name: str | None,
+    amr: list[str],
 ) -> Session:
-    tenants = _tenants(conn, user_id)
+    policies = _tenant_policies(conn, user_id)
+    tenants = [{"id": t["id"], "slug": t["slug"]} for t in policies]
     access = issue_access_token(
         user_id=user_id,
         session_id=session_id,
         tenant_ids=[str(t["id"]) for t in tenants],
         email=email,
         name=display_name,
+        amr=amr,
     )
     return Session(
         access_token=access.token,
@@ -169,11 +236,16 @@ def _access_session(
         email=email,
         display_name=display_name,
         tenants=tenants,
+        amr=list(amr),
+        mfa_enrollment_required=not has_second_factor(amr) and any(t["mfa_required"] for t in policies),
     )
 
 
-def open_session(conn: Connection, user_id: UUID, email: str, display_name: str | None) -> Session:
+def open_session(
+    conn: Connection, user_id: UUID, email: str, display_name: str | None, amr: list[str] | None = None
+) -> Session:
     """A new session (refresh token family) and its first access token."""
+    methods = list(amr or AMR_PASSWORD)
     refresh = new_opaque_token()
     session_id = db.open_session(
         conn,
@@ -182,14 +254,70 @@ def open_session(conn: Connection, user_id: UUID, email: str, display_name: str 
         token_ttl=settings.LOCAL_AUTH_REFRESH_TOKEN_TTL_SECONDS,
         session_ttl=settings.LOCAL_AUTH_SESSION_MAX_SECONDS,
     )
+    record_session_client(conn, session_id)
+    if methods != AMR_PASSWORD:
+        db.set_session_amr(conn, session_id, user_id, methods)
     return _access_session(
-        conn, user_id=user_id, session_id=session_id, refresh_token=refresh, email=email, display_name=display_name
+        conn,
+        user_id=user_id,
+        session_id=session_id,
+        refresh_token=refresh,
+        email=email,
+        display_name=display_name,
+        amr=methods,
     )
 
 
-def login(conn: Connection, email: str, password: str) -> Session:
+def _challenge(conn: Connection, user_id: UUID) -> MfaChallenge:
+    token = new_opaque_token()
+    ttl = settings.LOCAL_AUTH_MFA_CHALLENGE_TTL_SECONDS
+    db.mfa_create_challenge(conn, user_id, token_hash(token), ttl=ttl)
+    return MfaChallenge(mfa_token=token, expires_in=ttl, user_id=user_id)
+
+
+def login(conn: Connection, email: str, password: str) -> Session | MfaChallenge:
+    """Password step. Accounts with an active factor get an `MfaChallenge`, not a session."""
     credential = authenticate(conn, email, password)
+    if mfa_enabled(conn, credential.user_id):
+        return _challenge(conn, credential.user_id)
     return open_session(conn, credential.user_id, credential.email, credential.display_name)
+
+
+def verify_mfa_login(
+    conn: Connection, mfa_token: str, code: str, *, before_check: Callable[[UUID], None] | None = None
+) -> Session:
+    """Second step: a TOTP or recovery code for a challenge → the session.
+
+    Raises SecondFactorError (generic message) when the challenge is unknown, expired, spent
+    (LOCAL_AUTH_MFA_CHALLENGE_MAX_ATTEMPTS) or the code is wrong or replayed. Wrong codes count
+    towards the account lockout.
+    """
+    challenge = token_hash(mfa_token or "")
+    user_id = db.mfa_challenge_attempt(conn, challenge, max_attempts=settings.LOCAL_AUTH_MFA_CHALLENGE_MAX_ATTEMPTS)
+    if user_id is None:
+        raise SecondFactorError("challenge")
+    if before_check is not None:
+        before_check(user_id)  # e.g. a per-account rate limit (may raise)
+    credential = db.credential_by_user(conn, user_id)
+    locked_until = credential.locked_until if credential else None
+    if credential is None or not credential.active or (locked_until is not None and locked_until > datetime.now(timezone.utc)):
+        db.mfa_challenge_consume(conn, challenge)
+        raise SecondFactorError("locked", user_id)
+    try:
+        method = verify_second_factor(conn, user_id, code)
+    except SecondFactorError:
+        db.register_failure(
+            conn,
+            user_id,
+            max_attempts=settings.LOCAL_AUTH_LOCKOUT_THRESHOLD,
+            lockout_seconds=settings.LOCAL_AUTH_LOCKOUT_SECONDS,
+        )
+        raise
+    if not db.mfa_challenge_consume(conn, challenge):  # a concurrent request won the challenge
+        raise SecondFactorError("challenge", user_id)
+    db.register_success(conn, user_id, None)
+    amr = AMR_TOTP if method == "totp" else AMR_RECOVERY_CODE
+    return open_session(conn, user_id, credential.email, credential.display_name, amr)
 
 
 def refresh(conn: Connection, refresh_token: str) -> Session:
@@ -205,6 +333,7 @@ def refresh(conn: Connection, refresh_token: str) -> Session:
     credential = db.credential_by_user(conn, rotation.user_id)
     if credential is None:  # pragma: no cover - the rotation already checked the credential
         raise RefreshError("revoked", rotation.user_id, rotation.family_id)
+    record_session_client(conn, rotation.family_id)
     return _access_session(
         conn,
         user_id=rotation.user_id,
@@ -212,6 +341,7 @@ def refresh(conn: Connection, refresh_token: str) -> Session:
         refresh_token=new_token,
         email=credential.email,
         display_name=credential.display_name,
+        amr=db.session_amr(conn, rotation.family_id),
     )
 
 
@@ -223,16 +353,16 @@ def logout(conn: Connection, refresh_token: str) -> tuple[UUID, UUID] | None:
 # --------------------------------------------------------------------------- passwords
 
 
-def change_password(conn: Connection, user_id: UUID, current_password: str, new_password: str) -> Session:
-    """Check the current password, store the new one, end every session, open a fresh one."""
+def _verify_current_password(conn: Connection, user_id: UUID, password: str) -> db.Credential:
+    """Re-authentication of a signed-in user (password change, MFA changes). Counts failures."""
     credential = db.credential_by_user(conn, user_id)
     if credential is None or not credential.active:
         raise LocalAccountError("This account has no local password.")
     locked_until = credential.locked_until
     if locked_until is not None and locked_until > datetime.now(timezone.utc):
-        dummy_verify(current_password)
+        dummy_verify(password)
         raise LocalAccountError("The current password is incorrect.")
-    if not verify_password(credential.password_hash, current_password):
+    if not verify_password(credential.password_hash, password):
         db.register_failure(
             conn,
             user_id,
@@ -240,11 +370,24 @@ def change_password(conn: Connection, user_id: UUID, current_password: str, new_
             lockout_seconds=settings.LOCAL_AUTH_LOCKOUT_SECONDS,
         )
         raise LocalAccountError("The current password is incorrect.")
+    return credential
+
+
+def change_password(
+    conn: Connection, user_id: UUID, current_password: str, new_password: str, amr: list[str] | None = None
+) -> Session:
+    """Check the current password, store the new one, end every session, open a fresh one.
+
+    The new session keeps the methods of the caller's session (`amr`): a session that passed the
+    second factor stays MFA-verified.
+    """
+    credential = _verify_current_password(conn, user_id, current_password)
     check_password_policy(new_password, email=credential.email)
     if verify_password(credential.password_hash, new_password):
         raise LocalAccountError("The new password must differ from the current one.")
     db.set_password(conn, user_id, hash_password(new_password), reason="password_changed")
-    return open_session(conn, user_id, credential.email, credential.display_name)
+    methods = list(amr) if amr and has_second_factor(amr) and mfa_enabled(conn, user_id) else AMR_PASSWORD
+    return open_session(conn, user_id, credential.email, credential.display_name, methods)
 
 
 def request_password_reset(conn: Connection, email: str) -> tuple[Notification, UUID] | None:
@@ -340,9 +483,12 @@ def invite(
     return row, notification
 
 
-def accept_invitation(conn: Connection, token: str, password: str, display_name: str | None = None) -> Session:
+def accept_invitation(
+    conn: Connection, token: str, password: str, display_name: str | None = None
+) -> Session | MfaChallenge:
     """Join the invitation's tenant: create the local account (setting `password`) or, if the
-    email already has one, prove it with its password. Single use. Returns a new session."""
+    email already has one, prove it with its password. Single use. Returns a new session, or an
+    MFA challenge when the existing account has a second factor (the membership is created)."""
     tenant_id = _parse_invitation_token(token)
     hashed = token_hash(token)
     tenant_row = conn.execute("SELECT id, slug, status FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
@@ -399,6 +545,8 @@ def accept_invitation(conn: Connection, token: str, password: str, display_name:
     except psycopg.errors.UniqueViolation as exc:  # the same email registered concurrently
         raise InvalidTokenError("Invalid or expired invitation.") from exc
 
+    if existing is not None and mfa_enabled(conn, user_id):
+        return _challenge(conn, user_id)
     email = existing.email if existing else invitation["email"]
     display = existing.display_name if existing else name
     return open_session(conn, user_id, email, display)
@@ -407,3 +555,130 @@ def accept_invitation(conn: Connection, token: str, password: str, display_name:
 def tenant_display_name(conn: Connection, slug: str) -> str | None:
     row = get_tenant_by_slug(conn, slug)
     return str(row["name"]) if row else None
+
+
+# --------------------------------------------------------------------------- MFA
+
+
+def verify_second_factor(conn: Connection, user_id: UUID, code: str, *, allow_recovery_code: bool = True) -> str:
+    """Check a TOTP code (each time step accepted once) or a recovery code (single use).
+
+    Returns `totp` or `recovery_code`; raises SecondFactorError otherwise.
+    """
+    state = db.mfa_state(conn, user_id)
+    if state is None or not state.enabled:
+        raise SecondFactorError("not_enrolled", user_id)
+    if allow_recovery_code and mfa.looks_like_recovery_code(code):
+        if db.mfa_use_recovery_code(conn, user_id, mfa.recovery_code_hash(code)):
+            return "recovery_code"
+        raise SecondFactorError("invalid", user_id)
+    try:
+        secret, stale_key = mfa.decrypt_secret(state.secret_ciphertext, user_id)
+    except mfa.SecretDecryptionError as exc:
+        logger.error("The TOTP secret of a local account cannot be decrypted (%s).", exc)
+        raise SecondFactorError("undecryptable", user_id) from exc
+    step = mfa.match_totp(secret, code)
+    if step is None:
+        raise SecondFactorError("invalid", user_id)
+    reencrypted = mfa.encrypt_secret(secret, user_id) if stale_key else None
+    if not db.mfa_use_step(conn, user_id, step, reencrypted):
+        raise SecondFactorError("replayed", user_id)
+    return "totp"
+
+
+@dataclass(frozen=True)
+class MfaEnrollment:
+    secret: str
+    otpauth_uri: str
+
+
+def mfa_status(conn: Connection, user_id: UUID, amr: list[str] | None = None) -> dict[str, Any]:
+    state = db.mfa_state(conn, user_id)
+    policies = _tenant_policies(conn, user_id)
+    return {
+        "enabled": bool(state and state.enabled),
+        "pending": bool(state and not state.enabled),
+        "recovery_codes_remaining": state.recovery_codes_remaining if state and state.enabled else 0,
+        "session_verified": has_second_factor(amr),
+        "required_by_tenants": [t["slug"] for t in policies if t["mfa_required"]],
+    }
+
+
+def begin_mfa_enrollment(conn: Connection, user_id: UUID, password: str) -> MfaEnrollment:
+    """Re-authenticate, then store a new pending secret (encrypted) and return it once."""
+    credential = _verify_current_password(conn, user_id, password)
+    if mfa_enabled(conn, user_id):
+        raise MfaStateError("Two-factor authentication is already enabled.")
+    secret = mfa.new_totp_secret()
+    if not db.mfa_begin(conn, user_id, mfa.encrypt_secret(secret, user_id)):
+        raise MfaStateError("Two-factor authentication is already enabled.")
+    return MfaEnrollment(secret=secret, otpauth_uri=mfa.provisioning_uri(secret, credential.email))
+
+
+def _recovery_codes() -> tuple[list[str], list[bytes]]:
+    codes = mfa.new_recovery_codes()
+    return codes, [mfa.recovery_code_hash(code) for code in codes]
+
+
+def confirm_mfa_enrollment(conn: Connection, user_id: UUID, code: str) -> tuple[Session, list[str]]:
+    """Activate the pending factor with a valid code: recovery codes are created (returned once),
+    every other session ends and a new MFA-verified session opens."""
+    state = db.mfa_state(conn, user_id)
+    if state is None or state.enabled:
+        raise MfaStateError("No two-factor enrolment is pending.")
+    try:
+        secret, _ = mfa.decrypt_secret(state.secret_ciphertext, user_id)
+    except mfa.SecretDecryptionError as exc:
+        raise MfaStateError("The enrolment expired: start again.") from exc
+    step = mfa.match_totp(secret, code)
+    if step is None:
+        raise SecondFactorError("invalid", user_id)
+    codes, hashes = _recovery_codes()
+    if not db.mfa_confirm(conn, user_id, step, hashes):
+        raise MfaStateError("No two-factor enrolment is pending.")
+    credential = db.credential_by_user(conn, user_id)
+    if credential is None:  # pragma: no cover - mfa_begin requires a credential
+        raise LocalAccountError("This account has no local password.")
+    db.revoke_user_sessions(conn, user_id, reason="mfa_changed")
+    return open_session(conn, user_id, credential.email, credential.display_name, AMR_TOTP), codes
+
+
+def disable_mfa(conn: Connection, user_id: UUID, password: str, code: str) -> Session:
+    """Remove the factor (password + TOTP or recovery code). Ends every session, opens a new one."""
+    credential = _verify_current_password(conn, user_id, password)
+    if not mfa_enabled(conn, user_id):
+        # A pending enrolment can be dropped with the password alone.
+        if db.mfa_delete(conn, user_id):
+            return open_session(conn, user_id, credential.email, credential.display_name)
+        raise MfaStateError("Two-factor authentication is not enabled.")
+    try:
+        verify_second_factor(conn, user_id, code)
+    except SecondFactorError:
+        db.register_failure(
+            conn,
+            user_id,
+            max_attempts=settings.LOCAL_AUTH_LOCKOUT_THRESHOLD,
+            lockout_seconds=settings.LOCAL_AUTH_LOCKOUT_SECONDS,
+        )
+        raise
+    db.mfa_delete(conn, user_id)
+    db.revoke_user_sessions(conn, user_id, reason="mfa_changed")
+    return open_session(conn, user_id, credential.email, credential.display_name)
+
+
+def regenerate_recovery_codes(conn: Connection, user_id: UUID, code: str) -> list[str]:
+    """A new set of recovery codes (the old ones stop working); needs a current TOTP code."""
+    if not mfa_enabled(conn, user_id):
+        raise MfaStateError("Two-factor authentication is not enabled.")
+    verify_second_factor(conn, user_id, code, allow_recovery_code=False)
+    codes, hashes = _recovery_codes()
+    if not db.mfa_replace_recovery_codes(conn, user_id, hashes):  # pragma: no cover - checked above
+        raise MfaStateError("Two-factor authentication is not enabled.")
+    return codes
+
+
+def reset_mfa(conn: Connection, user_id: UUID) -> bool:
+    """Administrative reset: remove the factor and end every session. True when one existed."""
+    found = db.mfa_delete(conn, user_id)
+    db.revoke_user_sessions(conn, user_id, reason="admin")
+    return found

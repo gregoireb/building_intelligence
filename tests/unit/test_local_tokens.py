@@ -267,10 +267,12 @@ def test_startup_checks_for_local_accounts(tmp_path: Path) -> None:
         "LOCAL_AUTH_REFRESH_COOKIE_SECURE",
         "LOCAL_AUTH_ACCESS_TOKEN_TTL_SECONDS",
         "LOCAL_AUTH_PASSWORD_MIN_LENGTH",
+        "LOCAL_AUTH_MFA_ENCRYPTION_KEY_FILE",
     ):
         assert setting in problems
     secure = _settings(
         ENVIRONMENT="prod", AUTH_ENABLED=True, LOCAL_AUTH_ENABLED=True, LOCAL_AUTH_ISSUER="https://api.example.com",
-        LOCAL_AUTH_SIGNING_KEY_FILE=str(tmp_path / "key.pem"),
+        LOCAL_AUTH_SIGNING_KEY_FILE=str(tmp_path / "key.pem"), LOCAL_AUTH_NOTIFIER="none",
+        LOCAL_AUTH_MFA_ENCRYPTION_KEY_FILE=str(tmp_path / "mfa.key"),
     )
     assert not [p for p in find_security_problems(secure) if "LOCAL_AUTH" in p]

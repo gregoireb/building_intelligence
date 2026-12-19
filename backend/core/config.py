@@ -54,6 +54,8 @@ class Settings(BaseSettings):
     # Hard limits for agent tool queries (read-only transaction, per-statement timeout, row cap).
     AGENT_TOOL_STATEMENT_TIMEOUT_MS: int = 5000
     AGENT_TOOL_MAX_ROWS: int = 5000
+    # Chunks returned by one vector search (agent tool and grounded fallback); in answer provenance.
+    AGENT_RETRIEVAL_TOP_K: int = Field(default=8, ge=1, le=100)
     EMBEDDING_MODEL: str = DEFAULT_EMBEDDING_MODEL
     EMBEDDING_BATCH_SIZE: int = 32
     # pgvector HNSW settings applied (transaction-local) to every similarity search. The global
@@ -114,11 +116,26 @@ class Settings(BaseSettings):
     # Wall-clock limit for one chat answer (agent + LLM); the request returns 504 past it.
     CHAT_TIMEOUT_SECONDS: int = 180
 
-    # In-process rate limiting (token bucket per user `sub`, or per client IP when auth is off).
-    # Per worker process: with several workers the effective limit is multiplied.
+    # Rate limiting (token bucket per user `sub`, or per client IP when auth is off).
     RATE_LIMIT_ENABLED: bool = True
     RATE_LIMIT_CHAT_PER_MINUTE: int = 20
     RATE_LIMIT_UPLOAD_PER_MINUTE: int = 30
+    # Bucket store. `memory`: per worker process (N workers/replicas multiply the limit; reset on
+    # restart). `redis`: shared by every process through REDIS_URL (atomic Lua script).
+    RATE_LIMIT_STORE: Literal["memory", "redis"] = "memory"
+    # e.g. redis://:<password>@redis:6379/0, or rediss:// for TLS. Required with the redis store.
+    REDIS_URL: str = ""
+    RATE_LIMIT_REDIS_PREFIX: str = "bi:ratelimit:"
+    # Socket connect/read timeout of every Redis call.
+    RATE_LIMIT_REDIS_TIMEOUT_SECONDS: float = 0.25
+    # After a Redis error Redis is skipped for this long; also the Retry-After when failing closed.
+    RATE_LIMIT_REDIS_RETRY_SECONDS: int = 5
+    # What a limiter does when Redis cannot answer: `open` (allow, log a warning), `closed` (429),
+    # or `auto`: closed for the auth endpoints in staging/prod, open everywhere else.
+    RATE_LIMIT_ON_STORE_ERROR: Literal["auto", "open", "closed"] = "auto"
+    # Number of API processes serving traffic (replicas x uvicorn workers). In staging/prod a value
+    # above 1 with RATE_LIMIT_STORE=memory stops startup (every limit would be multiplied).
+    API_INSTANCES: int = 1
     API_HOST: str = "0.0.0.0"
     API_PORT: int = 8000
     LOG_LEVEL: str = "INFO"
@@ -236,22 +253,67 @@ class Settings(BaseSettings):
     LOCAL_AUTH_LOCKOUT_SECONDS: int = 900
     LOCAL_AUTH_INVITATION_TTL_SECONDS: int = 604_800
     LOCAL_AUTH_RESET_TOKEN_TTL_SECONDS: int = 1_800
-    # How invitation and password-reset links are delivered: `console` writes them to the
-    # server's stderr (development; no email infrastructure yet), `none` drops them.
-    LOCAL_AUTH_NOTIFIER: Literal["console", "none"] = "console"
+    # How invitation and password-reset links (and security notices) are delivered: `smtp`
+    # emails them (SMTP_* below), `console` writes them to the server's stderr (development
+    # only; refused in staging/prod), `none` drops them (explicitly disabled).
+    LOCAL_AUTH_NOTIFIER: Literal["console", "smtp", "none"] = "console"
+    # SMTP relay for LOCAL_AUTH_NOTIFIER=smtp (stdlib smtplib). SMTP_TLS: `starttls` (port 587),
+    # `ssl` (implicit TLS, port 465) or `none` (plain, local relays in development only).
+    # The server certificate is always verified against the system trust store.
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = 587
+    SMTP_USERNAME: str = ""
+    SMTP_PASSWORD: str = ""
+    SMTP_FROM: str = ""
+    SMTP_TLS: Literal["starttls", "ssl", "none"] = "starttls"
+    SMTP_TIMEOUT_SECONDS: int = 10
     # Base URL of the SPA, used to build the links (`<base>/auth/accept-invitation#token=...`).
     LOCAL_AUTH_LINK_BASE_URL: str = "http://localhost:5173"
+    # MFA for local accounts (TOTP, RFC 6238; docs/authentication.md#mfa-for-local-accounts),
+    # always available to local accounts; a tenant may require it (tenant security policy).
+    # AES-256-GCM key encrypting the TOTP secrets at rest: 32 random bytes, base64 (url-safe or
+    # standard), from a file (preferred: a mounted secret) or inline. Required in staging/prod;
+    # dev/test use an ephemeral key (enrolled factors stop working at restart: use recovery codes).
+    LOCAL_AUTH_MFA_ENCRYPTION_KEY_FILE: str = ""
+    LOCAL_AUTH_MFA_ENCRYPTION_KEY: str = ""
+    # Key rotation: previous keys (base64, comma-separated), still accepted for decryption; a
+    # secret is re-encrypted with the current key at its next successful use.
+    LOCAL_AUTH_MFA_PREVIOUS_ENCRYPTION_KEYS: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # `issuer` shown by authenticator apps (otpauth URI).
+    LOCAL_AUTH_MFA_ISSUER_NAME: str = "Building Intelligence"
+    # Lifetime of the token between the password step and the second factor, and the number of
+    # codes it accepts before it is spent.
+    LOCAL_AUTH_MFA_CHALLENGE_TTL_SECONDS: int = 300
+    LOCAL_AUTH_MFA_CHALLENGE_MAX_ATTEMPTS: int = 5
+    # Accepted clock drift, in 30-second steps on each side of the current one.
+    LOCAL_AUTH_MFA_TOTP_VALID_WINDOW: int = 1
+    LOCAL_AUTH_MFA_RECOVERY_CODE_COUNT: int = 10
     # Rate limits of the unauthenticated auth endpoints (per client IP, and per IP + email for
     # login and password-reset requests).
     RATE_LIMIT_AUTH_PER_IP_PER_MINUTE: int = 30
     RATE_LIMIT_LOGIN_PER_MINUTE: int = 5
+    # Housekeeping (backend/core/auth_housekeeping.py): expired or revoked sessions, used reset
+    # tokens and finished invitations are deleted AUTH_PURGE_RETENTION_DAYS after they ended.
+    # AUTH_PURGE_INTERVAL_SECONDS > 0 runs the purge periodically inside the API (an advisory
+    # lock keeps replicas from running it concurrently); 0 leaves it to
+    # `python -m backend.auth_maintenance purge` (cron).
+    AUTH_PURGE_INTERVAL_SECONDS: int = 0
+    AUTH_PURGE_RETENTION_DAYS: int = 7
 
     @property
     def migration_database_url(self) -> str:
         """Connection string used to run migrations (owner role)."""
         return self.DATABASE_MIGRATION_URL or self.DATABASE_URL
 
-    @field_validator("DB_MIGRATE_ON_STARTUP", "AUTH_ENFORCEMENT", mode="before")
+    @field_validator(
+        "DB_MIGRATE_ON_STARTUP",
+        "AUTH_ENFORCEMENT",
+        "RATE_LIMIT_STORE",
+        "RATE_LIMIT_ON_STORE_ERROR",
+        "LOCAL_AUTH_NOTIFIER",
+        "SMTP_TLS",
+        mode="before",
+    )
     @classmethod
     def _normalize_migrate_mode(cls, value: object) -> object:
         return value.strip().lower() if isinstance(value, str) else value
@@ -266,6 +328,7 @@ class Settings(BaseSettings):
         "OIDC_ALGORITHMS",
         "AUTH_DEV_ROLES",
         "LOCAL_AUTH_VERIFICATION_KEY_FILES",
+        "LOCAL_AUTH_MFA_PREVIOUS_ENCRYPTION_KEYS",
         mode="before",
     )
     @classmethod
@@ -360,6 +423,34 @@ class Settings(BaseSettings):
             if missing:
                 msg = f"AUTH_ENABLED=true requires: {', '.join(missing)} (or LOCAL_AUTH_ENABLED=true alone)."
                 raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
+    def _check_rate_limit_settings(self) -> Settings:
+        """A Redis store needs a URL; counts and timeouts must be positive."""
+        if self.RATE_LIMIT_STORE == "redis" and not self.REDIS_URL.strip():
+            raise ValueError("RATE_LIMIT_STORE=redis requires REDIS_URL.")
+        if self.RATE_LIMIT_REDIS_TIMEOUT_SECONDS <= 0 or self.RATE_LIMIT_REDIS_RETRY_SECONDS <= 0:
+            msg = "RATE_LIMIT_REDIS_TIMEOUT_SECONDS and RATE_LIMIT_REDIS_RETRY_SECONDS must be positive."
+            raise ValueError(msg)
+        if self.API_INSTANCES < 1:
+            raise ValueError("API_INSTANCES must be at least 1.")
+        return self
+
+    @model_validator(mode="after")
+    def _check_notifier_settings(self) -> Settings:
+        """The SMTP notifier needs a relay and a sender address."""
+        if self.LOCAL_AUTH_NOTIFIER == "smtp":
+            missing = [name for name in ("SMTP_HOST", "SMTP_FROM") if not str(getattr(self, name)).strip()]
+            if missing:
+                raise ValueError(f"LOCAL_AUTH_NOTIFIER=smtp requires: {', '.join(missing)}.")
+        return self
+
+    @model_validator(mode="after")
+    def _check_housekeeping_settings(self) -> Settings:
+        """Purge interval and retention are non-negative."""
+        if self.AUTH_PURGE_INTERVAL_SECONDS < 0 or self.AUTH_PURGE_RETENTION_DAYS < 0:
+            raise ValueError("AUTH_PURGE_INTERVAL_SECONDS and AUTH_PURGE_RETENTION_DAYS must be >= 0.")
         return self
 
     @property

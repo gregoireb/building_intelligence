@@ -46,13 +46,26 @@ export interface SourceChunk {
 }
 
 // Machine-readable marker of AI-generated content (EU AI Act Art. 50).
+export type ReplyKind = 'llm_answer' | 'canned' | 'refusal' | 'error'
+
 export interface AIProvenance {
+  schema_version?: number
+  /** False for fixed system messages (no data found, model refusal, error). */
   ai_generated: boolean
-  generated_by?: { provider: string; model: string } | null
+  reply_kind?: ReplyKind
+  error?: string | null
+  /** `model` is the configured name; `model_version` the exact id the provider reported. */
+  generated_by?: { provider: string; model: string; model_version?: string | null } | null
   generated_at?: string | null
   system: string
   system_version?: string | null
+  llm?: Record<string, unknown> | null
+  prompts?: Array<Record<string, unknown>>
+  retrieval?: Record<string, unknown> | null
+  tool_calls?: Array<Record<string, unknown>>
 }
+
+export type ProvenanceBundleFormat = 'json' | 'zip'
 
 export interface ChatResponse {
   answer: string
@@ -126,6 +139,10 @@ export interface CurrentUser {
   tenant_id?: string | null
   tenant_ids?: string[]
   issuer?: string | null
+  /** Tenants the token lets the user select (older backends omit it). */
+  available_tenants?: TenantOption[]
+  /** `oidc` (identity provider), `local` (password account) or `dev` (auth disabled). */
+  auth_method?: string
 }
 
 // --------------------------------------------------------------------------- access (ADR 0002)
@@ -134,9 +151,23 @@ export type TenantRole = 'tenant_admin' | 'auditor' | 'member'
 export type ProjectRole = 'project_manager' | 'inspector' | 'reviewer' | 'viewer'
 export type MembershipStatus = 'active' | 'disabled'
 
+/** A tenant the user may select: `slug` goes in the X-Tenant header, `name` is shown. */
+export interface TenantOption {
+  slug: string
+  name: string
+}
+
 export interface TenantSummary {
   id: string
   slug: string
+  name?: string
+}
+
+/** GET/PATCH /api/v1/admin/tenant (tenant.manage_settings). */
+export interface TenantSettings {
+  id: string
+  slug: string
+  name: string
 }
 
 export interface ProjectPermissions {
@@ -158,6 +189,23 @@ export interface MeAccess {
   /** Tenant-level permissions (e.g. projects.create, audit.read). */
   permissions: string[]
   projects: ProjectPermissions[]
+  /** Tenants the caller may switch to, the active one included. */
+  available_tenants?: TenantOption[]
+  /** Module keys enabled for the tenant (core included); absent from older backends. */
+  modules?: string[]
+}
+
+/** A platform module and its state for the current tenant (`GET /api/v1/modules`). */
+export interface ModuleInfo {
+  key: string
+  name: string
+  version: string
+  description: string
+  core: boolean
+  default_enabled: boolean
+  depends_on: string[]
+  enabled: boolean
+  tools: string[]
 }
 
 export interface ProjectMember {
@@ -228,4 +276,74 @@ export interface AuditEventQuery {
   action?: string
   user_id?: string
   outcome?: 'allowed' | 'denied'
+}
+
+// --------------------------------------------------------------------------- sessions (local accounts)
+
+/** An open sign-in session of a local account (GET /api/v1/auth/sessions). */
+export interface UserSession {
+  id: string
+  created_at: string
+  last_used_at: string
+  expires_at: string
+  user_agent?: string | null
+  /** Truncated network of the last sign-in or refresh (/24 IPv4, /48 IPv6). */
+  ip_prefix?: string | null
+  /** The session of this browser. */
+  current: boolean
+}
+
+// --------------------------------------------------------------------------- local accounts (docs/authentication.md)
+
+export interface AuthConfig {
+  auth_enabled: boolean
+  oidc_enabled: boolean
+  local_auth_enabled: boolean
+  refresh_token_delivery: string[]
+  mfa_methods?: string[]
+}
+
+export interface LocalUser {
+  id: string
+  email: string
+  display_name?: string | null
+}
+
+/** A signed-in local session (the refresh token stays in the HttpOnly cookie). */
+export interface TokenResponse {
+  access_token: string
+  token_type: 'Bearer'
+  expires_in: number
+  refresh_expires_in: number
+  user: LocalUser
+  tenants: { id: string; slug: string }[]
+  amr?: string[]
+  mfa_enrollment_required?: boolean
+}
+
+/** Password accepted; the second factor is still needed (`POST /auth/login/mfa`). */
+export interface MfaChallenge {
+  mfa_required: true
+  mfa_token: string
+  expires_in: number
+  methods: ('totp' | 'recovery_code')[]
+}
+
+export type LoginResult = TokenResponse | MfaChallenge
+
+export interface MfaStatus {
+  enabled: boolean
+  pending: boolean
+  recovery_codes_remaining: number
+  session_verified: boolean
+  required_by_tenants: string[]
+}
+
+export interface MfaEnrollment {
+  secret: string
+  otpauth_uri: string
+}
+
+export interface MfaConfirmation extends TokenResponse {
+  recovery_codes: string[]
 }

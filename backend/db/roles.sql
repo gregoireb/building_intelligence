@@ -127,10 +127,11 @@ BEGIN
         EXECUTE format('REVOKE UPDATE, DELETE, TRUNCATE ON public.audit_events FROM %I', app_role);
     END IF;
 
-    -- Local-account credential tables (migration 0008): no direct privilege for the runtime
+    -- Local-account credential tables (migrations 0008, 0009): no direct privilege for the runtime
     -- role; it goes through the SECURITY DEFINER `local_auth_*` functions (not PUBLIC).
     FOREACH read_only_tbl IN ARRAY ARRAY['local_credentials', 'refresh_token_families', 'refresh_tokens',
-                                         'password_reset_tokens'] LOOP
+                                         'password_reset_tokens', 'local_mfa_totp', 'local_mfa_recovery_codes',
+                                         'local_mfa_challenges'] LOOP
         IF to_regclass('public.' || read_only_tbl) IS NOT NULL THEN
             EXECUTE format('REVOKE ALL ON public.%I FROM %I', read_only_tbl, app_role);
         END IF;
@@ -138,7 +139,9 @@ BEGIN
     FOR obj IN
         SELECT p.oid::regprocedure AS signature
         FROM pg_proc p
-        WHERE p.pronamespace = 'public'::regnamespace AND p.proname LIKE 'local\_auth\_%'
+        WHERE p.pronamespace = 'public'::regnamespace
+          -- tenant_set_name (migration 0011): a tenant admin renames their own tenant only.
+          AND (p.proname LIKE 'local\_auth\_%' OR p.proname = 'tenant_set_name')
     LOOP
         EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', obj.signature);
         EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %I', obj.signature, app_role);

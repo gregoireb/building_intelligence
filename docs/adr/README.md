@@ -7,7 +7,7 @@ ADR stays and links to its successor.
 |---|---|---|---|
 | [0001](0001-multi-tenancy-and-data-isolation.md) | Multi-tenancy model and data isolation (shared schema + RLS) | Accepted (steps 1-9 implemented) | #2, #85 |
 | [0002](0002-role-based-access-control.md) | Role-based access control | Accepted (steps 10-12, 18 implemented) | #3 |
-| [0003](0003-module-registry.md) | Module registry and per-tenant enablement | Proposed | #5 |
+| [0003](0003-module-registry.md) | Module registry and per-tenant enablement | Accepted (steps 14-16 implemented) | #5 |
 
 Spikes live in [`spikes/`](spikes/) (throw-away SQL/code backing a decision; never run them against
 the application database).
@@ -18,7 +18,7 @@ Ordered, ticket-sized steps. Each step is shippable on its own and keeps the sui
 Implementation notes for steps 4-9: [database.md](../database.md#tenancy),
 [authentication.md](../authentication.md#tenants), [security.md](../security.md#tenant-isolation);
 for steps 10-12 and 18: [authentication.md](../authentication.md#roles-and-permissions),
-[security.md](../security.md#role-based-access-control).
+[security.md](../security.md#role-based-access-control); for steps 14-16: [modules.md](../modules.md).
 Deviations from ADR 0002: `/api/v1/me` stays identity-only and `GET /api/v1/me/access` carries
 the tenant role and per-project permissions; tenant roles are re-derived on every request (no
 per-`jti` cache: one indexed read, a write only on change); dev mode reuses `AUTH_DEV_ROLES`
@@ -42,10 +42,10 @@ the runtime role instead (needed to resolve the tenant before one is set).
 | 10 | RBAC core: `backend/core/rbac.py` matrix, `tenant_memberships`, `project_memberships`, `tenant_role_mappings`, `require_*_permission` dependencies, bootstrap admin. | 0002 | 6 | Done |
 | 11 | Apply permissions to every route (`AUTH_ENFORCEMENT` off/log/enforce), project list filtered by membership, per-user chat threads, "no unguarded route" test and role x endpoint matrix tests. | 0002 | 10 | Done |
 | 12 | Membership and tenant admin API: project members, tenant users/roles, IdP group mappings. | 0002 | 10 | Done |
-| 13 | `GET /api/v1/me` (user, available tenants, tenant role, per-project permissions, modules) and frontend auth context, tenant switcher, permission-aware UI. | 0002 | 11 | Started: `GET /api/v1/me/access` (tenant role, tenant and per-project permissions); available tenants, modules and frontend open |
-| 14 | Module registry backend: `ModuleSpec`, registry, existing routers wrapped as modules, agent tools as `ToolSpec`s filtered by permission. | 0003 | 2, 10 | - |
-| 15 | Per-tenant enablement: `tenant_modules`, `require_module` (404 when disabled), module dependencies, `/me.modules`. | 0003 | 14 | - |
-| 16 | Extract module hooks: carbon (`_insert_carbon_reports`) and cadastre enrichment (project creation) into `on_chunks_persisted` / `on_project_created`. | 0003 | 14 | - |
+| 13 | `GET /api/v1/me` (user, available tenants, tenant role, per-project permissions, modules) and frontend auth context, tenant switcher, permission-aware UI. | 0002 | 11 | Started: `GET /api/v1/me/access` (tenant role, tenant and per-project permissions, enabled modules); available tenants and frontend open |
+| 14 | Module registry backend: `ModuleSpec`, registry, existing routers wrapped as modules, agent tools as `ToolSpec`s filtered by permission. | 0003 | 2, 10 | Done |
+| 15 | Per-tenant enablement: `tenant_modules`, `require_module` (404 when disabled), module dependencies, `/me.modules`. | 0003 | 14 | Done (`/me/access` `modules`, `GET /api/v1/modules`, admin toggle, CLI, tabs hidden) |
+| 16 | Extract module hooks: carbon (`_insert_carbon_reports`) and cadastre enrichment (project creation) into `on_chunks_persisted` / `on_project_created`. | 0003 | 14 | Done |
 | 17 | Frontend module manifests: dynamic project tabs and routes in `ProjectDetail.tsx` / `App.tsx`. | 0003 | 13, 15 | - |
 | 18 | Audit log: `audit_events` append-only table, writes and denials recorded, `audit.read` endpoint. | 0002 | 11 | Done |
 | 19 | Licensed corpora (#85): `corpora`, `project_corpora`, corpus upload, retrieval over enabled corpora, licence-expiry purge, canary isolation test. | 0001 | 8, 9, 15 | - |

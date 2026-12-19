@@ -18,7 +18,8 @@ from backend.core.embedding_constants import embedding_dimension_for_model
 Connection = psycopg.Connection
 
 # Tenant-owned tables: `tenant_id` column, row-level security forced (migrations 0003, 0004,
-# 0006 for the RBAC memberships, 0007 for the audit log, 0008 for local-account invitations).
+# 0006 for the RBAC memberships, 0007 for the audit log, 0008 for local-account invitations,
+# 0012 for module enablement).
 TENANT_TABLE_NAMES: tuple[str, ...] = (
     "projects",
     "files",
@@ -32,19 +33,24 @@ TENANT_TABLE_NAMES: tuple[str, ...] = (
     "tenant_role_mappings",
     "audit_events",
     "tenant_invitations",
+    "tenant_modules",
+    "tenant_security_policies",
 )
 # Tenant tables the runtime role may only INSERT into and SELECT from (migration 0007).
 APPEND_ONLY_TABLE_NAMES: tuple[str, ...] = ("audit_events",)
 # Shared tables read before the tenant is known (no RLS). The runtime role may only read
 # READ_ONLY_TABLE_NAMES; tenants are managed by the owner role (`python -m backend.tenants`).
 READ_ONLY_TABLE_NAMES: tuple[str, ...] = ("tenants", "tenant_identities")
-# Shared credential tables of local accounts (migration 0008): the runtime role has no privilege
+# Shared credential tables of local accounts (migrations 0008 and 0009, MFA): the runtime role has no privilege
 # at all on them; it reaches them only through the `local_auth_*` SECURITY DEFINER functions.
 PRIVATE_TABLE_NAMES: tuple[str, ...] = (
     "local_credentials",
     "refresh_token_families",
     "refresh_tokens",
     "password_reset_tokens",
+    "local_mfa_totp",
+    "local_mfa_recovery_codes",
+    "local_mfa_challenges",
 )
 SHARED_TABLE_NAMES: tuple[str, ...] = (*READ_ONLY_TABLE_NAMES, "users", "user_identities", *PRIVATE_TABLE_NAMES)
 TABLE_NAMES: tuple[str, ...] = (*TENANT_TABLE_NAMES, *SHARED_TABLE_NAMES)
@@ -234,29 +240,31 @@ def create_file(
     *,
     storage_key: str | None = None,
     file_id: int | None = None,
+    sha256: str | None = None,
 ) -> int:
     """Insert one project file metadata row and return its id.
 
     Stored uploads have a `storage_key` (relative to STORAGE_ROOT, see `backend.core.storage`);
     `file_path` is only for files living outside the storage root (legacy rows, eval corpus).
     `file_id` comes from `allocate_file_id` when the id is needed before the insert.
+    `sha256` is the hex SHA-256 of the stored bytes (provenance bundles).
     """
     if file_id is None:
         return _insert_returning_id(
             connection,
             """
-            INSERT INTO files (project_id, filename, file_type, file_path, storage_key, status)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            INSERT INTO files (project_id, filename, file_type, file_path, storage_key, status, sha256)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             """,
-            (project_id, filename, file_type, file_path, storage_key, status),
+            (project_id, filename, file_type, file_path, storage_key, status, sha256),
         )
     return _insert_returning_id(
         connection,
         """
-        INSERT INTO files (id, project_id, filename, file_type, file_path, storage_key, status)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        INSERT INTO files (id, project_id, filename, file_type, file_path, storage_key, status, sha256)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
         """,
-        (file_id, project_id, filename, file_type, file_path, storage_key, status),
+        (file_id, project_id, filename, file_type, file_path, storage_key, status, sha256),
     )
 
 
@@ -476,6 +484,50 @@ def list_chat_messages(
         ORDER BY id ASC
         """,
         (project_id, user_id),
+    ).fetchall()
+
+
+def get_chat_message(connection: Connection, project_id: int, message_id: int) -> dict[str, Any] | None:
+    """Read one chat message of a project, or None when missing."""
+    return connection.execute(
+        """
+        SELECT id, project_id, user_id, role, content, sources, provenance, created_at
+        FROM chat_messages
+        WHERE project_id = %s AND id = %s
+        """,
+        (project_id, message_id),
+    ).fetchone()
+
+
+def get_question_for_answer(connection: Connection, answer: dict[str, Any]) -> dict[str, Any] | None:
+    """The user message an assistant reply answers: the latest earlier user message of its thread."""
+    return connection.execute(
+        """
+        SELECT id, project_id, user_id, role, content, created_at
+        FROM chat_messages
+        WHERE project_id = %s AND id < %s AND role = 'user' AND user_id IS NOT DISTINCT FROM %s
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (answer["project_id"], answer["id"], answer.get("user_id")),
+    ).fetchone()
+
+
+def get_chunks_with_files(connection: Connection, project_id: int, chunk_ids: list[int]) -> list[dict[str, Any]]:
+    """Chunks of a project by id, with the metadata and content hash of their source file."""
+    if not chunk_ids:
+        return []
+    return connection.execute(
+        """
+        SELECT c.id, c.file_id, c.source_type, c.text, c.metadata, c.created_at,
+               f.filename, f.file_type, f.storage_key, f.file_path, f.sha256 AS file_sha256,
+               f.created_at AS file_created_at
+        FROM chunks c
+        LEFT JOIN files f ON f.id = c.file_id
+        WHERE c.project_id = %s AND c.id = ANY(%s)
+        ORDER BY c.id
+        """,
+        (project_id, list(chunk_ids)),
     ).fetchall()
 
 

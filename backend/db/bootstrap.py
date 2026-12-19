@@ -176,7 +176,8 @@ def check_credential_privileges(conn: Connection) -> None:
     missing = conn.execute(
         """
         SELECT p.oid::regprocedure::text AS name FROM pg_proc p
-        WHERE p.pronamespace = to_regnamespace(current_schema()) AND p.proname LIKE 'local\\_auth\\_%'
+        WHERE p.pronamespace = to_regnamespace(current_schema())
+          AND (p.proname LIKE 'local\\_auth\\_%' OR p.proname = 'tenant_set_name')
           AND NOT has_function_privilege(current_user, p.oid, 'EXECUTE')
         ORDER BY 1
         """

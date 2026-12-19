@@ -8,9 +8,16 @@ import type {
   ChatMessage,
   ChatResponse,
   ChatScope,
+  ProvenanceBundleFormat,
+  AuthConfig,
   CurrentUser,
   FileResponse,
+  LoginResult,
+  MfaConfirmation,
+  MfaEnrollment,
+  MfaStatus,
   MeAccess,
+  ModuleInfo,
   PipelineStatus,
   ProjectCreate,
   ProjectMember,
@@ -21,14 +28,21 @@ import type {
   RoleMappingResponse,
   TenantMember,
   TenantMemberUpdate,
+  TenantOption,
+  TenantSettings,
+  UserSession,
+  TokenResponse,
 } from '../types'
-import { authEnabled, getAccessToken, login, renewToken } from './auth'
+import { getAccessToken, isAuthEnabled, login, renewToken } from './auth'
+import { setMfaRequired } from './session'
 import { getActiveTenant, setActiveTenant } from './tenant'
 
 declare module 'axios' {
   interface AxiosRequestConfig {
     /** Do not send the X-Tenant header (used to discover the tenants available to the user). */
     skipTenant?: boolean
+    /** No bearer token and no 401 handling (pre-login local-account endpoints). */
+    skipAuth?: boolean
   }
 }
 
@@ -46,7 +60,7 @@ export const api = axios.create({
 
 // Attach the OIDC access token (no-op when auth is disabled) and the selected tenant.
 api.interceptors.request.use(async (config) => {
-  const token = await getAccessToken()
+  const token = config.skipAuth ? null : await getAccessToken()
   if (token) {
     config.headers.Authorization = `Bearer ${token}`
   }
@@ -78,8 +92,13 @@ api.interceptors.response.use(undefined, async (error: AxiosError) => {
     setActiveTenant(null)
     return api.request(config)
   }
+  // Tenant policy: this local session has no second factor (enrolment screen).
+  if (status === 403 && isMfaRequiredError(error)) {
+    setMfaRequired(true)
+    throw error
+  }
   // On 401: renew the token once and replay the request; otherwise send the user to sign in.
-  if (!authEnabled || status !== 401) {
+  if (!isAuthEnabled() || status !== 401 || config.skipAuth) {
     throw error
   }
   if (!config._authRetried) {
@@ -90,8 +109,7 @@ api.interceptors.response.use(undefined, async (error: AxiosError) => {
       return api.request(config)
     }
   }
-  // TODO(local-accounts): when the local password login lands (branch feat/local-accounts),
-  // route to it here instead of the OIDC redirect when the session is a local one.
+  // OIDC: redirect to the provider; local accounts: the /login page.
   await login()
   throw error
 })
@@ -112,14 +130,17 @@ export async function getMyAccess(): Promise<MeAccess> {
 }
 
 /**
- * Slugs of the tenants the caller may select (several only when the token asserts several).
- * Asks the backend without X-Tenant: it answers with the single tenant, or 400
- * `tenant_selection_required` listing the candidates.
+ * Tenants the caller may select, with their display names (several only when the token
+ * asserts several). Read from `GET /api/v1/me`, which needs no X-Tenant. Backends without
+ * `available_tenants` are asked `/me/access` without X-Tenant instead: it answers with the
+ * single tenant, or 400 `tenant_selection_required` listing the candidates.
  */
-export async function getAvailableTenants(): Promise<string[]> {
+export async function getAvailableTenants(): Promise<TenantOption[]> {
+  const { data: me } = await api.get<CurrentUser>('/api/v1/me', { skipTenant: true })
+  if (Array.isArray(me.available_tenants)) return me.available_tenants.map(toTenantOption)
   try {
     const { data } = await api.get<MeAccess>('/api/v1/me/access', { skipTenant: true })
-    return [data.tenant.slug]
+    return [{ slug: data.tenant.slug, name: data.tenant.name || data.tenant.slug }]
   } catch (error) {
     const tenants = getTenantSelection(error)
     if (tenants) return tenants
@@ -127,14 +148,36 @@ export async function getAvailableTenants(): Promise<string[]> {
   }
 }
 
+function toTenantOption(value: unknown): TenantOption {
+  if (value && typeof value === 'object' && 'slug' in value) {
+    const { slug, name } = value as { slug: unknown; name?: unknown }
+    return { slug: String(slug), name: name ? String(name) : String(slug) }
+  }
+  return { slug: String(value), name: String(value) }
+}
+
 /** Tenants to choose from when the backend answered 400 `tenant_selection_required`, else null. */
-export function getTenantSelection(error: unknown): string[] | null {
+export function getTenantSelection(error: unknown): TenantOption[] | null {
   if (!isAxiosError(error) || error.response?.status !== 400) return null
-  const detail = errorDetail(error) as { error?: unknown; tenants?: unknown } | undefined
+  const detail = errorDetail(error) as { error?: unknown; tenants?: unknown; available_tenants?: unknown } | undefined
   if (detail && typeof detail === 'object' && detail.error === 'tenant_selection_required') {
-    return Array.isArray(detail.tenants) ? detail.tenants.map(String) : []
+    // `available_tenants` carries display names; older backends only send the slugs.
+    const list = Array.isArray(detail.available_tenants) ? detail.available_tenants : detail.tenants
+    return Array.isArray(list) ? list.map(toTenantOption) : []
   }
   return null
+}
+
+/** Label of a tenant in selectors: its display name, or the slug when it has none. */
+export function tenantLabel(tenant: TenantOption): string {
+  return tenant.name.trim() || tenant.slug
+}
+
+/** True for the 403 `mfa_required` of a tenant whose policy requires MFA (local accounts). */
+export function isMfaRequiredError(error: unknown): boolean {
+  if (!isAxiosError(error) || error.response?.status !== 403) return false
+  const detail = errorDetail(error) as { error?: unknown } | undefined
+  return Boolean(detail && typeof detail === 'object' && detail.error === 'mfa_required')
 }
 
 /** True when the backend answered 404 (e.g. unknown project id). */
@@ -243,6 +286,20 @@ export async function getChatExport(projectId: number, scope?: ChatScope): Promi
   return data
 }
 
+// Provenance bundle of one assistant answer (question, answer, model info, sources with hashes).
+// `zip` adds the source chunk texts and a SHA256SUMS file.
+export async function getAnswerProvenance(
+  projectId: number,
+  messageId: number,
+  format: ProvenanceBundleFormat = 'json',
+): Promise<Blob> {
+  const { data } = await api.get<Blob>(`/api/v1/projects/${projectId}/chat/${messageId}/provenance`, {
+    responseType: 'blob',
+    params: { format },
+  })
+  return data
+}
+
 export async function getCadastreSummary(projectId: number): Promise<CadastreSummary> {
   const { data } = await api.get<CadastreSummary>(`/api/v1/projects/${projectId}/cadastre`)
   return data
@@ -291,6 +348,16 @@ export async function removeProjectMember(projectId: number, userId: string): Pr
 
 // --------------------------------------------------------------------------- tenant administration
 
+export async function getTenantSettings(): Promise<TenantSettings> {
+  const { data } = await api.get<TenantSettings>('/api/v1/admin/tenant')
+  return data
+}
+
+export async function renameTenant(name: string): Promise<TenantSettings> {
+  const { data } = await api.patch<TenantSettings>('/api/v1/admin/tenant', { name })
+  return data
+}
+
 export async function getTenantUsers(): Promise<TenantMember[]> {
   const { data } = await api.get<TenantMember[]>('/api/v1/admin/users')
   return data
@@ -319,6 +386,18 @@ export async function deleteRoleMapping(idpValue: string): Promise<void> {
   await api.delete('/api/v1/admin/role-mappings', { params: { idp_value: idpValue } })
 }
 
+// --------------------------------------------------------------------------- modules (ADR 0003)
+
+export async function getModules(): Promise<ModuleInfo[]> {
+  const { data } = await api.get<ModuleInfo[]>('/api/v1/modules')
+  return data
+}
+
+export async function setModuleEnabled(key: string, enabled: boolean): Promise<ModuleInfo> {
+  const { data } = await api.put<ModuleInfo>(`/api/v1/admin/modules/${encodeURIComponent(key)}`, { enabled })
+  return data
+}
+
 export const AUDIT_PAGE_SIZE = 50
 
 export async function getAuditEvents(query: AuditEventQuery = {}): Promise<AuditEvent[]> {
@@ -327,4 +406,109 @@ export async function getAuditEvents(query: AuditEventQuery = {}): Promise<Audit
   )
   const { data } = await api.get<AuditEvent[]>('/api/v1/admin/audit-events', { params })
   return data
+}
+
+// --------------------------------------------------------------------------- sessions (local accounts)
+
+export async function getMySessions(): Promise<UserSession[]> {
+  const { data } = await api.get<UserSession[]>('/api/v1/auth/sessions')
+  return data
+}
+
+export async function revokeMySession(sessionId: string): Promise<void> {
+  await api.delete(`/api/v1/auth/sessions/${encodeURIComponent(sessionId)}`)
+}
+
+/** Ends every session except this one; returns how many were revoked. */
+export async function revokeOtherSessions(): Promise<number> {
+  const { data } = await api.post<{ revoked: number }>('/api/v1/auth/sessions/revoke-others')
+  return data.revoked
+}
+
+// --------------------------------------------------------------------------- local accounts (/api/v1/auth)
+// The refresh token travels in an HttpOnly cookie scoped to /api/v1/auth: these calls send
+// credentials and the CSRF header the backend requires on every POST.
+
+const AUTH_BASE = '/api/v1/auth'
+const CSRF_HEADERS = { 'X-Requested-With': 'XMLHttpRequest' }
+const PRE_LOGIN = { withCredentials: true, skipAuth: true, skipTenant: true, headers: CSRF_HEADERS }
+const SIGNED_IN = { withCredentials: true, skipTenant: true, headers: CSRF_HEADERS }
+
+export async function getAuthConfig(): Promise<AuthConfig> {
+  const { data } = await api.get<AuthConfig>(`${AUTH_BASE}/config`, { skipAuth: true, skipTenant: true })
+  return data
+}
+
+export async function postLogin(email: string, password: string): Promise<LoginResult> {
+  const { data } = await api.post<LoginResult>(`${AUTH_BASE}/login`, { email, password }, PRE_LOGIN)
+  return data
+}
+
+export async function postLoginMfa(mfaToken: string, code: string): Promise<TokenResponse> {
+  const { data } = await api.post<TokenResponse>(`${AUTH_BASE}/login/mfa`, { mfa_token: mfaToken, code }, PRE_LOGIN)
+  return data
+}
+
+export async function postRefresh(): Promise<TokenResponse> {
+  const { data } = await api.post<TokenResponse>(`${AUTH_BASE}/refresh`, undefined, PRE_LOGIN)
+  return data
+}
+
+export async function postLogout(): Promise<void> {
+  await api.post(`${AUTH_BASE}/logout`, undefined, PRE_LOGIN)
+}
+
+export async function postPasswordChange(currentPassword: string, newPassword: string): Promise<TokenResponse> {
+  const { data } = await api.post<TokenResponse>(
+    `${AUTH_BASE}/password/change`,
+    { current_password: currentPassword, new_password: newPassword },
+    SIGNED_IN,
+  )
+  return data
+}
+
+export async function postPasswordResetRequest(email: string): Promise<void> {
+  await api.post(`${AUTH_BASE}/password/reset-request`, { email }, PRE_LOGIN)
+}
+
+export async function postPasswordReset(token: string, newPassword: string): Promise<void> {
+  await api.post(`${AUTH_BASE}/password/reset`, { token, new_password: newPassword }, PRE_LOGIN)
+}
+
+export async function postInvitationAccept(
+  token: string,
+  password: string,
+  displayName?: string,
+): Promise<LoginResult> {
+  const { data } = await api.post<LoginResult>(
+    `${AUTH_BASE}/invitations/accept`,
+    { token, password, display_name: displayName || undefined },
+    PRE_LOGIN,
+  )
+  return data
+}
+
+export async function getMfaStatus(): Promise<MfaStatus> {
+  const { data } = await api.get<MfaStatus>(`${AUTH_BASE}/mfa`, { skipTenant: true })
+  return data
+}
+
+export async function postMfaEnroll(password: string): Promise<MfaEnrollment> {
+  const { data } = await api.post<MfaEnrollment>(`${AUTH_BASE}/mfa/enroll`, { password }, SIGNED_IN)
+  return data
+}
+
+export async function postMfaConfirm(code: string): Promise<MfaConfirmation> {
+  const { data } = await api.post<MfaConfirmation>(`${AUTH_BASE}/mfa/enroll/confirm`, { code }, SIGNED_IN)
+  return data
+}
+
+export async function postMfaDisable(password: string, code: string): Promise<TokenResponse> {
+  const { data } = await api.post<TokenResponse>(`${AUTH_BASE}/mfa/disable`, { password, code }, SIGNED_IN)
+  return data
+}
+
+export async function postRecoveryCodes(code: string): Promise<string[]> {
+  const { data } = await api.post<{ recovery_codes: string[] }>(`${AUTH_BASE}/mfa/recovery-codes`, { code }, SIGNED_IN)
+  return data.recovery_codes
 }

@@ -18,6 +18,7 @@ ADR_MATRIX: dict[str, tuple[str, str, str, str, str, str]] = {
     "projects.create":             ("yes", "-",   "-",   "-",   "-",   "-"),
     "tenant.manage_modules":       ("yes", "-",   "-",   "-",   "-",   "-"),
     "tenant.manage_roles":         ("yes", "-",   "-",   "-",   "-",   "-"),
+    "tenant.manage_settings":      ("yes", "-",   "-",   "-",   "-",   "-"),
     "tenant.manage_users":         ("yes", "-",   "-",   "-",   "-",   "-"),
     "projects.read":               ("yes", "yes", "yes", "yes", "yes", "yes"),
     "projects.update":             ("yes", "yes", "-",   "-",   "-",   "-"),

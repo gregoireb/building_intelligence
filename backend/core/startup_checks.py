@@ -7,6 +7,7 @@ In `dev` and `test` environments the checks only log warnings. In any other envi
 from __future__ import annotations
 
 import logging
+from urllib.parse import urlsplit
 
 from psycopg.conninfo import conninfo_to_dict
 
@@ -64,6 +65,11 @@ def find_security_problems(config: Settings) -> list[str]:
         problems.append("OIDC_ISSUER_URL must use https.")
     if config.LOCAL_AUTH_ENABLED:
         problems.extend(_local_auth_problems(config))
+    if config.RATE_LIMIT_ENABLED and config.RATE_LIMIT_STORE == "memory" and config.API_INSTANCES > 1:
+        problems.append(
+            f"RATE_LIMIT_STORE must be 'redis' with API_INSTANCES={config.API_INSTANCES}: the memory "
+            "store is per process, so every rate limit would be multiplied by the instance count."
+        )
     return problems
 
 
@@ -76,6 +82,11 @@ def _local_auth_problems(config: Settings) -> list[str]:
         problems.append(
             "LOCAL_AUTH_SIGNING_KEY_FILE (or LOCAL_AUTH_SIGNING_KEY) must be set: an ephemeral key "
             "invalidates sessions at every restart and differs between workers."
+        )
+    if not config.LOCAL_AUTH_MFA_ENCRYPTION_KEY_FILE and not config.LOCAL_AUTH_MFA_ENCRYPTION_KEY.strip():
+        problems.append(
+            "LOCAL_AUTH_MFA_ENCRYPTION_KEY_FILE (or LOCAL_AUTH_MFA_ENCRYPTION_KEY) must be set: TOTP "
+            "secrets are encrypted at rest with it (an ephemeral key loses every enrolled factor at restart)."
         )
     if not config.LOCAL_AUTH_ISSUER.startswith("https://"):
         problems.append("LOCAL_AUTH_ISSUER must be an https URL (the API's public base URL).")
@@ -90,17 +101,55 @@ def _local_auth_problems(config: Settings) -> list[str]:
         problems.append("LOCAL_AUTH_PASSWORD_MIN_LENGTH must be at least 12.")
     if config.LOCAL_AUTH_LOCKOUT_THRESHOLD <= 0 and not config.RATE_LIMIT_ENABLED:
         problems.append("Local accounts need a lockout (LOCAL_AUTH_LOCKOUT_THRESHOLD) or rate limits.")
+    if config.LOCAL_AUTH_NOTIFIER == "console":
+        problems.append(
+            "LOCAL_AUTH_NOTIFIER must be 'smtp' (or 'none' to disable delivery explicitly): 'console' "
+            "writes one-time invitation and password-reset links to the server's stderr."
+        )
+    if config.LOCAL_AUTH_NOTIFIER == "smtp" and config.SMTP_TLS == "none":
+        problems.append("SMTP_TLS must be 'starttls' or 'ssl': one-time links must not cross the network in clear.")
     return problems
 
 
 def security_warnings(config: Settings) -> list[str]:
     """Settings tolerated in staging/prod but worth a warning."""
     warnings: list[str] = []
-    if config.LOCAL_AUTH_ENABLED and config.LOCAL_AUTH_NOTIFIER == "console":
+    if config.LOCAL_AUTH_ENABLED and config.LOCAL_AUTH_NOTIFIER == "none":
         warnings.append(
-            "LOCAL_AUTH_NOTIFIER=console writes one-time invitation and password-reset links to the "
-            "server's stderr; restrict access to the logs until email delivery exists."
+            "LOCAL_AUTH_NOTIFIER=none: invitation and password-reset links are not delivered "
+            "(use `python -m backend.tenants add-local-user` to bootstrap accounts)."
         )
+    if config.LOCAL_AUTH_ENABLED and config.AUTH_PURGE_INTERVAL_SECONDS == 0:
+        warnings.append(
+            "AUTH_PURGE_INTERVAL_SECONDS=0: schedule `python -m backend.auth_maintenance purge` "
+            "to delete expired sessions and used tokens."
+        )
+    warnings.extend(_rate_limit_warnings(config))
+    return warnings
+
+
+def _rate_limit_warnings(config: Settings) -> list[str]:
+    if not config.RATE_LIMIT_ENABLED:
+        return []
+    if config.RATE_LIMIT_STORE == "memory":
+        return [
+            "RATE_LIMIT_STORE=memory keeps rate limits per process; use RATE_LIMIT_STORE=redis and "
+            "set API_INSTANCES as soon as more than one worker or replica serves traffic."
+        ]
+    warnings: list[str] = []
+    if config.LOCAL_AUTH_ENABLED and config.RATE_LIMIT_ON_STORE_ERROR == "open":
+        warnings.append(
+            "RATE_LIMIT_ON_STORE_ERROR=open lifts the login rate limits while Redis is down; "
+            "'auto' fails closed on the auth endpoints."
+        )
+    url = config.REDIS_URL
+    try:
+        parsed = urlsplit(url)
+        has_password = bool(parsed.password)
+    except ValueError:
+        has_password = False
+    if not url.startswith("unix://") and not has_password:
+        warnings.append("REDIS_URL has no password; require AUTH (or an ACL user) on the Redis server.")
     return warnings
 
 

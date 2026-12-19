@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Set
 from pathlib import Path
 from typing import Any
 
@@ -19,16 +20,15 @@ from backend.core.storage import detect_file_type
 from backend.core.types import SourceType
 from backend.db.database import (
     Connection,
-    create_carbon_report,
     create_chunk,
     create_pipeline_run,
     json_value,
 )
+from backend.db.modules import enabled_module_keys
 from backend.db.tenancy import TenantContext, tenant_tx
+from backend.modules import registry
+from backend.modules.base import ChunksPersistedEvent
 from backend.pipeline.connectors.base import Chunk, ConnectorStatus, DataConnector, ExtractionResult
-from backend.pipeline.connectors.geoportail_connector import GeoportailConnector
-from backend.pipeline.connectors.ifc_connector import IFCConnector
-from backend.pipeline.connectors.pdf_connector import PDFConnector
 from backend.rag.embedder import embed_chunks, store_embeddings
 
 logger = logging.getLogger(__name__)
@@ -49,24 +49,14 @@ def _get_connector(
     source_type: SourceType,
     file_path: Path | None,
     address: str | None = None,
+    enabled: Set[str] | None = None,
 ) -> DataConnector:
-    if source_type == SourceType.PDF:
-        if file_path is None:
-            msg = "file_path is required for PDF ingestion."
-            raise ValueError(msg)
-        return PDFConnector(file_path=file_path)
-    if source_type == SourceType.IFC:
-        if file_path is None:
-            msg = "file_path is required for IFC ingestion."
-            raise ValueError(msg)
-        return IFCConnector(file_path=file_path)
-    if source_type == SourceType.API:
-        if not address or not address.strip():
-            msg = "address is required for API ingestion."
-            raise ValueError(msg)
-        return GeoportailConnector(address=address.strip())
-    msg = f"Unsupported source type: {source_type.value}"
-    raise ValueError(msg)
+    """The connector for `source_type`, declared by one of the enabled modules (ADR 0003).
+
+    `enabled`: the tenant's enabled module keys (None: every module).
+    """
+    factory = registry.connector_factory(source_type, enabled)
+    return factory(file_path=file_path, address=address)
 
 
 def _update_file_status(conn: Connection, file_id: int, status: str) -> None:
@@ -113,32 +103,6 @@ def _insert_chunks_with_ids(
         )
         chunk_ids.append(db_chunk_id)
     return chunk_ids
-
-
-def _insert_carbon_reports(conn: Connection, chunks: list[Chunk], project_id: int, file_id: int) -> int:
-    inserted = 0
-    for chunk in chunks:
-        metadata = chunk.metadata
-        carbon_value = metadata.get("carbon_kgco2e")
-        if not isinstance(carbon_value, (int, float)):
-            continue
-        volume = metadata.get("volume_m3")
-        volume_m3 = float(volume) if isinstance(volume, (int, float)) else 0.0
-        materials = metadata.get("materials")
-        material = "unknown"
-        if isinstance(materials, list) and materials:
-            material = str(materials[0])
-        create_carbon_report(
-            connection=conn,
-            project_id=project_id,
-            file_id=file_id,
-            material=material,
-            volume_m3=volume_m3,
-            carbon_kgco2e=float(carbon_value),
-            factor_source="generic_ifc_factor",
-        )
-        inserted += 1
-    return inserted
 
 
 def _rebuild_project_router(conn: Connection, project_id: int) -> None:
@@ -253,7 +217,9 @@ def ingest_project_address(
     error_msg = ""
 
     try:
-        connector = _get_connector(source_type=source_type, file_path=None, address=address)
+        with tenant_tx(conn, tenant, read_only=True):
+            enabled = enabled_module_keys(conn)
+        connector = _get_connector(source_type=source_type, file_path=None, address=address, enabled=enabled)
     except Exception as exc:
         duration_ms = int((time.perf_counter() - start) * 1000)
         error_msg = str(exc)
@@ -328,14 +294,16 @@ async def ingest_file(
     3. Run connector lifecycle (`extract -> validate -> to_chunks`) in a worker thread, with a
        timeout and no transaction open.
     4. Embed chunk texts in batch (no transaction open).
-    5. In one tenant transaction: persist chunks, vectors, carbon reports (IFC), the file status
-       and the pipeline run audit row.
+    5. In one tenant transaction: persist chunks and vectors, fire the enabled modules'
+       `on_chunks_persisted` hooks (carbon reports for IFC), the file status and the pipeline
+       run audit row.
     6. Trigger post-ingestion retrieval refresh hook.
     """
     start = time.perf_counter()
     timeout = _get_timeout_seconds()
     with tenant_tx(conn, tenant):
         _update_file_status(conn, file_id, "processing")
+        enabled = enabled_module_keys(conn)
 
     try:
         if address and address.strip():
@@ -345,7 +313,7 @@ async def ingest_file(
                 msg = "file_path is required when address is not provided."
                 raise ValueError(msg)
             source_type = detect_file_type(file_path)
-        connector = _get_connector(source_type, file_path, address=address)
+        connector = _get_connector(source_type, file_path, address=address, enabled=enabled)
     except Exception as exc:
         duration_ms = int((time.perf_counter() - start) * 1000)
         error_msg = str(exc)
@@ -399,8 +367,18 @@ async def ingest_file(
             )
             chunk_count = len(db_chunk_ids)
             store_embeddings(conn, _build_chunks_for_embedding_storage(embedded, db_chunk_ids))
-            if source_type == SourceType.IFC:
-                _insert_carbon_reports(conn, embedded, project_id=project_id, file_id=file_id)
+            # Module side effects (carbon reports for IFC files), same transaction as the chunks.
+            registry.dispatch_chunks_persisted(
+                ChunksPersistedEvent(
+                    conn=conn,
+                    tenant=tenant,
+                    project_id=project_id,
+                    file_id=file_id,
+                    source_type=source_type,
+                    chunks=embedded,
+                ),
+                enabled_module_keys(conn),
+            )
             _rebuild_project_router(conn, project_id)
         _update_file_status(conn, file_id, status_label)
         duration_ms = int((time.perf_counter() - start) * 1000)
