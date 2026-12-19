@@ -14,6 +14,14 @@ import pytest
 from backend.core.config import settings
 from backend.core.embedding_constants import embedding_dimension_for_model
 from backend.db.audit import record_event
+from backend.db.corpora import (
+    allocate_corpus_file_id,
+    create_corpus,
+    create_corpus_chunk,
+    create_corpus_file,
+    enable_corpus_for_project,
+    upsert_corpus_chunk_embedding,
+)
 from backend.db.database import (
     APPEND_ONLY_TABLE_NAMES,
     PRIVATE_TABLE_NAMES,
@@ -71,6 +79,21 @@ def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
         policy = conn.execute(
             "INSERT INTO tenant_security_policies (mfa_required) VALUES (true) RETURNING tenant_id"
         ).fetchone()["tenant_id"]
+        corpus = create_corpus(conn, {"name": f"Norms of {tenant.slug}", "licence_name": "licence"})
+        enable_corpus_for_project(conn, project, corpus)
+        corpus_file = allocate_corpus_file_id(conn)
+        create_corpus_file(
+            conn,
+            file_id=corpus_file,
+            corpus_id=corpus,
+            filename="norm.pdf",
+            file_type="pdf",
+            storage_key=f"tenants/{tenant.tenant_id}/corpora/{corpus}/files/{corpus_file}_norm.pdf",
+            sha256=None,
+        )
+        corpus_chunk = create_corpus_chunk(conn, corpus, corpus_file, "pdf", f"norm of {tenant.slug}")
+        bare_corpus_chunk = create_corpus_chunk(conn, corpus, corpus_file, "pdf", "no vector yet")
+        upsert_corpus_chunk_embedding(conn, corpus_chunk, [0.1] * dim)
     return {
         "projects": project,
         "files": file_id,
@@ -87,6 +110,12 @@ def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
         "tenant_invitations": invitation,
         "tenant_modules": module_key,
         "tenant_security_policies": policy,
+        "corpora": corpus,
+        "project_corpora": corpus,
+        "corpus_files": corpus_file,
+        "corpus_chunks": corpus_chunk,
+        "bare_corpus_chunk": bare_corpus_chunk,
+        "corpus_chunk_embeddings": corpus_chunk,
     }
 
 
@@ -152,6 +181,27 @@ def _foreign_insert(table: str, other: dict[str, int], tenant_id: Any) -> tuple[
             "INSERT INTO tenant_security_policies (tenant_id, mfa_required) VALUES (%s, false)",
             (tenant_id,),
         ),
+        "corpora": (
+            "INSERT INTO corpora (tenant_id, name, licence_name) VALUES (%s, 'smuggled', 'x')",
+            (tenant_id,),
+        ),
+        "project_corpora": (
+            "INSERT INTO project_corpora (tenant_id, project_id, corpus_id) VALUES (%s, %s, %s)",
+            (tenant_id, project, other["corpora"]),
+        ),
+        "corpus_files": (
+            "INSERT INTO corpus_files (tenant_id, corpus_id, filename, file_type, storage_key) "
+            "VALUES (%s, %s, 'x.pdf', 'pdf', 'tenants/' || %s || '/corpora/' || %s || '/files/1_x.pdf')",
+            (tenant_id, other["corpora"], str(tenant_id), other["corpora"]),
+        ),
+        "corpus_chunks": (
+            "INSERT INTO corpus_chunks (tenant_id, corpus_id, file_id, source_type, text) VALUES (%s, %s, %s, 'pdf', 'x')",
+            (tenant_id, other["corpora"], other["corpus_files"]),
+        ),
+        "corpus_chunk_embeddings": (
+            "INSERT INTO corpus_chunk_embeddings (chunk_id, tenant_id, corpus_id, embedding) VALUES (%s, %s, %s, %s::vector)",
+            (other["bare_corpus_chunk"], tenant_id, other["corpora"], vector_literal([0.2] * dim)),
+        ),
     }
     return statements[table]
 
@@ -164,6 +214,8 @@ def _id_column(table: str) -> str:
         "tenant_role_mappings": "idp_value",
         "tenant_modules": "module_key",
         "tenant_security_policies": "tenant_id",
+        "project_corpora": "corpus_id",
+        "corpus_chunk_embeddings": "chunk_id",
     }.get(table, "id")
 
 
@@ -176,6 +228,7 @@ NO_TENANT_PARENT = {
     "tenant_invitations",
     "tenant_modules",
     "tenant_security_policies",
+    "corpora",
 }
 # Tables the app role cannot UPDATE or DELETE at all (audit log).
 REWRITABLE_TENANT_TABLES = [t for t in TENANT_TABLE_NAMES if t not in APPEND_ONLY_TABLE_NAMES]
