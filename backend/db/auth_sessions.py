@@ -7,12 +7,14 @@ and purged per tenant inside `tenant_tx`.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
 from backend.db.database import Connection
+from backend.db.keyset import keyset_condition, limit_clause
 
 
 def set_session_client(
@@ -24,9 +26,19 @@ def set_session_client(
     )
 
 
-def list_sessions(conn: Connection, user_id: UUID) -> list[dict[str, Any]]:
-    """Open sessions of a user, most recently used first (no token material)."""
-    return conn.execute("SELECT * FROM local_auth_list_sessions(%s)", (user_id,)).fetchall()
+def list_sessions(
+    conn: Connection, user_id: UUID, *, limit: int | None = None, after: Sequence[Any] | None = None
+) -> list[dict[str, Any]]:
+    """Open sessions of a user, newest first (`created_at`, `id`; no token material).
+
+    `limit` / `after`: keyset page, rows after the `(created_at, id)` key `after`.
+    """
+    keyset, keyset_params = keyset_condition(("created_at", "id"), after, descending=True)
+    limit_sql, limit_params = limit_clause(limit)
+    return conn.execute(
+        f"SELECT * FROM local_auth_list_sessions(%s) WHERE {keyset} ORDER BY created_at DESC, id DESC {limit_sql}",
+        [user_id, *keyset_params, *limit_params],
+    ).fetchall()
 
 
 def revoke_session(conn: Connection, user_id: UUID, session_id: UUID, *, reason: str) -> bool:

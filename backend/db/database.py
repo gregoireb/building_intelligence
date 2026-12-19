@@ -14,6 +14,7 @@ from psycopg.types.json import Jsonb
 
 from backend.core.config import settings
 from backend.core.embedding_constants import embedding_dimension_for_model
+from backend.db.keyset import keyset_condition, limit_clause
 
 Connection = psycopg.Connection
 
@@ -187,27 +188,39 @@ def get_project_with_file_count(connection: Connection, project_id: int) -> dict
     ).fetchone()
 
 
-def list_projects(connection: Connection, member_id: UUID | None = None) -> list[dict[str, Any]]:
-    """Read the tenant's projects with file counts, newest first.
+def list_projects(
+    connection: Connection,
+    member_id: UUID | None = None,
+    *,
+    limit: int | None = None,
+    after: Sequence[Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Read the tenant's projects with file counts, newest first (`created_at`, `id`).
 
     `member_id`: only projects where that user holds a project role (RBAC visibility).
+    `limit` / `after`: keyset page, rows after the `(created_at, id)` key `after`.
     """
-    member_filter = (
-        "WHERE EXISTS (SELECT 1 FROM project_memberships pm "
-        "WHERE pm.tenant_id = p.tenant_id AND pm.project_id = p.id AND pm.user_id = %(member_id)s)"
-        if member_id is not None
-        else ""
-    )
+    conditions, params = [], []
+    if member_id is not None:
+        conditions.append(
+            "EXISTS (SELECT 1 FROM project_memberships pm "
+            "WHERE pm.tenant_id = p.tenant_id AND pm.project_id = p.id AND pm.user_id = %s)"
+        )
+        params.append(member_id)
+    keyset, keyset_params = keyset_condition(("p.created_at", "p.id"), after, descending=True)
+    conditions.append(keyset)
+    limit_sql, limit_params = limit_clause(limit)
     return connection.execute(
         f"""
         SELECT p.id, p.name, p.description, p.address, p.created_at, COUNT(f.id) AS file_count
         FROM projects p
         LEFT JOIN files f ON f.tenant_id = p.tenant_id AND f.project_id = p.id
-        {member_filter}
+        WHERE {" AND ".join(conditions)}
         GROUP BY p.id
-        ORDER BY p.id DESC
+        ORDER BY p.created_at DESC, p.id DESC
+        {limit_sql}
         """,
-        {"member_id": member_id},
+        [*params, *keyset_params, *limit_params],
     ).fetchall()
 
 
@@ -280,16 +293,25 @@ def get_file(connection: Connection, project_id: int, file_id: int) -> dict[str,
     ).fetchone()
 
 
-def list_files(connection: Connection, project_id: int) -> list[dict[str, Any]]:
-    """Read file metadata for a project, newest first."""
+def list_files(
+    connection: Connection,
+    project_id: int,
+    *,
+    limit: int | None = None,
+    after: Sequence[Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Read file metadata for a project, newest first (`created_at`, `id`; keyset page)."""
+    keyset, keyset_params = keyset_condition(("created_at", "id"), after, descending=True)
+    limit_sql, limit_params = limit_clause(limit)
     return connection.execute(
-        """
+        f"""
         SELECT id, project_id, filename, file_type, file_path, storage_key, status, created_at, uploaded_by
         FROM files
-        WHERE project_id = %s
-        ORDER BY id DESC
+        WHERE project_id = %s AND {keyset}
+        ORDER BY created_at DESC, id DESC
+        {limit_sql}
         """,
-        (project_id,),
+        [project_id, *keyset_params, *limit_params],
     ).fetchall()
 
 
@@ -459,32 +481,47 @@ _ALL_USERS: Any = object()
 
 
 def list_chat_messages(
-    connection: Connection, project_id: int, user_id: UUID | None | Any = _ALL_USERS
+    connection: Connection,
+    project_id: int,
+    user_id: UUID | None | Any = _ALL_USERS,
+    *,
+    limit: int | None = None,
+    before: Sequence[Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Read chat messages for a project, oldest to newest.
 
     `user_id`: only that user's thread (per-user threads, ADR 0002). Omitted: every thread,
     including messages without an author (stored before per-user threads).
+    `limit`: the latest `limit` messages only (still returned oldest first); `before`: messages
+    older than the `(created_at, id)` key `before` (keyset paging towards the start).
     """
-    if user_id is _ALL_USERS:
+    conditions, params = ["project_id = %s"], [project_id]
+    if user_id is not _ALL_USERS:
+        conditions.append("user_id IS NOT DISTINCT FROM %s")
+        params.append(user_id)
+    keyset, keyset_params = keyset_condition(("created_at", "id"), before, descending=True)
+    conditions.append(keyset)
+    if limit is None:
         return connection.execute(
-            """
+            f"""
             SELECT id, project_id, user_id, role, content, sources, provenance, created_at
             FROM chat_messages
-            WHERE project_id = %s
-            ORDER BY id ASC
+            WHERE {" AND ".join(conditions)}
+            ORDER BY created_at ASC, id ASC
             """,
-            (project_id,),
+            [*params, *keyset_params],
         ).fetchall()
-    return connection.execute(
-        """
+    rows = connection.execute(
+        f"""
         SELECT id, project_id, user_id, role, content, sources, provenance, created_at
         FROM chat_messages
-        WHERE project_id = %s AND user_id IS NOT DISTINCT FROM %s
-        ORDER BY id ASC
+        WHERE {" AND ".join(conditions)}
+        ORDER BY created_at DESC, id DESC
+        LIMIT %s
         """,
-        (project_id, user_id),
+        [*params, *keyset_params, max(0, int(limit))],
     ).fetchall()
+    return rows[::-1]
 
 
 def get_chat_message(connection: Connection, project_id: int, message_id: int) -> dict[str, Any] | None:
