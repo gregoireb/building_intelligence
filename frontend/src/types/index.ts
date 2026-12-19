@@ -315,6 +315,16 @@ export interface UserSession {
   current: boolean
 }
 
+/** Tenant security policy of local accounts (`/api/v1/admin/security-policy`). */
+export interface SecurityPolicy {
+  mfa_required: boolean
+  updated_by?: string | null
+  updated_at?: string | null
+}
+
+/** An open session of a tenant member, as an admin sees it (no `current` flag). */
+export type MemberSession = Omit<UserSession, 'current'> & { current?: boolean }
+
 // --------------------------------------------------------------------------- local accounts (docs/authentication.md)
 
 export interface AuthConfig {
@@ -348,7 +358,54 @@ export interface MfaChallenge {
   mfa_required: true
   mfa_token: string
   expires_in: number
-  methods: ('totp' | 'recovery_code')[]
+  methods: ('totp' | 'recovery_code' | 'webauthn')[]
+  /** PublicKeyCredentialRequestOptions (base64url JSON) when `methods` has `webauthn`. */
+  webauthn_options?: PublicKeyCredentialRequestOptionsJSON | null
+}
+
+/** WebAuthn options as the backend sends them: binary fields are base64url strings. */
+export interface PublicKeyCredentialRequestOptionsJSON {
+  challenge: string
+  rpId?: string
+  timeout?: number
+  allowCredentials?: { id: string; type: 'public-key'; transports?: string[] }[]
+  userVerification?: 'required' | 'preferred' | 'discouraged'
+}
+
+export interface PublicKeyCredentialCreationOptionsJSON {
+  challenge: string
+  rp: { id?: string; name: string }
+  user: { id: string; name: string; displayName: string }
+  pubKeyCredParams: { type: 'public-key'; alg: number }[]
+  timeout?: number
+  excludeCredentials?: { id: string; type: 'public-key'; transports?: string[] }[]
+  authenticatorSelection?: Record<string, unknown>
+  attestation?: 'none' | 'indirect' | 'direct' | 'enterprise'
+}
+
+/** A PublicKeyCredential serialized for the backend (binary fields base64url). */
+export interface PublicKeyCredentialJSON {
+  id: string
+  rawId: string
+  type: string
+  response: Record<string, string | string[] | null>
+  clientExtensionResults: Record<string, unknown>
+  authenticatorAttachment?: string | null
+}
+
+export interface PasskeyRegistrationOptions {
+  options: PublicKeyCredentialCreationOptionsJSON
+  registration_token: string
+}
+
+export interface Passkey {
+  id: string
+  name: string
+  /** Synced passkey; false: bound to one device (security key). */
+  backed_up: boolean
+  transports: string[]
+  created_at: string
+  last_used_at?: string | null
 }
 
 export type LoginResult = TokenResponse | MfaChallenge
@@ -359,6 +416,8 @@ export interface MfaStatus {
   recovery_codes_remaining: number
   session_verified: boolean
   required_by_tenants: string[]
+  /** Registered passkeys (an additional second factor). */
+  passkeys?: number
 }
 
 export interface MfaEnrollment {

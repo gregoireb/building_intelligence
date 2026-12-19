@@ -26,6 +26,18 @@ def set_session_client(
     )
 
 
+def session_client_seen(
+    conn: Connection, user_id: UUID, session_id: UUID, *, user_agent: str | None, ip_prefix: str | None
+) -> str:
+    """`first` (no other session), `known` (another session had this client) or `new`."""
+    return str(
+        conn.execute(
+            "SELECT local_auth_session_client_seen(%s, %s, %s, %s) AS seen",
+            (user_id, session_id, user_agent, ip_prefix),
+        ).fetchone()["seen"]
+    )
+
+
 def list_sessions(
     conn: Connection, user_id: UUID, *, limit: int | None = None, after: Sequence[Any] | None = None
 ) -> list[dict[str, Any]]:
@@ -68,9 +80,10 @@ class PurgeCounts:
     refresh_tokens: int = 0
     reset_tokens: int = 0
     invitations: int = 0
+    emails: int = 0  # expired emails of the retry queue (core/0017)
 
     def total(self) -> int:
-        return self.sessions + self.refresh_tokens + self.reset_tokens + self.invitations
+        return self.sessions + self.refresh_tokens + self.reset_tokens + self.invitations + self.emails
 
 
 def purge_credentials(conn: Connection, retention_seconds: int) -> PurgeCounts:

@@ -45,6 +45,9 @@ IDENTITY_ONLY_ROUTES = {
     "/api/v1/auth/mfa/enroll/confirm",
     "/api/v1/auth/mfa/disable",
     "/api/v1/auth/mfa/recovery-codes",
+    "/api/v1/auth/mfa/passkeys",
+    "/api/v1/auth/mfa/passkeys/register/options",
+    "/api/v1/auth/mfa/passkeys/{passkey_id}",
 }
 # Pre-login local-account routes (anonymous requirement); covered by tests/integration/test_local_auth_api.py.
 AUTH_PREFIX = "/api/v1/auth/"

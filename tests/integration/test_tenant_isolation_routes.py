@@ -76,6 +76,7 @@ def _upload() -> dict[str, Any]:
 LOCAL_AUTH_TESTS = "tests.integration.test_local_auth_api"
 SESSION_TESTS = "tests.integration.test_auth_sessions_api"
 MFA_TESTS = "tests.integration.test_local_mfa_api"
+PASSKEY_TESTS = "tests.integration.test_passkeys_api"
 ISOLATION_CASES: dict[tuple[str, str], Case] = {
     ("GET", "/api/v1/me"): Case("identity"),
     ("GET", "/api/v1/me/access"): Case("tenant"),
@@ -162,6 +163,22 @@ ISOLATION_CASES: dict[tuple[str, str], Case] = {
     ),
     ("POST", "/api/v1/auth/mfa/recovery-codes"): Case(
         "pre_login", covered_by=(f"{MFA_TESTS}::test_recovery_codes_can_be_regenerated_with_a_totp_code",)
+    ),
+    # Passkeys of the signed-in local account and the passkey login step (no tenant yet).
+    ("POST", "/api/v1/auth/login/webauthn"): Case(
+        "pre_login", covered_by=(f"{PASSKEY_TESTS}::test_register_list_and_sign_in_with_a_passkey",)
+    ),
+    ("GET", "/api/v1/auth/mfa/passkeys"): Case(
+        "pre_login", covered_by=(f"{PASSKEY_TESTS}::test_register_list_and_sign_in_with_a_passkey",)
+    ),
+    ("POST", "/api/v1/auth/mfa/passkeys/register/options"): Case(
+        "pre_login", covered_by=(f"{PASSKEY_TESTS}::test_registration_needs_totp_and_the_password",)
+    ),
+    ("POST", "/api/v1/auth/mfa/passkeys"): Case(
+        "pre_login", covered_by=(f"{PASSKEY_TESTS}::test_expired_or_foreign_registration_token_is_refused",)
+    ),
+    ("DELETE", "/api/v1/auth/mfa/passkeys/{passkey_id}"): Case(
+        "pre_login", covered_by=(f"{PASSKEY_TESTS}::test_remove_a_passkey_needs_the_password",)
     ),
     ("GET", "/api/v1/auth/config"): Case("pre_login", covered_by=(f"{LOCAL_AUTH_TESTS}::test_auth_config_and_disabled_local_auth",)),
     ("POST", "/api/v1/auth/login"): Case(
@@ -285,6 +302,7 @@ def world(
         ids["message_id"] = str(next(m["id"] for m in history if m["role"] == "assistant"))
         ids["module_key"] = "carbon"
         ids["session_id"] = "00000000-0000-0000-0000-000000000000"
+        ids["passkey_id"] = "00000000-0000-0000-0000-000000000000"
         _ok(client.post(
             f"/api/v1/projects/{ids['project_id']}/members",
             json={"user_id": ids["b_member_id"], "project_role": "inspector"},

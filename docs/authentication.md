@@ -459,7 +459,8 @@ longer than `AUTH_PURGE_RETENTION_DAYS` (7):
   (with their tokens), and rotated refresh tokens of live sessions once expired;
 - used or expired password-reset tokens;
 - accepted, revoked or expired invitations (every tenant, under row-level security; the audit log
-  keeps their history).
+  keeps their history);
+- expired emails of the [retry queue](#email-retry-queue) (no retention).
 
 It runs with the runtime role (`DATABASE_URL`; `--database-url` to override) and can be scheduled
 (cron, Kubernetes CronJob). Alternatively `AUTH_PURGE_INTERVAL_SECONDS > 0` runs it inside the API
@@ -485,7 +486,59 @@ invitation, password reset, MFA reset and a generic security notice (`Notificati
 Sending happens in a background task after the response, so it never delays or fails the request
 (a reset request answers `202` whatever happens). Failures are logged with the notification kind
 and the exception class (plus the SMTP code), never the link, the token or the message; the
-client is not told. `SMTP_TIMEOUT_SECONDS` (10) bounds each attempt; there is no retry queue.
+client is not told. `SMTP_TIMEOUT_SECONDS` (10) bounds each attempt; failed deliveries go to the
+retry queue.
+
+### Email retry queue
+
+When the SMTP relay cannot take a message (connection error, timeout, `4xx`/`5xx`), the notifier
+stores it in `local_email_outbox` (core/0017) and the housekeeping retries it with exponential
+backoff: `EMAIL_RETRY_BASE_SECONDS` (60) after the first failure, doubling up to
+`EMAIL_RETRY_MAX_DELAY_SECONDS` (3600), at most `EMAIL_RETRY_MAX_ATTEMPTS` (5) retries; then the
+email is dropped (logged). `EMAIL_RETRY_MAX_ATTEMPTS=0` disables the queue.
+
+- **Who retries**: the periodic housekeeping of the API (`AUTH_PURGE_INTERVAL_SECONDS > 0`) runs
+  the retry every `EMAIL_RETRY_INTERVAL_SECONDS` (60) and the purge at its own interval; or
+  schedule `python -m backend.auth_maintenance retry-emails`. A separate advisory lock runs one
+  retry at a time across replicas. Only the `smtp` notifier is retried (`console`/`none` never
+  queue anything).
+- **Secrets**: the payload (recipient, link carrying the one-time token, message) is sealed with
+  the MFA encryption key (`LOCAL_AUTH_MFA_ENCRYPTION_KEY*`, AES-256-GCM, the row id as associated
+  data); only the kind, the attempt count, the schedule and the error class are in clear. A queued
+  email expires with its link (`expires_at` of the invitation or reset) and at the latest
+  `EMAIL_RETRY_MAX_AGE_SECONDS` (one day) after the failure: expired rows are never sent and the
+  purge deletes them without retention. A row that no longer decrypts (ephemeral development key
+  after a restart, retired key) is dropped.
+- **Access**: like the credential tables, the runtime role has no privilege on the table; it uses
+  the `local_auth_email_*` SECURITY DEFINER functions.
+
+### "New sign-in" security email
+
+When a local session opens after a sign-in (`POST /login` without MFA, `POST /login/mfa`), the API
+may email the user a `security_notice` ("A new sign-in to your account was made on <date> UTC
+with <User-Agent> from network <IP prefix>."), sent in a background task after the response like
+every other email: a delivery failure never blocks or fails the sign-in.
+`LOCAL_AUTH_SIGNIN_NOTICE` decides when:
+
+| Value | Behaviour |
+|---|---|
+| `new_client` (default) | Only when none of the user's other sessions (open or ended, until the [purge](#sessions) deletes them) came from the same User-Agent and IP prefix (/24, /48). The very first session (accepting an invitation) sends nothing. |
+| `always` | At every sign-in. |
+| `off` | Never. |
+
+Sessions opened by accepting an invitation, by a refresh, or re-issued after an MFA change send
+nothing. The comparison runs in `local_auth_session_client_seen` (core/0017, SECURITY DEFINER:
+the runtime role still cannot read the session table); a database error there skips the notice.
+
+### Admin UI (local accounts)
+
+Builds with password sign-in (`VITE_AUTH_MODE=local` or `both`) show an **Administration →
+Security** section to users with `tenant.manage_users`
+(`frontend/src/components/Admin/LocalAccountSecurity.tsx`, calls in `services/api.ts`): the tenant
+MFA requirement (`PUT /admin/security-policy`), a member's second-factor reset after confirmation
+(`DELETE /admin/users/{id}/mfa`, not offered for one's own account; the `409` for members of other
+tenants is shown as is) and a member's open sessions with sign-out per session or everywhere
+(`GET /admin/users/{id}/sessions`, `POST .../sessions/revoke`).
 
 ### SPA sign-in (local accounts)
 
@@ -580,8 +633,8 @@ should refetch on an unknown `kid`.
 
 Ticket #209. TOTP (RFC 6238: HMAC-SHA1, 6 digits, 30-second steps, the settings every
 authenticator app supports; codes computed with `pyotp`, `backend/core/mfa.py`) with recovery
-codes. OIDC users are out of scope: their identity provider enforces MFA. **WebAuthn / passkeys
-are a follow-up.**
+codes, and [passkeys](#passkeys-webauthn) (WebAuthn) as an additional, phishing-resistant
+second factor. OIDC users are out of scope: their identity provider enforces MFA.
 
 ### Design
 
@@ -608,7 +661,7 @@ users).
 | Method and path | Body | Success | Errors |
 |---|---|---|---|
 | `POST /api/v1/auth/login/mfa` | `{"mfa_token", "code", "token_delivery"?}` | `200` token response + cookie | `401 Invalid verification code.` (wrong, replayed or used code; unknown, expired or spent challenge; locked account: restart at `/login`), `429` |
-| `GET /api/v1/auth/mfa` | — | `200 {"enabled", "pending", "recovery_codes_remaining", "session_verified", "required_by_tenants"}` | `401` |
+| `GET /api/v1/auth/mfa` | — | `200 {"enabled", "pending", "recovery_codes_remaining", "session_verified", "required_by_tenants", "passkeys"}` | `401` |
 | `POST /api/v1/auth/mfa/enroll` | `{"password"}` | `200 {"secret", "otpauth_uri"}` (once) | `400` wrong password, `409` already enabled, `429` |
 | `POST /api/v1/auth/mfa/enroll/confirm` | `{"code", "token_delivery"?}` | `200` token response + `"recovery_codes": [...]` (once), cookie; other sessions ended | `400` invalid code, `409` nothing pending |
 | `POST /api/v1/auth/mfa/disable` | `{"password", "code", "token_delivery"?}` | `200` token response (password-only session), other sessions ended | `400` wrong password or code, `409` not enabled |
@@ -617,7 +670,8 @@ users).
 | `GET /api/v1/admin/security-policy` | — | `200 {"mfa_required", "updated_by", "updated_at"}` | `403` |
 | `PUT /api/v1/admin/security-policy` | `{"mfa_required"}` | `200` policy (audited `tenant.security_policy`) | `403` |
 
-`GET /api/v1/auth/config` adds `"mfa_methods": ["totp", "recovery_code"]`. Audit (no secret, code
+`GET /api/v1/auth/config` adds `"mfa_methods": ["totp", "recovery_code", "webauthn"]` (no
+`webauthn` when `LOCAL_AUTH_WEBAUTHN_ENABLED=false`). Audit (no secret, code
 or challenge token ever): `auth.mfa_challenge`, `auth.mfa_verify` (denied, `reason` = `invalid`,
 `replayed`, `challenge`, `locked`, ...), `auth.login` (with `amr`), `auth.mfa_enroll` (`started`,
 `confirmed`, denied), `auth.mfa_disable`, `auth.mfa_recovery_codes`, `auth.mfa_reset` (CLI),
@@ -638,6 +692,35 @@ users sign in. Losing every key makes enrolled authenticators unusable (recovery
 then disable and re-enrol, or reset). In dev/test without a key, an ephemeral one is used (a
 restart has the same effect): set one even locally if you keep enrolled accounts.
 
+### Passkeys (WebAuthn)
+
+Passkeys (platform authenticators, synced passkeys, security keys) are an **additional** second
+factor of local accounts with TOTP enabled: the authenticator app and the recovery codes stay the
+base factor and the recovery path. Ceremonies use [py_webauthn](https://github.com/duo-labs/py_webauthn)
+(`backend/core/passkeys.py`); the SPA calls `navigator.credentials` (`frontend/src/services/webauthn.ts`,
+Account security → Passkeys, and a "Use a passkey" button at the second login step).
+
+| Concern | Choice |
+|---------|--------|
+| Relying party | `LOCAL_AUTH_WEBAUTHN_RP_ID` (default: host of `LOCAL_AUTH_LINK_BASE_URL`) and `LOCAL_AUTH_WEBAUTHN_ORIGINS` (default: origin of `LOCAL_AUTH_LINK_BASE_URL`). The origin is checked in every ceremony, so an assertion made on a look-alike domain is refused (phishing resistance). Changing the RP ID orphans every registered passkey |
+| Registration | `POST /mfa/passkeys/register/options` needs the current password and TOTP enabled (`409` otherwise); it returns creation options (attestation `none`, resident key and user verification preferred, the user's credentials excluded) and a `registration_token`: the random challenge, sealed with the MFA encryption key with the user id as associated data and expiring after `LOCAL_AUTH_WEBAUTHN_TIMEOUT_SECONDS` (no server state). `POST /mfa/passkeys` verifies the attestation (challenge, origin, RP ID hash, user presence) and stores the credential |
+| Storage | `local_webauthn_credentials` (core/0017, no privilege for the runtime role, `local_auth_webauthn_*` functions): credential id, COSE public key, signature counter, transports, name, backed-up flag. No secret is stored. The WebAuthn user handle is the user id (no email) |
+| Login | When the account has passkeys, the `/login` challenge has `"methods": [..., "webauthn"]` and `webauthn_options` (request options listing the user's credentials). The assertion challenge is `SHA-256("bi-webauthn-login\0" + mfa_token)`: bound to the single-use, expiring, attempt-limited MFA challenge, so no extra state. `POST /login/webauthn` checks the signature, origin, RP ID and counter, with the same attempt, rate and lockout rules as `/login/mfa` and the same generic `401` |
+| Counters | A signature counter that does not increase (when the authenticator keeps one) is refused (`replayed`): a cloned authenticator is suspected |
+| Session methods | `["pwd", "hwk", "mfa"]` for a device-bound credential, `["pwd", "swk", "mfa"]` for a backed-up (synced) passkey (RFC 8176) |
+| Removal | `DELETE /mfa/passkeys/{id}` with the current password. Disabling MFA and the admin MFA reset (API and CLI) remove every passkey too |
+
+| Method and path | Body | Success | Errors |
+|---|---|---|---|
+| `POST /api/v1/auth/login/webauthn` | `{"mfa_token", "credential", "token_delivery"?}` (assertion as JSON, base64url) | `200` token response + cookie | `401 Invalid verification code.`, `429` |
+| `GET /api/v1/auth/mfa/passkeys` | — | `200 [{"id", "name", "backed_up", "transports", "created_at", "last_used_at"}]` | `401` |
+| `POST /api/v1/auth/mfa/passkeys/register/options` | `{"password"}` | `200 {"options", "registration_token"}` | `400` wrong password, `409` TOTP not enabled or passkeys disabled, `429` |
+| `POST /api/v1/auth/mfa/passkeys` | `{"registration_token", "credential", "name"?}` | `201` passkey | `400` invalid attestation or expired registration, `409` already registered |
+| `DELETE /api/v1/auth/mfa/passkeys/{id}` | `{"password"}` | `204` | `400` wrong password, `404` unknown |
+
+Audit: `auth.passkey_register` (and denied), `auth.passkey_delete`; passkey sign-ins appear as
+`auth.login` with their `amr` and failures as denied `auth.mfa_verify`.
+
 ### MFA settings
 
 | Variable | Default | Purpose |
@@ -649,19 +732,18 @@ restart has the same effect): set one even locally if you keep enrolled accounts
 | `LOCAL_AUTH_MFA_CHALLENGE_MAX_ATTEMPTS` | `5` | Codes accepted per challenge |
 | `LOCAL_AUTH_MFA_TOTP_VALID_WINDOW` | `1` | Accepted drift, in 30-second steps on each side |
 | `LOCAL_AUTH_MFA_RECOVERY_CODE_COUNT` | `10` | Recovery codes per set |
+| `LOCAL_AUTH_WEBAUTHN_ENABLED` | `true` | Passkeys as an additional second factor |
+| `LOCAL_AUTH_WEBAUTHN_RP_ID` | host of `LOCAL_AUTH_LINK_BASE_URL` | WebAuthn relying party ID (registrable domain) |
+| `LOCAL_AUTH_WEBAUTHN_ORIGINS` | origin of `LOCAL_AUTH_LINK_BASE_URL` | Allowed SPA origins, comma-separated |
+| `LOCAL_AUTH_WEBAUTHN_TIMEOUT_SECONDS` | `300` | Ceremony timeout and lifetime of a registration token |
 
 ### Limitations and follow-ups
 
-- **WebAuthn / passkeys** are not implemented (phishing-resistant second factor): add them as
-  another method of the challenge (`methods`) and another `amr` value (`hwk`/`swk`).
+- Passkeys are an additional factor only: no passkey-only MFA (without TOTP) and no username-less
+  (discoverable credential) sign-in; attestation is not verified against vendor metadata.
 - No "remember this device" and no step-up authentication for sensitive actions (the `amr` claim
   is there to build on).
-- The admin UI does not expose the MFA reset, the tenant MFA policy or a member's sessions yet
-  (API and CLI only).
-- No self-service sign-up (invitations only). No retry queue for emails: a failed delivery is
-  logged and the user asks again (reset) or the admin re-invites.
-- No "new sign-in" email yet (the `security_notice` template exists; sending it needs a hook at
-  session opening).
+- No self-service sign-up (invitations only).
 - No admin endpoint to disable a user account globally (`users.status`); tenant admins disable the
   membership instead (immediate effect) and can revoke the user's sessions.
 - Rate limits are per worker process with the default `memory` store; set `RATE_LIMIT_STORE=redis` for several workers or replicas (auth endpoints then fail closed when Redis is down in staging/prod; see [security.md](security.md#bucket-store-rate_limit_store)).

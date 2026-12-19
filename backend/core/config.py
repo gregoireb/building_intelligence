@@ -318,6 +318,14 @@ class Settings(BaseSettings):
     # Accepted clock drift, in 30-second steps on each side of the current one.
     LOCAL_AUTH_MFA_TOTP_VALID_WINDOW: int = 1
     LOCAL_AUTH_MFA_RECOVERY_CODE_COUNT: int = 10
+    # WebAuthn / passkeys, an additional second factor once TOTP is set up (docs/authentication.md).
+    # RP ID: the registrable domain the passkeys are bound to (default: the host of
+    # LOCAL_AUTH_LINK_BASE_URL); origins: the SPA origins allowed in the ceremonies (default: the
+    # origin of LOCAL_AUTH_LINK_BASE_URL). Changing the RP ID orphans every registered passkey.
+    LOCAL_AUTH_WEBAUTHN_ENABLED: bool = True
+    LOCAL_AUTH_WEBAUTHN_RP_ID: str = ""
+    LOCAL_AUTH_WEBAUTHN_ORIGINS: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    LOCAL_AUTH_WEBAUTHN_TIMEOUT_SECONDS: int = 300
     # Rate limits of the unauthenticated auth endpoints (per client IP, and per IP + email for
     # login and password-reset requests).
     RATE_LIMIT_AUTH_PER_IP_PER_MINUTE: int = 30
@@ -339,6 +347,23 @@ class Settings(BaseSettings):
     AUDIT_RETENTION_MIN_DAYS: int = 30
     AUDIT_RETENTION_MAX_DAYS: int = 3650
     AUDIT_PURGE_INTERVAL_SECONDS: int = 86_400
+    # "New sign-in" security email (`security_notice`) when a local session opens after the
+    # password (+ second factor) step: `new_client` only when no other session of the user came
+    # from the same User-Agent and IP prefix (not for the very first session), `always` at every
+    # sign-in, `off` never. Sent in the background: a delivery failure never blocks the sign-in.
+    LOCAL_AUTH_SIGNIN_NOTICE: Literal["new_client", "always", "off"] = "new_client"
+    # Email retry queue (backend/core/email_queue.py): an email the SMTP relay refused or could
+    # not take is stored encrypted and retried up to EMAIL_RETRY_MAX_ATTEMPTS times (0 disables
+    # the queue), first after EMAIL_RETRY_BASE_SECONDS, then doubling up to
+    # EMAIL_RETRY_MAX_DELAY_SECONDS. A queued email expires with its link, and at the latest
+    # EMAIL_RETRY_MAX_AGE_SECONDS after the first failure. The periodic housekeeping retries every
+    # EMAIL_RETRY_INTERVAL_SECONDS (when AUTH_PURGE_INTERVAL_SECONDS > 0); otherwise schedule
+    # `python -m backend.auth_maintenance retry-emails`.
+    EMAIL_RETRY_MAX_ATTEMPTS: int = 5
+    EMAIL_RETRY_BASE_SECONDS: int = 60
+    EMAIL_RETRY_MAX_DELAY_SECONDS: int = 3_600
+    EMAIL_RETRY_MAX_AGE_SECONDS: int = 86_400
+    EMAIL_RETRY_INTERVAL_SECONDS: int = 60
 
     @property
     def migration_database_url(self) -> str:
@@ -351,6 +376,7 @@ class Settings(BaseSettings):
         "RATE_LIMIT_STORE",
         "RATE_LIMIT_ON_STORE_ERROR",
         "LOCAL_AUTH_NOTIFIER",
+        "LOCAL_AUTH_SIGNIN_NOTICE",
         "SMTP_TLS",
         "UPLOAD_SCAN",
         "UPLOAD_SCAN_ON_ERROR",
@@ -371,6 +397,7 @@ class Settings(BaseSettings):
         "AUTH_DEV_ROLES",
         "LOCAL_AUTH_VERIFICATION_KEY_FILES",
         "LOCAL_AUTH_MFA_PREVIOUS_ENCRYPTION_KEYS",
+        "LOCAL_AUTH_WEBAUTHN_ORIGINS",
         mode="before",
     )
     @classmethod
@@ -519,6 +546,13 @@ class Settings(BaseSettings):
         """Purge interval and retention are non-negative."""
         if self.AUTH_PURGE_INTERVAL_SECONDS < 0 or self.AUTH_PURGE_RETENTION_DAYS < 0:
             raise ValueError("AUTH_PURGE_INTERVAL_SECONDS and AUTH_PURGE_RETENTION_DAYS must be >= 0.")
+        if self.EMAIL_RETRY_MAX_ATTEMPTS < 0 or min(
+            self.EMAIL_RETRY_BASE_SECONDS,
+            self.EMAIL_RETRY_MAX_DELAY_SECONDS,
+            self.EMAIL_RETRY_MAX_AGE_SECONDS,
+            self.EMAIL_RETRY_INTERVAL_SECONDS,
+        ) < 1:
+            raise ValueError("EMAIL_RETRY_MAX_ATTEMPTS must be >= 0 and the other EMAIL_RETRY_* settings >= 1.")
         return self
 
     @model_validator(mode="after")

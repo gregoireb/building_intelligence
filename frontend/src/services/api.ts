@@ -18,7 +18,11 @@ import type {
   MfaConfirmation,
   MfaEnrollment,
   MfaStatus,
+  Passkey,
+  PasskeyRegistrationOptions,
+  PublicKeyCredentialJSON,
   MeAccess,
+  MemberSession,
   ModuleInfo,
   Page,
   PipelineStatus,
@@ -29,6 +33,7 @@ import type {
   ProjectRole,
   RoleMapping,
   RoleMappingResponse,
+  SecurityPolicy,
   TenantMember,
   TenantMemberUpdate,
   TenantOption,
@@ -484,6 +489,37 @@ export async function revokeOtherSessions(): Promise<number> {
   return data.revoked
 }
 
+// --------------------------------------------------------------------------- local-account administration
+
+export async function getSecurityPolicy(): Promise<SecurityPolicy> {
+  const { data } = await api.get<SecurityPolicy>('/api/v1/admin/security-policy')
+  return data
+}
+
+export async function setSecurityPolicy(mfaRequired: boolean): Promise<SecurityPolicy> {
+  const { data } = await api.put<SecurityPolicy>('/api/v1/admin/security-policy', { mfa_required: mfaRequired })
+  return data
+}
+
+/** Removes a member's second factor and ends their sessions (lost device). */
+export async function resetMemberMfa(userId: string): Promise<void> {
+  await api.delete(`/api/v1/admin/users/${encodeURIComponent(userId)}/mfa`)
+}
+
+export async function getMemberSessions(userId: string): Promise<MemberSession[]> {
+  const { data } = await api.get<MemberSession[]>(`/api/v1/admin/users/${encodeURIComponent(userId)}/sessions`)
+  return data
+}
+
+/** Ends one session of a member (`sessionId`) or all of them; returns how many were revoked. */
+export async function revokeMemberSessions(userId: string, sessionId?: string): Promise<number> {
+  const { data } = await api.post<{ revoked: number }>(
+    `/api/v1/admin/users/${encodeURIComponent(userId)}/sessions/revoke`,
+    sessionId ? { session_id: sessionId } : {},
+  )
+  return data.revoked
+}
+
 // --------------------------------------------------------------------------- local accounts (/api/v1/auth)
 // The refresh token travels in an HttpOnly cookie scoped to /api/v1/auth: these calls send
 // credentials and the CSRF header the backend requires on every POST.
@@ -505,6 +541,15 @@ export async function postLogin(email: string, password: string): Promise<LoginR
 
 export async function postLoginMfa(mfaToken: string, code: string): Promise<TokenResponse> {
   const { data } = await api.post<TokenResponse>(`${AUTH_BASE}/login/mfa`, { mfa_token: mfaToken, code }, PRE_LOGIN)
+  return data
+}
+
+export async function postLoginWebauthn(mfaToken: string, credential: PublicKeyCredentialJSON): Promise<TokenResponse> {
+  const { data } = await api.post<TokenResponse>(
+    `${AUTH_BASE}/login/webauthn`,
+    { mfa_token: mfaToken, credential },
+    PRE_LOGIN,
+  )
   return data
 }
 
@@ -565,6 +610,37 @@ export async function postMfaConfirm(code: string): Promise<MfaConfirmation> {
 export async function postMfaDisable(password: string, code: string): Promise<TokenResponse> {
   const { data } = await api.post<TokenResponse>(`${AUTH_BASE}/mfa/disable`, { password, code }, SIGNED_IN)
   return data
+}
+
+export async function getPasskeys(): Promise<Passkey[]> {
+  const { data } = await api.get<Passkey[]>(`${AUTH_BASE}/mfa/passkeys`, { skipTenant: true })
+  return data
+}
+
+export async function postPasskeyOptions(password: string): Promise<PasskeyRegistrationOptions> {
+  const { data } = await api.post<PasskeyRegistrationOptions>(
+    `${AUTH_BASE}/mfa/passkeys/register/options`,
+    { password },
+    SIGNED_IN,
+  )
+  return data
+}
+
+export async function postPasskey(
+  registrationToken: string,
+  credential: PublicKeyCredentialJSON,
+  name: string,
+): Promise<Passkey> {
+  const { data } = await api.post<Passkey>(
+    `${AUTH_BASE}/mfa/passkeys`,
+    { registration_token: registrationToken, credential, name },
+    SIGNED_IN,
+  )
+  return data
+}
+
+export async function deletePasskey(passkeyId: string, password: string): Promise<void> {
+  await api.delete(`${AUTH_BASE}/mfa/passkeys/${encodeURIComponent(passkeyId)}`, { ...SIGNED_IN, data: { password } })
 }
 
 export async function postRecoveryCodes(code: string): Promise<string[]> {
