@@ -17,6 +17,7 @@ from backend.api.dependencies import RequestConnection, chat_rate_limit
 from backend.api.modules import EnabledModules
 from backend.api.pagination import PageRequest, page_params
 
+from backend.api.schemas.corpus import CorpusCitation
 from backend.api.schemas import (
     AIProvenance,
     ChatExport,
@@ -48,6 +49,7 @@ from backend.db.database import (
     json_value,
     list_chat_messages,
 )
+from backend.db.corpora import get_corpus_chunks_with_files
 from backend.db.tenancy import TenantContext, tenant_tx
 from backend.rag.chain import run_chat_graph
 from backend.rag.prompts import ERROR_REPLY, TIMEOUT_REPLY
@@ -73,7 +75,9 @@ def _public_route_name(route_name: object) -> str:
 
 def _to_source_chunk(item: dict[str, Any]) -> SourceChunk:
     metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    corpus = item.get("corpus")
     return SourceChunk(
+        corpus=CorpusCitation.model_validate(corpus) if isinstance(corpus, dict) else None,
         text=str(item.get("text") or ""),
         source_type=str(item.get("source_type") or item.get("type") or "unknown"),
         source_id=str(item.get("source_id") or item.get("id") or "unknown"),
@@ -296,7 +300,11 @@ def export_answer_provenance(
         question = get_question_for_answer(conn, answer)
         provenance = _row_provenance(answer)
         sources = [item for item in json_value(answer.get("sources"), []) if isinstance(item, dict)]
-        chunk_rows = get_chunks_with_files(conn, project_id, bundle_chunk_ids(sources, provenance))
+        chunk_ids = bundle_chunk_ids(sources, provenance)
+        chunk_rows = get_chunks_with_files(conn, project_id, chunk_ids)
+        found = {int(row["id"]) for row in chunk_rows}
+        # Licensed-corpus chunks the answer cited or retrieved (same tenant, RLS).
+        chunk_rows += get_corpus_chunks_with_files(conn, [i for i in chunk_ids if i not in found])
         bundle = build_bundle(
             project=project,
             answer=answer,

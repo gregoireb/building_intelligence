@@ -108,6 +108,8 @@ class Settings(BaseSettings):
     ALLOWED_UPLOAD_EXTENSIONS: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: [".pdf", ".ifc"]
     )
+    # Licensed corpora (norms documents): accepted upload types, same size cap as project files.
+    CORPUS_UPLOAD_EXTENSIONS: Annotated[list[str], NoDecode] = Field(default_factory=lambda: [".pdf"])
     MAX_FILENAME_LENGTH: int = 200
     # Malware scanning of uploads, before a file is accepted for ingestion (docs/security.md).
     # `none`: no scan. `clamav`: stream the file to clamd (INSTREAM over TCP); infected files are
@@ -392,6 +394,7 @@ class Settings(BaseSettings):
         "CORS_ALLOW_HEADERS",
         "CORS_EXPOSE_HEADERS",
         "ALLOWED_UPLOAD_EXTENSIONS",
+        "CORPUS_UPLOAD_EXTENSIONS",
         "OIDC_AUDIENCE",
         "OIDC_ALGORITHMS",
         "AUTH_DEV_ROLES",
@@ -432,7 +435,7 @@ class Settings(BaseSettings):
         aliases = {"development": "dev", "local": "dev", "production": "prod", "stage": "staging"}
         return aliases.get(normalized, normalized)
 
-    @field_validator("ALLOWED_UPLOAD_EXTENSIONS")
+    @field_validator("ALLOWED_UPLOAD_EXTENSIONS", "CORPUS_UPLOAD_EXTENSIONS")
     @classmethod
     def _normalize_extensions(cls, value: list[str]) -> list[str]:
         """Store extensions lower-case with a leading dot."""

@@ -58,9 +58,9 @@ class RegistryError(RuntimeError):
 @functools.cache
 def get_modules() -> tuple[ModuleSpec, ...]:
     """Every module, core first; validated once."""
-    from backend.modules import cadastre, carbon, core
+    from backend.modules import cadastre, carbon, core, corpora
 
-    modules = (core.MODULE, carbon.MODULE, cadastre.MODULE)
+    modules = (core.MODULE, carbon.MODULE, cadastre.MODULE, corpora.MODULE)
     validate(modules)
     return modules
 

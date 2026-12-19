@@ -20,7 +20,7 @@ Connection = psycopg.Connection
 
 # Tenant-owned tables: `tenant_id` column, row-level security forced (migrations 0003, 0004,
 # 0006 for the RBAC memberships, 0007 for the audit log, 0008 for local-account invitations,
-# 0012 for module enablement).
+# 0012 for module enablement, 0014 for licensed corpora).
 TENANT_TABLE_NAMES: tuple[str, ...] = (
     "projects",
     "files",
@@ -37,6 +37,11 @@ TENANT_TABLE_NAMES: tuple[str, ...] = (
     "tenant_modules",
     "tenant_audit_settings",
     "tenant_security_policies",
+    "corpora",
+    "project_corpora",
+    "corpus_files",
+    "corpus_chunks",
+    "corpus_chunk_embeddings",
 )
 # Tenant tables the runtime role may only INSERT into and SELECT from (migration 0007).
 APPEND_ONLY_TABLE_NAMES: tuple[str, ...] = ("audit_events",)

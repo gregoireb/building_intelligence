@@ -9,6 +9,7 @@ import { ProjectMembers } from '../components/Members/ProjectMembers'
 import { CadastrePanel } from '../components/Cadastre/CadastrePanel'
 import { Chat } from '../components/Chat/Chat'
 import { CarbonDashboard } from '../components/CarbonDashboard/CarbonDashboard'
+import { ProjectCorpora } from '../components/Corpora/ProjectCorpora'
 import { FileList } from '../components/FileList/FileList'
 import { FileUpload } from '../components/FileList/FileUpload'
 import { LoadMore } from '../components/ui/LoadMore'
@@ -19,7 +20,7 @@ import { isModuleEnabled } from '../services/modules'
 import { projectRoleLabel, projectRoleOf, tenantRoleLabel } from '../services/permissions'
 import type { PipelineStatus } from '../types'
 
-type DetailTab = 'cadastre' | 'files' | 'chat' | 'carbon' | 'members'
+type DetailTab = 'cadastre' | 'files' | 'chat' | 'carbon' | 'corpora' | 'members'
 
 /** Project tabs; `module` names the backend module (ADR 0003) a tab belongs to, none for core tabs. */
 const TABS: { id: DetailTab; label: string; module?: string }[] = [
@@ -27,6 +28,7 @@ const TABS: { id: DetailTab; label: string; module?: string }[] = [
   { id: 'files', label: 'Files' },
   { id: 'chat', label: 'Chat' },
   { id: 'carbon', label: 'Carbon', module: 'carbon' },
+  { id: 'corpora', label: 'Norms', module: 'corpora' },
   { id: 'members', label: 'Members' },
 ]
 
@@ -168,6 +170,7 @@ export function ProjectDetail(): JSX.Element {
       {activeTab === 'carbon' && (
         <CarbonDashboard projectId={projectId} />
       )}
+      {activeTab === 'corpora' && <ProjectCorpora projectId={projectId} />}
       {activeTab === 'members' && <ProjectMembers projectId={projectId} />}
     </section>
   )

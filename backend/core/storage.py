@@ -3,8 +3,9 @@
 Layout under `settings.STORAGE_ROOT`:
 
     tenants/<tenant uuid>/projects/<project id>/files/<file id>_<sanitized name>
+    tenants/<tenant uuid>/corpora/<corpus id>/files/<file id>_<sanitized name>   (licensed corpora)
 
-The database stores that relative path as `files.storage_key`. Every function takes the tenant
+The database stores that relative path as `files.storage_key` (`corpus_files.storage_key`). Every function takes the tenant
 id first and resolves paths under `tenants/<tenant uuid>/`, refusing any key or computed path that
 escapes it (traversal, symlinks, another tenant's key). The `file_id` prefix makes stored names
 unique, so same-name uploads never overwrite each other.
@@ -46,7 +47,9 @@ EXTENSION_SOURCE_TYPES: dict[str, SourceType] = {".pdf": SourceType.PDF, ".ifc":
 _UNSAFE_FILENAME_CHARS = re.compile(r"[^\w.() -]+")
 _TENANTS_DIRNAME = "tenants"
 _PROJECTS_DIRNAME = "projects"
+_CORPORA_DIRNAME = "corpora"
 _LEGACY_PROJECTS_DIRNAME = "projects"
+_CORPORA_DIRNAME = "corpora"
 
 
 class UploadRejectedError(ValueError):
@@ -152,19 +155,42 @@ def project_files_dir(tenant_id: UUID | str, project_id: int | str) -> Path:
     return tenant_root(tenant_id) / _PROJECTS_DIRNAME / _numeric_key(project_id, "Project id") / "files"
 
 
-def build_storage_key(tenant_id: UUID | str, project_id: int | str, file_id: int | str, filename: str) -> str:
-    """Relative key `tenants/<t>/projects/<p>/files/<file id>_<name>` stored in `files.storage_key`."""
+def corpus_files_dir(tenant_id: UUID | str, corpus_id: int | str) -> Path:
+    """`tenants/<tenant>/corpora/<corpus>/files` under the storage root (licensed corpora)."""
+    return tenant_root(tenant_id) / _CORPORA_DIRNAME / _numeric_key(corpus_id, "Corpus id") / "files"
+
+
+def _owner_files_dir(tenant_id: UUID | str, owner_dir: str, owner_id: int | str) -> Path:
+    if owner_dir == _CORPORA_DIRNAME:
+        return corpus_files_dir(tenant_id, owner_id)
+    return project_files_dir(tenant_id, owner_id)
+
+
+def _build_key(tenant_id: UUID | str, owner_dir: str, owner_id: int | str, file_id: int | str, filename: str) -> str:
+    if owner_dir not in {_PROJECTS_DIRNAME, _CORPORA_DIRNAME}:
+        raise StoragePathError("Unknown storage owner.")
+    label = "Corpus id" if owner_dir == _CORPORA_DIRNAME else "Project id"
     name = _validate_filename(filename)
     return "/".join(
         (
             _TENANTS_DIRNAME,
             _tenant_key(tenant_id),
-            _PROJECTS_DIRNAME,
-            _numeric_key(project_id, "Project id"),
+            owner_dir,
+            _numeric_key(owner_id, label),
             "files",
             f"{_numeric_key(file_id, 'File id')}_{name}",
         )
     )
+
+
+def build_storage_key(tenant_id: UUID | str, project_id: int | str, file_id: int | str, filename: str) -> str:
+    """Relative key `tenants/<t>/projects/<p>/files/<file id>_<name>` stored in `files.storage_key`."""
+    return _build_key(tenant_id, _PROJECTS_DIRNAME, project_id, file_id, filename)
+
+
+def build_corpus_storage_key(tenant_id: UUID | str, corpus_id: int | str, file_id: int | str, filename: str) -> str:
+    """Relative key `tenants/<t>/corpora/<c>/files/<file id>_<name>` (`corpus_files.storage_key`)."""
+    return _build_key(tenant_id, _CORPORA_DIRNAME, corpus_id, file_id, filename)
 
 
 def resolve_storage_key(tenant_id: UUID | str, storage_key: str) -> Path:
@@ -195,11 +221,12 @@ class StagedUpload:
     """An accepted upload in a temporary file, waiting for its file id (`commit_upload`)."""
 
     tenant_id: str
-    project_id: str
+    project_id: str  # owner id: a project id, or a corpus id when `owner_dir` is "corpora"
     filename: str  # sanitized display name
     source_type: SourceType
     temp_path: Path
     sha256: str | None = None  # hex SHA-256 of the stored bytes
+    owner_dir: str = _PROJECTS_DIRNAME
 
 
 async def save_upload(
@@ -222,13 +249,63 @@ async def save_upload(
     Raises:
         UploadRejectedError (400), UploadTooLargeError (413), UnsupportedUploadError (415).
     """
+    return await _stage_upload(
+        tenant_id,
+        _PROJECTS_DIRNAME,
+        project_id,
+        filename,
+        read,
+        max_bytes=max_bytes,
+        allowed_extensions=allowed_extensions,
+        chunk_size=chunk_size,
+        max_filename_length=max_filename_length,
+    )
+
+
+async def save_corpus_upload(
+    tenant_id: UUID | str,
+    corpus_id: int | str,
+    filename: str,
+    read: Callable[[int], Awaitable[bytes]],
+    *,
+    max_bytes: int,
+    allowed_extensions: Iterable[str],
+    chunk_size: int = 1024 * 1024,
+    max_filename_length: int = 200,
+) -> StagedUpload:
+    """`save_upload` for a licensed corpus document (`tenants/<t>/corpora/<c>/files`)."""
+    return await _stage_upload(
+        tenant_id,
+        _CORPORA_DIRNAME,
+        corpus_id,
+        filename,
+        read,
+        max_bytes=max_bytes,
+        allowed_extensions=allowed_extensions,
+        chunk_size=chunk_size,
+        max_filename_length=max_filename_length,
+    )
+
+
+async def _stage_upload(
+    tenant_id: UUID | str,
+    owner_dir: str,
+    owner_id: int | str,
+    filename: str,
+    read: Callable[[int], Awaitable[bytes]],
+    *,
+    max_bytes: int,
+    allowed_extensions: Iterable[str],
+    chunk_size: int,
+    max_filename_length: int,
+) -> StagedUpload:
     safe_filename = sanitize_filename(filename, max_filename_length)
     suffix = Path(safe_filename).suffix.lower()
     allowed = sorted({extension.lower() for extension in allowed_extensions})
     if suffix not in allowed:
         raise UnsupportedUploadError(f"File type not allowed. Accepted: {', '.join(allowed)}.")
 
-    output_dir = project_files_dir(tenant_id, project_id)
+    output_dir = _owner_files_dir(tenant_id, owner_dir, owner_id)
     output_dir.mkdir(parents=True, exist_ok=True)
     temp_path = _confined(output_dir, output_dir / f".upload-{uuid.uuid4().hex}.part")
     size = 0
@@ -258,15 +335,15 @@ async def save_upload(
         temp_path.unlink(missing_ok=True)
         raise
     return StagedUpload(
-        _tenant_key(tenant_id), str(project_id), safe_filename, detected, temp_path, digest.hexdigest()
+        _tenant_key(tenant_id), str(owner_id), safe_filename, detected, temp_path, digest.hexdigest(), owner_dir
     )
 
 
 def commit_upload(staged: StagedUpload, file_id: int) -> tuple[str, Path]:
     """Give a staged upload its final name `<file_id>_<name>`; return (storage key, path)."""
-    storage_key = build_storage_key(staged.tenant_id, staged.project_id, file_id, staged.filename)
+    storage_key = _build_key(staged.tenant_id, staged.owner_dir, staged.project_id, file_id, staged.filename)
     final_path = resolve_storage_key(staged.tenant_id, storage_key)
-    _confined(project_files_dir(staged.tenant_id, staged.project_id), final_path)
+    _confined(_owner_files_dir(staged.tenant_id, staged.owner_dir, staged.project_id), final_path)
     with open(final_path, "xb"):  # never overwrite: file ids are unique, so this only guards bugs
         pass
     os.replace(staged.temp_path, final_path)
@@ -326,6 +403,13 @@ def delete_project(tenant_id: UUID | str, project_id: int | str) -> None:
     if project_dir.resolve().is_relative_to(tenant_root(tenant_id).resolve()):
         shutil.rmtree(project_dir, ignore_errors=True)
     shutil.rmtree(legacy_project_files_dir(project_id).parent, ignore_errors=True)
+
+
+def delete_corpus(tenant_id: UUID | str, corpus_id: int | str) -> None:
+    """Delete every stored file of one licensed corpus: `tenants/<t>/corpora/<c>`."""
+    corpus_dir = corpus_files_dir(tenant_id, corpus_id).parent
+    if corpus_dir.resolve().is_relative_to(tenant_root(tenant_id).resolve()):
+        shutil.rmtree(corpus_dir, ignore_errors=True)
 
 
 # --------------------------------------------------------------------------- legacy layout

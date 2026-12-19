@@ -13,6 +13,10 @@ function truncateWords(text: string, maxWords = 50): string {
 }
 
 function sourceMeta(source: SourceChunk): string {
+  if (source.corpus) {
+    const licence = [source.corpus.licence_name, source.corpus.licensor].filter(Boolean).join(', ')
+    return `${source.corpus.corpus_name} (licensed corpus; licence: ${licence})`
+  }
   if (typeof source.page === 'number') {
     return `Page ${source.page}`
   }
@@ -32,7 +36,7 @@ export function SourceList({ sources }: SourceListProps): JSX.Element {
       {sources.map((source, index) => (
         <article key={`${source.source_id}-${index}`} className="rounded-lg border border-slate-200 bg-slate-50 p-3">
           <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-            {source.source_type.toUpperCase()} - {sourceMeta(source)}
+            {source.corpus ? 'NORM' : source.source_type.toUpperCase()} - {sourceMeta(source)}
           </p>
           <p className="mt-2 text-xs text-slate-700">{truncateWords(source.text, 50)}</p>
           <p className="mt-2 text-[11px] text-slate-500">

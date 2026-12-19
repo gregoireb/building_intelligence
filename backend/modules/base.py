@@ -41,6 +41,8 @@ class ToolContext:
     conn: Connection
     tenant: TenantContext
     project_id: int
+    # The tenant's enabled module keys (None: unknown, tools read them when they need them).
+    modules: frozenset[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)

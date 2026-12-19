@@ -266,6 +266,7 @@ The citation-grounded QA evaluation harness (retrieval recall@k/MRR, opt-in answ
 | `UPLOAD_SCAN_ON_ERROR` | `auto` | Scanner down: `auto` (reject in staging/prod, accept in dev), `reject` or `accept` |
 | `PARSER_SANDBOX_ENABLED` | `true` | Parse PDF/IFC files in a child process limited by `PARSER_SANDBOX_CPU_SECONDS`, `PARSER_SANDBOX_MEMORY_MB` and `PIPELINE_TIMEOUT_SECONDS` |
 | `APP_UID` / `APP_GID` | `10001` | Docker build args: non-root backend user owning `./data` (use `id -u` / `id -g` on Linux) |
+| `CORPUS_UPLOAD_EXTENSIONS` | `.pdf` | Accepted licensed-corpus documents (module `corpora`) |
 | `RATE_LIMIT_ENABLED` | `true` | Per-user limits on chat and uploads |
 | `PAGINATION_DEFAULT_LIMIT` / `PAGINATION_MAX_LIMIT` | `100` / `500` | Page size of the list endpoints when `limit` is omitted / largest `limit` accepted |
 

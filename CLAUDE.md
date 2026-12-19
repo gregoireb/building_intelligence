@@ -100,6 +100,19 @@ GET    /api/v1/auth/mfa/passkeys
 POST   /api/v1/auth/mfa/passkeys/register/options
 POST   /api/v1/auth/mfa/passkeys
 DELETE /api/v1/auth/mfa/passkeys/{passkey_id}
+
+GET    /api/v1/projects/{id}/corpora
+PUT    /api/v1/projects/{id}/corpora/{corpus_id}
+DELETE /api/v1/projects/{id}/corpora/{corpus_id}
+
+POST   /api/v1/corpora
+GET    /api/v1/corpora
+GET    /api/v1/corpora/{corpus_id}
+PATCH  /api/v1/corpora/{corpus_id}
+DELETE /api/v1/corpora/{corpus_id}
+POST   /api/v1/corpora/{corpus_id}/files
+GET    /api/v1/corpora/{corpus_id}/files
+DELETE /api/v1/corpora/{corpus_id}/files/{corpus_file_id}
 GET    /health
 ```
 

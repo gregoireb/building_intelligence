@@ -67,6 +67,7 @@ class Case:
     kind: str
     body: dict[str, Any] = field(default_factory=dict)  # request kwargs (json, files, params)
     covered_by: tuple[str, ...] = ()  # "module::test" references for pre_login routes
+    statuses: tuple[int, ...] = ()  # tenant kind: accepted statuses when not just 2xx
 
 
 def _upload() -> dict[str, Any]:
@@ -108,6 +109,21 @@ ISOLATION_CASES: dict[tuple[str, str], Case] = {
     ("GET", "/api/v1/projects/{project_id}/carbon"): Case("project"),
     ("GET", "/api/v1/projects/{project_id}/cadastre"): Case("project"),
     ("GET", "/api/v1/projects/{project_id}/cadastre/kml"): Case("project"),
+    # licensed corpora (module enabled for both tenants by the fixture)
+    ("GET", "/api/v1/corpora"): Case("tenant"),
+    # Called once per identity of A: the second creation is a name conflict within A (409).
+    ("POST", "/api/v1/corpora"): Case(
+        "tenant", {"json": {"name": "A norms", "licence_name": "A licence"}}, statuses=(201, 409)
+    ),
+    ("GET", "/api/v1/corpora/{corpus_id}"): Case("tenant_object"),
+    ("PATCH", "/api/v1/corpora/{corpus_id}"): Case("tenant_object", {"json": {"licence_notes": "pwned"}}),
+    ("DELETE", "/api/v1/corpora/{corpus_id}"): Case("tenant_object"),
+    ("POST", "/api/v1/corpora/{corpus_id}/files"): Case("tenant_object", _upload()),
+    ("GET", "/api/v1/corpora/{corpus_id}/files"): Case("tenant_object"),
+    ("DELETE", "/api/v1/corpora/{corpus_id}/files/{corpus_file_id}"): Case("tenant_object"),
+    ("GET", "/api/v1/projects/{project_id}/corpora"): Case("project"),
+    ("PUT", "/api/v1/projects/{project_id}/corpora/{corpus_id}"): Case("project"),
+    ("DELETE", "/api/v1/projects/{project_id}/corpora/{corpus_id}"): Case("project"),
     # tenant administration
     ("GET", "/api/v1/modules"): Case("tenant"),
     ("PUT", "/api/v1/admin/modules/{module_key}"): Case("tenant", {"json": {"enabled": True}}),
@@ -274,6 +290,7 @@ def world(
 
     monkeypatch.setattr("backend.api.routes.chat.run_chat_graph", _fake_chat)
     monkeypatch.setattr("backend.api.routes.files._run_ingestion_task", _no_ingestion)
+    monkeypatch.setattr("backend.api.routes.corpora._run_corpus_ingestion_task", _no_ingestion)
     monkeypatch.setattr("backend.modules.cadastre.hooks.ingest_project_address", lambda **_kw: {"status": "skipped"})
     with get_connection(empty_database.owner_url) as owner:
         set_tenant_name(owner, "tenant-b", f"Tenant B {CANARY}")
@@ -313,6 +330,19 @@ def world(
         _ok(client.post("/api/v1/admin/role-mappings", json={"idp_value": f"group-{CANARY}", "tenant_role": "auditor"}, headers=bob))
         invitation = _ok(client.post("/api/v1/admin/invitations", json={"email": f"invitee-{CANARY}@b.example"}, headers=bob))
         ids["invitation_id"] = invitation["id"]
+        # Licensed corpora: B's corpus (canary in name, licence and document) enabled on B's project.
+        _ok(client.put("/api/v1/admin/modules/corpora", json={"enabled": True}, headers=alice))
+        _ok(client.put("/api/v1/admin/modules/corpora", json={"enabled": True}, headers=bob))
+        ids["a_corpus"] = str(_ok(client.post("/api/v1/corpora", json={"name": "A norms 0", "licence_name": "A"}, headers=alice))["id"])
+        corpus_b = _ok(client.post(
+            "/api/v1/corpora",
+            json={"name": f"Norms {CANARY}", "licence_name": f"Licence {CANARY}", "licensor": CANARY, "licence_notes": CANARY},
+            headers=bob,
+        ))
+        ids["corpus_id"] = str(corpus_b["id"])
+        upload_b = {"files": {"uploaded_file": (f"norm-{CANARY}.pdf", PDF_BYTES, "application/pdf")}}
+        ids["corpus_file_id"] = str(_ok(client.post(f"/api/v1/corpora/{ids['corpus_id']}/files", headers=bob, **upload_b))["id"])
+        _ok(client.put(f"/api/v1/projects/{ids['project_id']}/corpora/{ids['corpus_id']}", headers=bob))
         chat_tenants.clear()
         yield World(client, empty_database, two_tenants, alice, ada, bob, ids, chat_tenants)
 
@@ -408,12 +438,15 @@ def test_tenant_a_cannot_reach_tenant_b_through_any_route(world: World) -> None:
                 # B's project (and B's file, member).
                 check(method, path, case, {404}, headers)
                 # A's own project addressing B's file or member.
-                if "{file_id}" in path or "{user_id}" in path or "{message_id}" in path:
+                if any(f"{{{key}}}" in path for key in ("file_id", "user_id", "message_id", "corpus_id")):
                     check(method, path, case, {404}, headers, project_id=world.ids["a_project"])
             elif case.kind == "tenant_object":
                 check(method, path, case, {404}, headers)
+                # A's own corpus addressing B's corpus document.
+                if "{corpus_file_id}" in path:
+                    check(method, path, case, {404}, headers, corpus_id=world.ids["a_corpus"])
             elif case.kind in {"tenant", "identity"}:
-                check(method, path, case, None, headers)
+                check(method, path, case, set(case.statuses) or None, headers)
             else:  # pre_login: whatever the outcome, nothing of B
                 check(method, path, case, set(range(200, 500)), headers)
 
@@ -463,8 +496,11 @@ def test_tenant_lists_show_only_the_callers_tenant(world: World) -> None:
         "/api/v1/admin/invitations",
         "/api/v1/admin/audit-events",
         "/api/v1/admin/audit-events/export",
+        "/api/v1/corpora",
+        f"/api/v1/projects/{world.ids['a_project']}/corpora",
     ):
         assert CANARY not in client.get(path, headers=alice).text, path
+    assert CANARY in client.get("/api/v1/corpora", headers=world.bob).text
     # Bob does see his own data: the checks above are not vacuous.
     assert CANARY in client.get("/api/v1/admin/audit-events", headers=world.bob).text
     assert CANARY in client.get("/api/v1/admin/audit-events/export", headers=world.bob).text

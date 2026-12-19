@@ -247,7 +247,15 @@ def test_provenance_bundle_json(monkeypatch, database_url: str, default_tenant) 
         assert source["file"]["sha256"] == sha256(PDF_BYTES).hexdigest()
         assert source["file"]["sha256_source"] == "recorded_at_upload"
         assert bundle["other_sources"] == [
-            {"text": "", "source_type": "sql_metrics", "source_id": "unknown", "page": None, "storey": None, "score": None}
+            {
+                "text": "",
+                "source_type": "sql_metrics",
+                "source_id": "unknown",
+                "page": None,
+                "storey": None,
+                "score": None,
+                "corpus": None,
+            }
         ]
 
         # A chunk edited after the answer is flagged.

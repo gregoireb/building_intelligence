@@ -91,12 +91,13 @@ def client(database_url: str, default_tenant, monkeypatch: pytest.MonkeyPatch): 
 
 def test_modules_listing_and_me_access(client: TestClient) -> None:
     modules = {m["key"]: m for m in client.get("/api/v1/modules").json()}
-    assert sorted(modules) == ALL
+    assert sorted(modules) == sorted([*ALL, "corpora"])
     assert (
         modules["core"]["core"]
         and modules["carbon"]["enabled"]
         and modules["cadastre"]["enabled"]
     )
+    assert modules["corpora"]["enabled"] is False  # opt-in (licensed content)
     assert modules["carbon"]["tools"] == ["carbon_summary"]
     assert client.get("/api/v1/me/access").json()["modules"] == ALL
 
@@ -375,6 +376,7 @@ def test_cli_lists_and_toggles_modules(
         "core": ["enabled", "core"],
         "carbon": ["enabled", "tenant"],
         "cadastre": ["disabled", "tenant"],
+        "corpora": ["disabled", "default"],
     }
     assert (
         tenants_cli(

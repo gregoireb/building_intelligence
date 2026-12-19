@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from backend.api.schemas.corpus import CorpusCitation
 from backend.core.config import settings
 
 
@@ -28,6 +29,10 @@ class SourceChunk(BaseModel):
     score: float | None = Field(
         default=None,
         description="Optional retrieval similarity score normalized to [0, 1].",
+    )
+    corpus: CorpusCitation | None = Field(
+        default=None,
+        description="Set when the chunk comes from a licensed corpus (`source_type` `corpus_chunk`): corpus name and licence.",
     )
 
 
