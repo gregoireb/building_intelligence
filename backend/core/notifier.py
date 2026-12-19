@@ -14,7 +14,9 @@ Tests or other integrations install their own with `set_notifier(...)`.
 
 Callers send from a background task (`BackgroundTasks.add_task(get_notifier().send, ...)`), after
 the response: delivery never blocks or fails a request. `SMTPNotifier.send` never raises; it
-logs failures without the link or token.
+logs failures without the link or token and queues the email for retry
+(`backend.core.email_queue`, EMAIL_RETRY_*). A notifier with a `deliver_notification` method
+(raising on failure) is what the retry housekeeping uses.
 
 Links carry the token in the URL fragment (`#token=...`): browsers never send fragments to
 servers, so the token stays out of access logs and `Referer` headers. Never log these links.
@@ -144,9 +146,13 @@ class SMTPNotifier:
                 smtp.login(self.username, self.password)
             smtp.send_message(message)
 
+    def deliver_notification(self, notification: Notification) -> None:
+        """Send one notification; raises on failure (used by the retry queue)."""
+        self.deliver(build_message(notification, sender=self.sender))
+
     def send(self, notification: Notification) -> None:
         try:
-            self.deliver(build_message(notification, sender=self.sender))
+            self.deliver_notification(notification)
         except Exception as exc:  # noqa: BLE001 - runs after the response; log, never leak
             # Neither the message nor the exception text: they could quote the link.
             logger.error(
@@ -155,6 +161,9 @@ class SMTPNotifier:
                 type(exc).__name__,
                 f", SMTP {exc.smtp_code}" if isinstance(exc, smtplib.SMTPResponseException) else "",
             )
+            from backend.core.email_queue import enqueue_failed  # noqa: PLC0415 - avoid an import cycle
+
+            enqueue_failed(notification, exc)
             return
         logger.info("Email notification '%s' sent.", notification.kind)
 

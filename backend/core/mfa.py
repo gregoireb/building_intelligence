@@ -138,27 +138,41 @@ def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
-def encrypt_secret(secret: str, user_id: uuid.UUID) -> str:
+def seal(plaintext: bytes, associated_data: bytes) -> str:
+    """AES-256-GCM with the current key: `v1.<key id>.<base64url(nonce || ciphertext || tag)>`."""
     keyring = get_mfa_keyring()
     nonce = os.urandom(12)
-    sealed = AESGCM(keyring.current).encrypt(nonce, secret.encode("ascii"), user_id.bytes)
+    sealed = AESGCM(keyring.current).encrypt(nonce, plaintext, associated_data)
     return f"{CIPHERTEXT_VERSION}.{keyring.current_id}.{_b64url(nonce + sealed)}"
 
 
-def decrypt_secret(ciphertext: str, user_id: uuid.UUID) -> tuple[str, bool]:
-    """(secret, encrypted with a previous key) — the caller re-encrypts in the second case."""
+def unseal(ciphertext: str, associated_data: bytes) -> tuple[bytes, bool]:
+    """(plaintext, sealed with a previous key); SecretDecryptionError when it cannot be opened."""
     keyring = get_mfa_keyring()
     version, _, rest = ciphertext.partition(".")
     kid, _, payload = rest.partition(".")
     key = keyring.keys.get(kid)
     if version != CIPHERTEXT_VERSION or key is None:
-        raise SecretDecryptionError("The MFA secret was encrypted with an unknown key.")
+        raise SecretDecryptionError("The secret was encrypted with an unknown key.")
     try:
         raw = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
-        secret = AESGCM(key).decrypt(raw[:12], raw[12:], user_id.bytes).decode("ascii")
+        plaintext = AESGCM(key).decrypt(raw[:12], raw[12:], associated_data)
     except (InvalidTag, binascii.Error, ValueError) as exc:
+        raise SecretDecryptionError("The secret cannot be decrypted.") from exc
+    return plaintext, kid != keyring.current_id
+
+
+def encrypt_secret(secret: str, user_id: uuid.UUID) -> str:
+    return seal(secret.encode("ascii"), user_id.bytes)
+
+
+def decrypt_secret(ciphertext: str, user_id: uuid.UUID) -> tuple[str, bool]:
+    """(secret, encrypted with a previous key) — the caller re-encrypts in the second case."""
+    try:
+        plaintext, previous = unseal(ciphertext, user_id.bytes)
+        return plaintext.decode("ascii"), previous
+    except UnicodeDecodeError as exc:
         raise SecretDecryptionError("The MFA secret cannot be decrypted.") from exc
-    return secret, kid != keyring.current_id
 
 
 # --------------------------------------------------------------------------- TOTP

@@ -52,6 +52,8 @@ def test_periodic_purge_survives_failures(monkeypatch: pytest.MonkeyPatch) -> No
             raise asyncio.CancelledError
 
     monkeypatch.setattr(auth_housekeeping, "purge", fake_purge)
+    monkeypatch.setattr(auth_housekeeping, "retry_emails", lambda: None)
+    monkeypatch.setattr(auth_housekeeping.settings, "EMAIL_RETRY_INTERVAL_SECONDS", 3600)
     monkeypatch.setattr(auth_housekeeping.asyncio, "sleep", fake_sleep)
 
     async def inline(function, *args):  # noqa: ANN001, ANN202
@@ -63,3 +65,31 @@ def test_periodic_purge_survives_failures(monkeypatch: pytest.MonkeyPatch) -> No
     assert (
         len(calls) == 3 and sleeps[1:] == [3600, 3600, 3600] and 1 <= sleeps[0] <= 300
     )
+
+
+def test_periodic_loop_retries_emails_between_purges(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    sleeps: list[float] = []
+
+    def fake_retry() -> None:
+        events.append("retry")
+        if events.count("retry") == 1:
+            raise RuntimeError("database down")
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        if len(sleeps) > 5:
+            raise asyncio.CancelledError
+
+    async def inline(function, *args):  # noqa: ANN001, ANN202
+        return function(*args)
+
+    monkeypatch.setattr(auth_housekeeping, "purge", lambda: events.append("purge"))
+    monkeypatch.setattr(auth_housekeeping, "retry_emails", fake_retry)
+    monkeypatch.setattr(auth_housekeeping.settings, "EMAIL_RETRY_INTERVAL_SECONDS", 60)
+    monkeypatch.setattr(auth_housekeeping.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(auth_housekeeping.asyncio, "to_thread", inline)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(auth_housekeeping.run_periodic_purge(120))
+    assert sleeps[1:] == [60] * 5
+    assert events == ["purge", "retry", "retry", "purge", "retry", "retry", "purge", "retry"]

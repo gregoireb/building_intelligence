@@ -41,7 +41,7 @@ APPEND_ONLY_TABLE_NAMES: tuple[str, ...] = ("audit_events",)
 # Shared tables read before the tenant is known (no RLS). The runtime role may only read
 # READ_ONLY_TABLE_NAMES; tenants are managed by the owner role (`python -m backend.tenants`).
 READ_ONLY_TABLE_NAMES: tuple[str, ...] = ("tenants", "tenant_identities")
-# Shared credential tables of local accounts (migrations 0008 and 0009, MFA): the runtime role has no privilege
+# Shared credential tables of local accounts (migrations 0008, 0009 MFA and 0017 email retry queue): the runtime role has no privilege
 # at all on them; it reaches them only through the `local_auth_*` SECURITY DEFINER functions.
 PRIVATE_TABLE_NAMES: tuple[str, ...] = (
     "local_credentials",
@@ -51,6 +51,7 @@ PRIVATE_TABLE_NAMES: tuple[str, ...] = (
     "local_mfa_totp",
     "local_mfa_recovery_codes",
     "local_mfa_challenges",
+    "local_email_outbox",
 )
 SHARED_TABLE_NAMES: tuple[str, ...] = (*READ_ONLY_TABLE_NAMES, "users", "user_identities", *PRIVATE_TABLE_NAMES)
 TABLE_NAMES: tuple[str, ...] = (*TENANT_TABLE_NAMES, *SHARED_TABLE_NAMES)

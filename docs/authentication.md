@@ -459,7 +459,8 @@ longer than `AUTH_PURGE_RETENTION_DAYS` (7):
   (with their tokens), and rotated refresh tokens of live sessions once expired;
 - used or expired password-reset tokens;
 - accepted, revoked or expired invitations (every tenant, under row-level security; the audit log
-  keeps their history).
+  keeps their history);
+- expired emails of the [retry queue](#email-retry-queue) (no retention).
 
 It runs with the runtime role (`DATABASE_URL`; `--database-url` to override) and can be scheduled
 (cron, Kubernetes CronJob). Alternatively `AUTH_PURGE_INTERVAL_SECONDS > 0` runs it inside the API
@@ -485,7 +486,31 @@ invitation, password reset, MFA reset and a generic security notice (`Notificati
 Sending happens in a background task after the response, so it never delays or fails the request
 (a reset request answers `202` whatever happens). Failures are logged with the notification kind
 and the exception class (plus the SMTP code), never the link, the token or the message; the
-client is not told. `SMTP_TIMEOUT_SECONDS` (10) bounds each attempt; there is no retry queue.
+client is not told. `SMTP_TIMEOUT_SECONDS` (10) bounds each attempt; failed deliveries go to the
+retry queue.
+
+### Email retry queue
+
+When the SMTP relay cannot take a message (connection error, timeout, `4xx`/`5xx`), the notifier
+stores it in `local_email_outbox` (core/0017) and the housekeeping retries it with exponential
+backoff: `EMAIL_RETRY_BASE_SECONDS` (60) after the first failure, doubling up to
+`EMAIL_RETRY_MAX_DELAY_SECONDS` (3600), at most `EMAIL_RETRY_MAX_ATTEMPTS` (5) retries; then the
+email is dropped (logged). `EMAIL_RETRY_MAX_ATTEMPTS=0` disables the queue.
+
+- **Who retries**: the periodic housekeeping of the API (`AUTH_PURGE_INTERVAL_SECONDS > 0`) runs
+  the retry every `EMAIL_RETRY_INTERVAL_SECONDS` (60) and the purge at its own interval; or
+  schedule `python -m backend.auth_maintenance retry-emails`. A separate advisory lock runs one
+  retry at a time across replicas. Only the `smtp` notifier is retried (`console`/`none` never
+  queue anything).
+- **Secrets**: the payload (recipient, link carrying the one-time token, message) is sealed with
+  the MFA encryption key (`LOCAL_AUTH_MFA_ENCRYPTION_KEY*`, AES-256-GCM, the row id as associated
+  data); only the kind, the attempt count, the schedule and the error class are in clear. A queued
+  email expires with its link (`expires_at` of the invitation or reset) and at the latest
+  `EMAIL_RETRY_MAX_AGE_SECONDS` (one day) after the failure: expired rows are never sent and the
+  purge deletes them without retention. A row that no longer decrypts (ephemeral development key
+  after a restart, retired key) is dropped.
+- **Access**: like the credential tables, the runtime role has no privilege on the table; it uses
+  the `local_auth_email_*` SECURITY DEFINER functions.
 
 ### "New sign-in" security email
 
@@ -676,8 +701,7 @@ restart has the same effect): set one even locally if you keep enrolled accounts
   is there to build on).
 - The admin UI does not expose the MFA reset, the tenant MFA policy or a member's sessions yet
   (API and CLI only).
-- No self-service sign-up (invitations only). No retry queue for emails: a failed delivery is
-  logged and the user asks again (reset) or the admin re-invites.
+- No self-service sign-up (invitations only).
 - No admin endpoint to disable a user account globally (`users.status`); tenant admins disable the
   membership instead (immediate effect) and can revoke the user's sessions.
 - Rate limits are per worker process with the default `memory` store; set `RATE_LIMIT_STORE=redis` for several workers or replicas (auth endpoints then fail closed when Redis is down in staging/prod; see [security.md](security.md#bucket-store-rate_limit_store)).

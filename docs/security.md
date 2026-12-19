@@ -216,7 +216,9 @@ Details and API contract: [authentication.md](authentication.md#local-accounts).
   full address.
 - **Housekeeping**: `python -m backend.auth_maintenance purge` or `AUTH_PURGE_INTERVAL_SECONDS`
   delete dead sessions, used reset tokens and finished invitations after
-  `AUTH_PURGE_RETENTION_DAYS`; an advisory lock serializes replicas.
+  `AUTH_PURGE_RETENTION_DAYS`; an advisory lock serializes replicas. Failed emails are retried
+  with backoff from an encrypted queue whose rows expire with their links
+  ([email retry queue](authentication.md#email-retry-queue)).
 - **Email**: `LOCAL_AUTH_NOTIFIER=smtp` sends links over STARTTLS or implicit TLS with certificate
   verification, from a background task; failures are logged without links or tokens and never
   reach the client.
@@ -371,7 +373,7 @@ as blobs, never through plain links.
 |------|-----------|
 | Hardening of tenant isolation: RLS (or `SECURITY DEFINER` lookups) on the tenant registry, break-glass `bi_ops` role | [ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md) |
 | Project-membership RLS policies (defence in depth behind the API checks); verification module using the sign-off hook | [ADR 0002](adr/0002-role-based-access-control.md) |
-| Local accounts: WebAuthn / passkeys, email retry queue, admin UI for MFA reset / MFA policy / member sessions | [authentication.md](authentication.md#limitations-and-follow-ups) |
+| Local accounts: WebAuthn / passkeys, admin UI for MFA reset / MFA policy / member sessions | [authentication.md](authentication.md#limitations-and-follow-ups) |
 | Audit log retention policy and export | ADR 0002 |
 | Per-module enablement so disabled features are unreachable | [ADR 0003](adr/0003-module-registry.md) |
 | Pagination on list endpoints | - |

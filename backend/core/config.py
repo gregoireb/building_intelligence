@@ -304,6 +304,18 @@ class Settings(BaseSettings):
     # from the same User-Agent and IP prefix (not for the very first session), `always` at every
     # sign-in, `off` never. Sent in the background: a delivery failure never blocks the sign-in.
     LOCAL_AUTH_SIGNIN_NOTICE: Literal["new_client", "always", "off"] = "new_client"
+    # Email retry queue (backend/core/email_queue.py): an email the SMTP relay refused or could
+    # not take is stored encrypted and retried up to EMAIL_RETRY_MAX_ATTEMPTS times (0 disables
+    # the queue), first after EMAIL_RETRY_BASE_SECONDS, then doubling up to
+    # EMAIL_RETRY_MAX_DELAY_SECONDS. A queued email expires with its link, and at the latest
+    # EMAIL_RETRY_MAX_AGE_SECONDS after the first failure. The periodic housekeeping retries every
+    # EMAIL_RETRY_INTERVAL_SECONDS (when AUTH_PURGE_INTERVAL_SECONDS > 0); otherwise schedule
+    # `python -m backend.auth_maintenance retry-emails`.
+    EMAIL_RETRY_MAX_ATTEMPTS: int = 5
+    EMAIL_RETRY_BASE_SECONDS: int = 60
+    EMAIL_RETRY_MAX_DELAY_SECONDS: int = 3_600
+    EMAIL_RETRY_MAX_AGE_SECONDS: int = 86_400
+    EMAIL_RETRY_INTERVAL_SECONDS: int = 60
 
     @property
     def migration_database_url(self) -> str:
@@ -457,6 +469,13 @@ class Settings(BaseSettings):
         """Purge interval and retention are non-negative."""
         if self.AUTH_PURGE_INTERVAL_SECONDS < 0 or self.AUTH_PURGE_RETENTION_DAYS < 0:
             raise ValueError("AUTH_PURGE_INTERVAL_SECONDS and AUTH_PURGE_RETENTION_DAYS must be >= 0.")
+        if self.EMAIL_RETRY_MAX_ATTEMPTS < 0 or min(
+            self.EMAIL_RETRY_BASE_SECONDS,
+            self.EMAIL_RETRY_MAX_DELAY_SECONDS,
+            self.EMAIL_RETRY_MAX_AGE_SECONDS,
+            self.EMAIL_RETRY_INTERVAL_SECONDS,
+        ) < 1:
+            raise ValueError("EMAIL_RETRY_MAX_ATTEMPTS must be >= 0 and the other EMAIL_RETRY_* settings >= 1.")
         return self
 
     @property

@@ -68,9 +68,10 @@ class PurgeCounts:
     refresh_tokens: int = 0
     reset_tokens: int = 0
     invitations: int = 0
+    emails: int = 0  # expired emails of the retry queue (core/0017)
 
     def total(self) -> int:
-        return self.sessions + self.refresh_tokens + self.reset_tokens + self.invitations
+        return self.sessions + self.refresh_tokens + self.reset_tokens + self.invitations + self.emails
 
 
 def purge_credentials(conn: Connection, retention_seconds: int) -> PurgeCounts:
