@@ -202,7 +202,7 @@ Full interactive documentation is available at `/docs` when the backend is runni
 
 All `/api/v1` routes require an OIDC bearer token when `AUTH_ENABLED=true` (`/health` stays open).
 See [docs/authentication.md](docs/authentication.md) for Keycloak and Microsoft Entra ID setup.
-Security headers, upload validation, rate limits and the production startup guard are described in
+Security headers, upload validation, malware scanning, sandboxed parsing, non-root containers, rate limits and the production startup guard are described in
 [docs/security.md](docs/security.md); report vulnerabilities as explained in [SECURITY.md](SECURITY.md).
 
 ## Tests
@@ -237,6 +237,10 @@ The citation-grounded QA evaluation harness (retrieval recall@k/MRR, opt-in answ
 | `VITE_AUTH_MODE` | auto | `oidc`, `local` (password accounts with optional TOTP MFA) or `both`; see [docs/authentication.md](docs/authentication.md) |
 | `ENVIRONMENT` | `dev` | `dev`, `test`, `staging` or `prod`; staging/prod refuse insecure settings at startup (see [docs/security.md](docs/security.md)) |
 | `MAX_UPLOAD_SIZE_MB` / `ALLOWED_UPLOAD_EXTENSIONS` | `100` / `.pdf,.ifc` | Upload limits |
+| `UPLOAD_SCAN` | `none` | `clamav`: scan uploads with clamd (`CLAMAV_HOST`, `CLAMAV_PORT`; `docker compose --profile clamav up -d clamav`); infected files are refused |
+| `UPLOAD_SCAN_ON_ERROR` | `auto` | Scanner down: `auto` (reject in staging/prod, accept in dev), `reject` or `accept` |
+| `PARSER_SANDBOX_ENABLED` | `true` | Parse PDF/IFC files in a child process limited by `PARSER_SANDBOX_CPU_SECONDS`, `PARSER_SANDBOX_MEMORY_MB` and `PIPELINE_TIMEOUT_SECONDS` |
+| `APP_UID` / `APP_GID` | `10001` | Docker build args: non-root backend user owning `./data` (use `id -u` / `id -g` on Linux) |
 | `RATE_LIMIT_ENABLED` | `true` | Per-user limits on chat and uploads |
 
 Changing `EMBEDDING_MODEL` changes the vector dimension: the backend refuses to start until the `chunk_embeddings` table is dropped and project chunks are re-embedded. See [.env.example](.env.example) for every setting.
