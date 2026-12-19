@@ -49,6 +49,11 @@ jobs:
         working-directory: backend
         run: uv run ruff check . --select F,E9
 
+      # Registry entries + installed Python packages (docs/security.md, licence registry).
+      - name: Licence check (registry, Python)
+        working-directory: backend
+        run: uv run python licence_check.py --skip-npm
+
       # ADR 0001 plan step 20: cross-tenant isolation (every /api/v1 route, X-Tenant spoofing,
       # forced RLS on every tenant_id table). Its own step so a regression is named in the checks.
       - name: Tenant isolation suite
@@ -77,5 +82,9 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
+      - uses: astral-sh/setup-uv@v6
+      # npm production packages (licences read from the lockfile and node_modules).
+      - name: Licence check (npm)
+        run: uv run --no-project --python 3.12 --with pyyaml python ../backend/licence_check.py --skip-python
       - run: npm run lint
       - run: npm run build

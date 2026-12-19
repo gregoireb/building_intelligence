@@ -1,0 +1,198 @@
+# Third-party data & model licence registry.
+#
+# Checked in CI by backend/licence_check.py (see docs/security.md, "Third-party licence registry").
+# The forbidden licence families (AGPL, SSPL, non-commercial, research- or educational-only) and
+# the blocked packages (Ultralytics) are defined in the checker, not here.
+#
+# entries     datasets, emission-factor databases, models, external services and runtime
+#             components that package metadata does not cover.
+#               kind: dataset | emission-factors | model | service | runtime
+#               status: in-use | rejected (rejected = evaluated and refused, kept for the record)
+#             An in-use entry with a forbidden licence or `commercial_use: false` fails the check
+#             unless it has an `exception` (reason + review_by date). Expired exceptions fail.
+# overrides   licence of a dependency whose package metadata declares none (needs a source URL).
+# exceptions  dependencies with a forbidden licence that are accepted for now
+#             (reason + review_by date). They are open risks, not approvals: see each reason.
+
+entries:
+  # --- Emission-factor databases ---------------------------------------------------------
+  - name: ICE Database v3.0 (Inventory of Carbon and Energy)
+    kind: emission-factors
+    licence: Circular Ecology Terms & Conditions of Use (free version educational-only; non-educational use needs a registered licence)
+    source: https://circularecology.com/terms-of-use.html
+    usage: Generic A1-A3 factors hard-coded in IFCConnector.MATERIAL_FACTORS_KGCO2E_PER_KG (carbon module).
+    commercial_use: false
+    status: in-use
+    notes: >-
+      Terms (ICE-specific section, updated 2026-06-25): the free "ICE Database Educational" is
+      limited to educational use (16.2, 16.6) and may not be used in tools or software that are
+      not 100% educational (16.8); integration in software needs a registered "Tools and
+      Integration Licence" (17.10); V3.0 is "considered too old to use for further applications"
+      (17.23) and after 2026-09-30 only V5.0 may be used (17.24). Attribution to Circular Ecology
+      Ltd and a link to the download page are required.
+    exception:
+      reason: >-
+        Known non-compliance, accepted only until replaced. Options: register a Tools and
+        Integration Licence against ICE V5.0, buy IC+, or move to an open factor source
+        (EPD / national database with a commercial-use licence). Values are indicative only.
+      review_by: 2027-03-31
+
+  # --- Embedding and language models -----------------------------------------------------
+  - name: BAAI/bge-m3
+    kind: model
+    licence: MIT
+    source: https://huggingface.co/BAAI/bge-m3
+    usage: Default embedding model (EMBEDDING_MODEL), weights downloaded from Hugging Face.
+    commercial_use: true
+    status: in-use
+
+  - name: sentence-transformers/all-MiniLM-L6-v2
+    kind: model
+    licence: Apache-2.0
+    source: https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2
+    usage: Embedding model used by the test suite.
+    commercial_use: true
+    status: in-use
+
+  - name: intfloat/multilingual-e5-large and intfloat/multilingual-e5-base
+    kind: model
+    licence: MIT
+    source: https://huggingface.co/intfloat/multilingual-e5-large
+    usage: Optional EMBEDDING_MODEL values (backend/core/embedding_constants.py).
+    commercial_use: true
+    status: in-use
+
+  - name: sentence-transformers/paraphrase-multilingual-mpnet-base-v2
+    kind: model
+    licence: Apache-2.0
+    source: https://huggingface.co/sentence-transformers/paraphrase-multilingual-mpnet-base-v2
+    usage: Optional EMBEDDING_MODEL value (backend/core/embedding_constants.py).
+    commercial_use: true
+    status: in-use
+
+  - name: Mistral AI API (mistral-large-latest)
+    kind: service
+    licence: Mistral AI commercial terms of service (API, no weights distributed)
+    source: https://mistral.ai/terms
+    usage: Default LLM provider (LLM_PROVIDER=mistral) for the agent and chat.
+    commercial_use: true
+    status: in-use
+
+  - name: Anthropic API (Claude models)
+    kind: service
+    licence: Anthropic Commercial Terms of Service (API, no weights distributed)
+    source: https://www.anthropic.com/legal/commercial-terms
+    usage: Alternative LLM provider (LLM_PROVIDER=anthropic).
+    commercial_use: true
+    status: in-use
+
+  # --- Datasets and external data services -----------------------------------------------
+  - name: geoportail.lu open geodata (ACT Luxembourg)
+    kind: dataset
+    licence: CC0-1.0
+    source: https://data.public.lu/en/pages/legal/terms
+    usage: Geocoding, cadastral parcels and WFS layers fetched by the cadastre module.
+    commercial_use: true
+    status: in-use
+    notes: >-
+      CC0 is the data.public.lu default ("unless otherwise stated"). Not confirmed for the
+      geocoding API and the parcels service themselves: geoportail.lu's legal notice says some
+      geoservices may be paid or restricted. Check the api.geoportail.lu terms before production.
+
+  - name: Bundled sample data (data/samples, data/eval)
+    kind: dataset
+    licence: MIT
+    source: data/samples/README.md
+    usage: Synthetic inspection PDFs, IFC model and evaluation corpus written for this project.
+    commercial_use: true
+    status: in-use
+
+  # --- Runtime components not covered by package metadata --------------------------------
+  - name: Tesseract OCR
+    kind: runtime
+    licence: Apache-2.0
+    source: https://github.com/tesseract-ocr/tesseract
+    usage: OCR fallback for scanned PDFs (system package, called through pytesseract).
+    commercial_use: true
+    status: in-use
+
+  - name: IfcOpenShell
+    kind: runtime
+    licence: LGPL-3.0-or-later
+    source: https://github.com/IfcOpenShell/IfcOpenShell
+    usage: IFC parsing, used unmodified as a dynamically loaded library (LGPL obligations met).
+    commercial_use: true
+    status: in-use
+
+  - name: PostgreSQL 17 + pgvector (pgvector/pgvector:pg17 image)
+    kind: runtime
+    licence: PostgreSQL
+    source: https://github.com/pgvector/pgvector/blob/master/LICENSE
+    usage: Database and vector store.
+    commercial_use: true
+    status: in-use
+
+  - name: Redis (redis:7-alpine image)
+    kind: runtime
+    licence: RSALv2 OR SSPL-1.0 (Redis 7.4 and later; 7.2 and earlier BSD-3-Clause)
+    source: https://redis.io/legal/licenses/
+    usage: Rate limiting and shared state store in docker-compose.yml.
+    commercial_use: true
+    status: in-use
+    exception:
+      reason: >-
+        Used internally, not offered as a Redis service, which RSALv2 allows. The floating
+        redis:7 tag resolves to 7.4+, so the image is no longer BSD. Clean fix: switch to the
+        BSD-3-Clause fork valkey/valkey (wire-compatible) or pin redis:7.2.
+      review_by: 2027-03-31
+
+  - name: nginx (nginx:alpine image)
+    kind: runtime
+    licence: BSD-2-Clause
+    source: https://nginx.org/LICENSE
+    usage: Serves the built frontend in the production image.
+    commercial_use: true
+    status: in-use
+
+  # --- Evaluated and rejected (kept so they are not reintroduced) ------------------------
+  - name: Ultralytics YOLO
+    kind: model
+    licence: AGPL-3.0 (or paid Ultralytics Enterprise licence)
+    source: https://www.ultralytics.com/license
+    usage: Candidate for defect detection (vision module).
+    commercial_use: false
+    status: rejected
+    reason: >-
+      AGPL-3.0: SaaS or API use needs an Enterprise licence. Blocked as a dependency by the
+      checker. Licence-clean alternatives: RF-DETR N/S/M/L (Apache-2.0), SAM 2.
+
+  - name: CODEBRIM
+    kind: dataset
+    licence: Other (Non-Commercial)
+    source: https://zenodo.org/records/2620293
+    usage: Candidate training data for concrete defect classification.
+    commercial_use: false
+    status: rejected
+    reason: Non-commercial licence on Zenodo; research use only.
+
+  - name: dacl10k
+    kind: dataset
+    licence: Unclear (CC-BY-4.0 on a Hugging Face mirror, non-commercial per the authors)
+    source: https://arxiv.org/abs/2309.00460
+    usage: Candidate training data for bridge defect segmentation.
+    commercial_use: false
+    status: rejected
+    reason: Conflicting licence statements; presumed non-commercial until the authors confirm.
+
+overrides: []
+
+exceptions:
+  - ecosystem: pypi
+    name: pymupdf
+    licence: AGPL-3.0 OR Artifex commercial licence
+    reason: >-
+      PDF text extraction (PDFConnector). AGPL section 13 requires offering the source of the
+      whole application to its network users, which conflicts with distributing the project
+      under MIT and with closed deployments. Options: an Artifex commercial licence, or
+      replace with pypdfium2 (Apache-2.0 / BSD-3-Clause) or pdfplumber + pdfminer.six (MIT).
+    review_by: 2027-03-31
