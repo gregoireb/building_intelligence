@@ -113,7 +113,8 @@ Shared schema, `tenant_id` on every tenant-owned row, PostgreSQL row-level secur
 | `tenant_invitations` | tenant-owned, RLS forced | Migration `0008`: invitations of local accounts (email, tenant role, SHA-256 of the one-time token, expiry, accepted/revoked). |
 | `tenant_modules` | tenant-owned, RLS forced | Migration `0012` ([modules.md](modules.md)): `(tenant, module_key) -> enabled, settings`. No row: the module's `default_enabled`; existing tenants get explicit `carbon` / `cadastre` rows. |
 | `tenant_security_policies` | tenant-owned, RLS forced | Migration `0009`: one row per tenant (`tenant_id` primary key), `mfa_required` for local accounts, `updated_by`/`updated_at`. |
-| `audit_events` | tenant-owned, RLS forced, **append-only** | Migration `0007`. `bi_app` has `INSERT`/`SELECT` only (startup check); a trigger refuses `UPDATE`/`DELETE`/`TRUNCATE` for every role, the owner included. |
+| `audit_events` | tenant-owned, RLS forced, **append-only** | Migration `0007`. `bi_app` has `INSERT`/`SELECT` only (startup check); a trigger refuses `UPDATE`/`DELETE`/`TRUNCATE` for every role, the owner included, except deletions by the retention function `audit_events_purge` (`0016`). |
+| `tenant_audit_settings` | tenant-owned, RLS forced | Migration `0016`: the tenant's audit retention in days (no row: `AUDIT_RETENTION_DEFAULT_DAYS`). |
 
 Children reference their project with composite foreign keys `(tenant_id, project_id) ->
 projects(tenant_id, id)` (and `(tenant_id, file_id)`, `(tenant_id, project_id, chunk_id)` for
@@ -173,8 +174,21 @@ uv run --project backend python -m backend.tenants disable-module acme cadastre
 
 ### Audit log retention
 
-`audit_events` cannot be modified by the application. A retention purge is a deliberate owner
-operation, in one transaction (the owner is subject to RLS too, so set the tenant):
+`audit_events` cannot be modified by the application. Retention (migration `core/0016`) goes
+through the `SECURITY DEFINER` function `audit_events_purge(default_days)`, executable by
+`bi_app` only: inside a tenant transaction it deletes that tenant's events older than its
+`tenant_audit_settings.retention_days` (else `default_days`, never under 7 days) and appends an
+`audit.purge` event. The append-only trigger lets a `DELETE` through only while the function's
+transaction-local flag `app.audit_purge` is set. Run it for every tenant with
+
+```bash
+uv run --project backend python -m backend.audit_maintenance purge
+```
+
+or let the API do it every `AUDIT_PURGE_INTERVAL_SECONDS` (advisory lock, one replica at a
+time). Tenant admins set the retention with `PUT /api/v1/admin/audit-retention`
+(see [security.md](security.md)). An exceptional manual purge remains a deliberate owner
+operation (the owner is subject to RLS too, so set the tenant):
 
 ```sql
 BEGIN;

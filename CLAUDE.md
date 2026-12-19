@@ -73,6 +73,10 @@ GET    /api/v1/me
 GET    /api/v1/me/access
 GET    /api/v1/modules
 PUT    /api/v1/admin/modules/{key}
+GET    /api/v1/admin/audit-events
+GET    /api/v1/admin/audit-events/export
+GET    /api/v1/admin/audit-retention
+PUT    /api/v1/admin/audit-retention
 GET    /api/v1/projects
 POST   /api/v1/projects
 GET    /api/v1/projects/{id}

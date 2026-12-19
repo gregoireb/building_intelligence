@@ -47,7 +47,7 @@ the runtime role instead (needed to resolve the tenant before one is set).
 | 15 | Per-tenant enablement: `tenant_modules`, `require_module` (404 when disabled), module dependencies, `/me.modules`. | 0003 | 14 | Done (`/me/access` `modules`, `GET /api/v1/modules`, admin toggle, CLI, tabs hidden) |
 | 16 | Extract module hooks: carbon (`_insert_carbon_reports`) and cadastre enrichment (project creation) into `on_chunks_persisted` / `on_project_created`. | 0003 | 14 | Done |
 | 17 | Frontend module manifests: dynamic project tabs and routes in `ProjectDetail.tsx` / `App.tsx`. | 0003 | 13, 15 | - |
-| 18 | Audit log: `audit_events` append-only table, writes and denials recorded, `audit.read` endpoint. | 0002 | 11 | Done |
+| 18 | Audit log: `audit_events` append-only table, writes and denials recorded, `audit.read` endpoint; per-tenant retention purge and CSV / JSON Lines export (migration `core/0016`). | 0002 | 11 | Done |
 | 19 | Licensed corpora (#85): `corpora`, `project_corpora`, corpus upload, retrieval over enabled corpora, licence-expiry purge, canary isolation test. | 0001 | 8, 9, 15 | - |
 | 20 | Cross-tenant API isolation suite enumerating all routes, run in CI against a non-bypass role. | 0001 | 11 | Started: tenant-level suite in `tests/integration/test_tenant_isolation_api.py`; role-level matrix in `tests/integration/test_rbac_api.py` |
 

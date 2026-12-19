@@ -1,7 +1,7 @@
 # ADR 0002: Role-based access control (RBAC)
 
-- Status: Accepted (implementation plan steps 10-12 and 18 implemented; see the
-  [README](README.md) for deviations)
+- Status: Accepted (implementation plan steps 10-12 and 18 implemented, audit log retention and
+  export included; see the [README](README.md) for deviations)
 - Date: 2026-12-13
 - Tickets: #3 (Role-based access control)
 - Depends on: [ADR 0001 Multi-tenancy](0001-multi-tenancy-and-data-isolation.md), OIDC authentication
@@ -208,6 +208,18 @@ CREATE TABLE audit_events (
 );
 -- audit_events: bi_app gets INSERT + SELECT only (no UPDATE/DELETE): append-only.
 ```
+
+**Audit retention and export** (migration `core/0016`). Each tenant keeps its events
+`AUDIT_RETENTION_DEFAULT_DAYS`, or a value a tenant admin sets (`tenant.manage_settings`) within
+`AUDIT_RETENTION_MIN_DAYS`..`AUDIT_RETENTION_MAX_DAYS` (table `tenant_audit_settings`). The
+purge goes through the `SECURITY DEFINER` function `audit_events_purge`, which chooses the cutoff
+itself (never under 7 days), deletes only the transaction tenant's rows and appends an
+`audit.purge` event; the append-only trigger lets only that function delete, and `bi_app` still
+has no `DELETE` privilege. It runs periodically in the API (`AUDIT_PURGE_INTERVAL_SECONDS`,
+advisory lock) or from `python -m backend.audit_maintenance purge`. Holders of `audit.read`
+export the log as CSV or JSON Lines (`GET /api/v1/admin/audit-events/export`, date range, event
+type and outcome filters, streamed in keyset pages); the export is audited at its start and at
+its end with the row count and the SHA-256 of the exported bytes.
 
 ### Enforcement in the backend
 
