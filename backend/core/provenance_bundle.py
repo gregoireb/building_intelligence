@@ -3,7 +3,8 @@
 A bundle holds the question, the answer, its provenance record (model, prompts, retrieval, tool
 calls), and every cited or retrieved source chunk with its file name, page, chunk id and content
 hashes. Chunk hashes recorded at answer time are compared with the current chunk text, so a
-source changed or deleted since the answer is flagged.
+source changed or deleted since the answer is flagged. `answer.support` repeats the answer
+policy's status and the checks performed (`provenance.answer_support`, null for older answers).
 
 Formats: JSON (`build_bundle`) or a zip (`bundle_zip`) with the JSON, the source chunk texts,
 a README carrying the AI disclosure, and a SHA256SUMS file.
@@ -24,7 +25,7 @@ from backend.core.provenance import AI_DISCLOSURE
 from backend.core.types import SourceType
 
 BUNDLE_FORMAT = "building-intelligence/answer-provenance"
-BUNDLE_FORMAT_VERSION = 1
+BUNDLE_FORMAT_VERSION = 2  # 2: `answer.support`
 
 # Stored `sources[].source_type` values that reference a chunk id in `source_id`.
 # `corpus_chunk`: a chunk of a licensed corpus (ids share the chunk sequence, see core/0014).
@@ -183,6 +184,8 @@ def build_bundle(
         if not (str(source.get("source_type")) in CHUNK_SOURCE_TYPES and _as_int(source.get("source_id")) is not None)
     ]
     answer_text = str(answer.get("content") or "")
+    support = (provenance or {}).get("answer_support")
+    support = support if isinstance(support, dict) else None
     return {
         "bundle_metadata": {
             "format": BUNDLE_FORMAT,
@@ -213,6 +216,7 @@ def build_bundle(
             "answered_at": _iso(answer.get("created_at")),
             "thread_owner": str(answer["user_id"]) if answer.get("user_id") else None,
             "provenance": provenance,
+            "support": support,
         },
         "sources": chunk_entries,
         "other_sources": other_sources,
@@ -222,6 +226,18 @@ def build_bundle(
 def bundle_filename(project_id: int, message_id: int, extension: str) -> str:
     """Download file name of a bundle."""
     return f"project-{project_id}-answer-{message_id}-provenance.{extension}"
+
+
+def _support_line(support: dict[str, Any] | None) -> str:
+    """README line of the answer policy's status."""
+    if not support:
+        return "not recorded"
+    line = str(support.get("status"))
+    if support.get("abstained"):
+        line += " (abstained: no project source supports an answer)"
+    if support.get("reason"):
+        line += f"; reason: {support['reason']}"
+    return line
 
 
 def bundle_zip(bundle: dict[str, Any]) -> bytes:
@@ -243,7 +259,8 @@ def bundle_zip(bundle: dict[str, Any]) -> bytes:
         f"Answer provenance bundle ({metadata['format']} v{metadata['format_version']})\n"
         f"System: {metadata['system']} {metadata['system_version']}\n"
         f"Exported at: {metadata['exported_at']}\n"
-        f"AI-generated content: {'yes' if metadata['contains_ai_generated_content'] else 'no'}\n\n"
+        f"AI-generated content: {'yes' if metadata['contains_ai_generated_content'] else 'no'}\n"
+        f"Answer support: {_support_line(bundle['answer'].get('support'))}\n\n"
         f"{metadata['disclosure']}\n\n"
         "bundle.json holds the question, the answer, its provenance record and the sources.\n"
         "sources/ holds the text of each source chunk. SHA256SUMS lists the hash of every file.\n"

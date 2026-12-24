@@ -8,6 +8,7 @@ import type {
   CadastreSummary,
   CarbonRecalculation,
   CarbonSummary,
+  AnswerSupport,
   EmissionFactorDataset,
   EmissionFactorDatasetCreate,
   EmissionFactorImportResult,
@@ -317,6 +318,54 @@ export async function deleteFile(projectId: number, fileId: number): Promise<voi
 export async function sendMessage(projectId: number, question: string): Promise<ChatResponse> {
   const { data } = await api.post<ChatResponse>(`/api/v1/projects/${projectId}/chat`, { question })
   return data
+}
+
+export type AnswerSupportTone = 'supported' | 'partial' | 'unsupported'
+
+export interface AnswerSupportBadge {
+  label: string
+  tone: AnswerSupportTone
+  /** Longer explanation (tooltip). */
+  title: string
+}
+
+/** Support status of a chat message (top-level `support`, else its provenance). */
+export function answerSupportOf(message: Pick<ChatMessage, 'support' | 'provenance'>): AnswerSupport | null {
+  return message.support ?? message.provenance?.answer_support ?? null
+}
+
+/**
+ * Badge of the answer policy status (abstain-when-unsupported): computed here so that
+ * components only render it. Null when the message has no status (user messages, errors,
+ * refusals, answers stored before the policy).
+ */
+export function answerSupportBadge(support: AnswerSupport | null | undefined): AnswerSupportBadge | null {
+  if (!support) return null
+  switch (support.status) {
+    case 'supported': {
+      const n = support.source_count
+      return {
+        label: `Supported by ${n} source${n === 1 ? '' : 's'}`,
+        tone: 'supported',
+        title: 'Every statement checked cites a project source retrieved for this question.',
+      }
+    }
+    case 'partially_supported':
+      return {
+        label: 'Partially supported',
+        tone: 'partial',
+        title:
+          'Some statements are not backed by a cited project source (missing citation or a number found in no source). Verify before use.',
+      }
+    case 'unsupported':
+      return {
+        label: 'No supporting source',
+        tone: 'unsupported',
+        title: 'The project documents do not support an answer to this question.',
+      }
+    default:
+      return null
+  }
 }
 
 /**

@@ -77,7 +77,7 @@ def test_reply_provenance_records_reported_model_prompts_retrieval_and_tools(mon
 
     provenance = build_reply_provenance(_generation(), route="vector_search")
 
-    assert provenance["schema_version"] == 2
+    assert provenance["schema_version"] == 3
     assert provenance["ai_generated"] is True
     assert provenance["generated_by"] == {
         "provider": "mistral",

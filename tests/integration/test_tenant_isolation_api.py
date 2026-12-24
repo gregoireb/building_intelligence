@@ -216,6 +216,9 @@ def test_grounded_fallback_never_sends_other_tenants_text_to_the_llm(
             return AIMessage(content="ok")
 
     monkeypatch.setattr(chain_module, "get_chat_model", lambda: _EchoModel())
+    # The fixture's embeddings are synthetic constants: turn the answer-policy relevance gate off
+    # so B's own call reaches the LLM (otherwise it abstains and the check below is vacuous).
+    monkeypatch.setattr(settings, "ANSWER_ABSTAIN_MAX_DISTANCE", 2.0)
     with get_connection(world["database_url"]) as conn:
         result = chain_module._build_grounded_fallback_answer(
             conn, world["tenants"].a, world["project_b"], "confidential crack report"
