@@ -29,6 +29,7 @@ _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
 # Multipart framing (boundaries, part headers) on top of the file itself.
 MULTIPART_OVERHEAD_BYTES = 64 * 1024
 _UPLOAD_PATH = re.compile(r"^/api/v1/projects/[^/]+/files/?$")
+_FACTOR_IMPORT_PATH = re.compile(r"^/api/v1/emission-factors/datasets/[^/]+/import/?$")
 
 # The API only returns JSON / file downloads: nothing may be rendered, framed or scripted.
 API_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
@@ -83,6 +84,8 @@ def body_limit_for(settings: Settings, method: str, path: str) -> int:
     """Maximum request body size in bytes for one route."""
     if method == "POST" and _UPLOAD_PATH.match(path):
         return settings.max_upload_size_bytes + MULTIPART_OVERHEAD_BYTES
+    if method == "POST" and _FACTOR_IMPORT_PATH.match(path):
+        return settings.emission_factor_csv_max_bytes + MULTIPART_OVERHEAD_BYTES
     return settings.MAX_REQUEST_BODY_BYTES
 
 

@@ -111,6 +111,9 @@ class Settings(BaseSettings):
     # Licensed corpora (norms documents): accepted upload types, same size cap as project files.
     CORPUS_UPLOAD_EXTENSIONS: Annotated[list[str], NoDecode] = Field(default_factory=lambda: [".pdf"])
     MAX_FILENAME_LENGTH: int = 200
+    # Emission-factor CSV imports (carbon module): size cap and factor rows per import.
+    EMISSION_FACTOR_CSV_MAX_MB: int = Field(default=10, ge=1, le=100)
+    EMISSION_FACTOR_CSV_MAX_ROWS: int = Field(default=50_000, ge=1, le=500_000)
     # Malware scanning of uploads, before a file is accepted for ingestion (docs/security.md).
     # `none`: no scan. `clamav`: stream the file to clamd (INSTREAM over TCP); infected files are
     # refused with 422 and an audit event.
@@ -456,6 +459,10 @@ class Settings(BaseSettings):
     @property
     def max_upload_size_bytes(self) -> int:
         return self.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+
+    @property
+    def emission_factor_csv_max_bytes(self) -> int:
+        return self.EMISSION_FACTOR_CSV_MAX_MB * 1024 * 1024
 
     @property
     def upload_scan_fail_closed(self) -> bool:

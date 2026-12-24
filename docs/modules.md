@@ -10,7 +10,7 @@ modules, declared in a static registry, and each tenant enables the non-core mod
 | Module | Core | Default | Routers | Agent tools | Connectors | Hooks |
 |---|---|---|---|---|---|---|
 | `core` | yes | on | `/me`, `/projects`, members, files, chat, `/modules`, `/admin` | `vector_search`, `sql_query` (`chat.ask`) | PDF, IFC | - |
-| `carbon` | no | on | `/projects/{id}/carbon` | `carbon_summary` (`chat.ask` + `carbon.read`) | - | `on_chunks_persisted`: carbon reports for IFC files |
+| `carbon` | no | on | `/projects/{id}/carbon[/recalculate]`, `/emission-factors[...]` | `carbon_summary` (`chat.ask` + `carbon.read`) | - | `on_chunks_persisted`: quantities + carbon rows for IFC files |
 | `cadastre` | no | on | `/projects/{id}/cadastre[/kml]` | - | API (Geoportail) | `on_project_created`: Geoportail enrichment of the address |
 | `corpora` | no | **off** | `/corpora[...]`, `/projects/{id}/corpora[/{corpus_id}]` | - (extends `vector_search`) | - (reuses PDF) | - |
 
@@ -132,6 +132,110 @@ with `corpora.enable_for_project` switch them on or off; chat sources from a cor
 Limitations: stored chat citations are not purged when a corpus is deleted or expires (they hold
 ids and licence metadata, not corpus text; the bundle then reports the chunk as unavailable); no
 per-tenant LLM provider override for licensed content yet; eval datasets never include corpora.
+
+## Emission-factor library
+
+Module `carbon`, migration `core/0018_emission_factors`. **The product ships no emission factor**
+(no values in code, no seed data). Each tenant imports the datasets it is licensed to use; until it
+does, every carbon row says "no factor" and is left out of the totals. There is no fallback value.
+
+### How carbon is computed
+
+1. The IFC connector only extracts quantities per element: primary material (first IFC material),
+   volume, area, length (`Length` quantities), mass (`IfcQuantityWeight`) and the material's
+   `MassDensity` when the model declares them.
+2. The `on_chunks_persisted` hook stores one `carbon_reports` row per element with these
+   quantities, then computes it (same transaction). Because the quantities are stored, carbon can be
+   recalculated after an import without re-parsing the model.
+3. Factor selection (`backend/modules/carbon/calculation.py`):
+   - candidates: A1-A3 factors (`lifecycle_modules = 'A1-A3'`) of datasets that are `active`, valid
+     on the calculation date (`valid_from` / `valid_until`, inclusive) and whose
+     `commercial_use_allowed` is true;
+   - name match, case- and whitespace-insensitive, on `material_key` or an alias: an exact match
+     beats a partial one (the key found as whole words in the material name, e.g. `concrete` in
+     `Concrete C30/37`, longest key first);
+   - the element's quantity must convert to the factor's declared unit: `m3`, `m2`, `m` from the
+     model; `piece` = 1 per element; `kg` / `t` from the model's mass, else volume x density (the
+     model's density, then the factor's `density_kg_m3`);
+   - hierarchy among the remaining candidates: `epd_specific` > `generic` > `default`, then the
+     longest matched name, the lowest dataset id, the lowest factor id (deterministic).
+4. Each row records `status` (`matched`, `no_factor`, `no_quantity`, `pending`), the factor id,
+   dataset name + version, licence, tier, declared unit, quantity in that unit, the unit conversion
+   used and a note. Module D (`module_d_kgco2e_per_unit`) is stored apart and never added to the
+   A1-A3 total.
+
+`GET /projects/{id}/carbon` returns the rows, `total_kgco2e` (matched rows only),
+`total_module_d_kgco2e`, `matched_count` / `unmatched_count`, `unmatched_materials`,
+`datasets_used` and a disclaimer naming the datasets and licences actually used. The dashboard
+shows the source dataset and tier of each row, a "no factor" state, and the CSV export carries the
+same provenance columns. Deleting a dataset resets the rows computed with it to `pending`; other
+changes (status, licence, validity, new factors) apply at the next recalculation.
+
+### API, CLI
+
+| Endpoint | Permission |
+|---|---|
+| `POST/GET /api/v1/emission-factors/datasets`, `GET/PATCH/DELETE /api/v1/emission-factors/datasets/{dataset_id}` | `carbon.manage_factors` (tenant admins) |
+| `POST /api/v1/emission-factors/datasets/{dataset_id}/import?replace=false` (multipart `uploaded_file`, `.csv`) | `carbon.manage_factors` |
+| `GET /api/v1/emission-factors/datasets/{dataset_id}/factors` (keyset pages, `limit` / `cursor`) | `carbon.manage_factors` |
+| `POST /api/v1/emission-factors/recalculate` (every project of the tenant) | `carbon.manage_factors` |
+| `POST /api/v1/projects/{id}/carbon/recalculate` | `carbon.recompute` (project managers, inspectors, tenant admins) |
+
+A dataset needs `name`, `dataset_version` (unique together per tenant), `licence_name` and an
+explicit `commercial_use_allowed`; optional `publisher`, `licence_uri`, `source_uri`,
+`valid_from`, `valid_until`, `notes`, `status` (`draft`, `active`, `retired`). Writes are
+audited as `carbon.manage_factors` (`details.op`: create, update, delete, import, recalculate);
+project recalculations as `carbon.recompute`. The admin UI has an **Emission factors** section
+(Administration, shown while the carbon module is on).
+
+```bash
+python -m backend.emission_factors datasets acme
+python -m backend.emission_factors import acme factors.csv --name "<dataset>" --version <v> \
+    --licence "<licence>" --commercial-use [--publisher ... --source-uri ... --valid-until 2027-12-31] [--recalculate]
+python -m backend.emission_factors import acme more.csv --dataset-id 3 --replace
+python -m backend.emission_factors recalculate acme [--project 42]
+```
+
+### CSV format
+
+UTF-8 (BOM accepted), comma or semicolon separated, one header row, `.` as decimal separator.
+The whole file is validated first and imported in one transaction: any error (every problem is
+reported with its line, up to 50) imports nothing. Limits: `EMISSION_FACTOR_CSV_MAX_MB` (10) and
+`EMISSION_FACTOR_CSV_MAX_ROWS` (50 000). Unknown columns are refused.
+
+| Column | Required | Content |
+|---|---|---|
+| `material_key` | yes | material name matched against IFC material names |
+| `declared_unit` | yes | `kg`, `t`, `m3`, `m2`, `m` or `piece` |
+| `kgco2e_per_unit` | yes | kgCO2e per declared unit for `lifecycle_modules` (finite number) |
+| `data_quality_tier` | yes | `epd_specific`, `generic` or `default` |
+| `lifecycle_modules` | no | default `A1-A3`; only A1-A3 factors are used today |
+| `module_d_kgco2e_per_unit` | no | module D per declared unit, reported apart |
+| `density_kg_m3` | no | > 0, converts a volume to a mass for `kg` / `t` factors |
+| `category` | no | free text |
+| `aliases` | no | other material names, separated by `\|` |
+| `epd_reference` | no | EPD registration number or reference |
+| `source_uri` | no | http(s) link to the source record |
+
+`material_key` + `declared_unit` + `lifecycle_modules` is unique per dataset (case-insensitive):
+re-importing the same keys answers 409 unless `replace=true`.
+
+### Sources to evaluate
+
+None of these is bundled or endorsed, and their terms have **not** been checked here: verify each
+licence (commercial use, use inside software, redistribution, attribution, version validity)
+before importing, and record what it allows in `licence_name` / `licence_uri` /
+`commercial_use_allowed`.
+
+- National databases: ÖKOBAUDAT (Germany), INIES (France), Base Carbone / Base Empreinte (ADEME,
+  France), and equivalents of the country of the project.
+- EPD registries (programme operators) for product-specific `epd_specific` factors.
+- EC3 (Building Transparency).
+- Commercial databases such as ecoinvent or IC+, only under the client's own licence.
+
+Limitations: one material per element (the first IFC material), no multi-layer split; all
+usable factors of a tenant are loaded in memory per recalculation; no automatic recalculation
+when a dataset's status, licence or validity changes.
 
 ## Adding a module
 

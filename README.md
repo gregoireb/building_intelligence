@@ -26,7 +26,7 @@ Building Intelligence gives a single chat interface over all of those sources. F
 - **Pluggable LLM**: Mistral or Anthropic Claude, selected through configuration.
 - **Sourced answers**: every response lists the chunks and documents it relies on.
 - **Cadastre view**: parcel reference, surface, polygon and KML export per project.
-- **Embodied carbon (CSRD)**: A1–A3 estimate per material from IFC quantities × ICE Database v3 factors, reported under ESRS E1-6.
+- **Embodied carbon (CSRD)**: A1–A3 estimate per IFC element from model quantities × emission factors from the tenant's own factor library (datasets it is licensed to use, imported as CSV), reported under ESRS E1-6. No factor is bundled.
 - **Extensible connectors**: adding a data source means implementing a single class.
 
 Example questions:
@@ -194,6 +194,11 @@ GET    /api/v1/projects/{id}/chat/{message_id}/provenance
 DELETE /api/v1/projects/{id}/chat
 
 GET    /api/v1/projects/{id}/carbon
+POST   /api/v1/projects/{id}/carbon/recalculate
+GET    /api/v1/emission-factors/datasets              (+ POST, GET/PATCH/DELETE /{dataset_id})
+POST   /api/v1/emission-factors/datasets/{id}/import
+GET    /api/v1/emission-factors/datasets/{id}/factors
+POST   /api/v1/emission-factors/recalculate
 
 GET    /health
 ```
@@ -275,7 +280,7 @@ Changing `EMBEDDING_MODEL` changes the vector dimension: the backend refuses to 
 
 ## Carbon module limitations
 
-Embodied carbon is estimated with generic ICE Database v3 factors. Results are indicative and **not certifiable** without supplier Environmental Product Declarations (EPDs). The UI states this clearly.
+The product ships **no emission factor**. Each tenant imports the emission-factor datasets it is licensed to use (national databases, EPD registries, commercial databases under its own licence; see [docs/modules.md](docs/modules.md#emission-factor-library)). Until a dataset is imported, carbon rows say "no factor" and are left out of the totals: there is no fallback value. Results are indicative and **not certifiable** without product-specific Environmental Product Declarations (EPDs); the UI names the datasets and licences actually used.
 
 ## Screenshots
 

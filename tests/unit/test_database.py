@@ -110,12 +110,14 @@ def test_insert_and_read_helpers(tenant_connection, default_tenant) -> None:
         file_id=file_id,
         material="concrete",
         volume_m3=14.2,
-        carbon_kgco2e=2270.0,
-        factor_source="ICE v3",
+        element_guid="guid-1",
+        ifc_type="IfcWall",
     )
     carbon_reports = list_carbon_reports(connection, project_id)
     assert len(carbon_reports) == 1
     assert carbon_reports[0]["id"] == carbon_id
+    # Quantities only: no factor is built in, carbon is computed from the tenant's library.
+    assert (carbon_reports[0]["status"], carbon_reports[0]["carbon_kgco2e"]) == ("pending", None)
 
     run_id = create_pipeline_run(
         connection=connection,

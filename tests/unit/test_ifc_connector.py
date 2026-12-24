@@ -1,4 +1,4 @@
-"""Unit tests for IFC connector extraction and carbon estimation."""
+"""Unit tests for IFC connector extraction (quantities only: carbon is computed by the carbon module)."""
 
 from __future__ import annotations
 
@@ -72,11 +72,18 @@ def _build_synthetic_ifc(path: Path) -> dict[str, str]:
 
     beam_qv = model.create_entity("IfcQuantityVolume", Name="NetVolume", VolumeValue=1.0)
     beam_qa = model.create_entity("IfcQuantityArea", Name="NetArea", AreaValue=5.0)
+    beam_ql = model.create_entity("IfcQuantityLength", Name="Length", LengthValue=6.0)
+    beam_qw = model.create_entity("IfcQuantityWeight", Name="NetWeight", WeightValue=321.0)
     beam_qset = model.create_entity(
         "IfcElementQuantity",
         Name="Qto_BeamBaseQuantities",
-        Quantities=[beam_qv, beam_qa],
+        Quantities=[beam_qv, beam_qa, beam_ql, beam_qw],
     )
+    # Test data: an arbitrary density, not a real material property.
+    density = model.create_entity(
+        "IfcPropertySingleValue", Name="MassDensity", NominalValue=model.create_entity("IfcMassDensityMeasure", 1234.0)
+    )
+    model.create_entity("IfcMaterialProperties", Name="Pset_MaterialCommon", Properties=[density], Material=steel)
     model.create_entity(
         "IfcRelDefinesByProperties",
         GlobalId=ifcopenshell.guid.new(),
@@ -88,8 +95,8 @@ def _build_synthetic_ifc(path: Path) -> dict[str, str]:
     return {"wall_guid": wall.GlobalId, "beam_guid": beam.GlobalId}
 
 
-def test_ifc_connector_extracts_elements_and_carbon(tmp_path: Path) -> None:
-    """Connector should extract supported elements and compute carbon from volume/material."""
+def test_ifc_connector_extracts_elements_and_quantities(tmp_path: Path) -> None:
+    """Connector extracts elements, materials and quantities, and computes no carbon."""
     ifc_path = tmp_path / "synthetic.ifc"
     ids = _build_synthetic_ifc(ifc_path)
 
@@ -109,11 +116,15 @@ def test_ifc_connector_extracts_elements_and_carbon(tmp_path: Path) -> None:
     assert wall_meta["materials"] == ["Concrete"]
     assert wall_meta["volume_m3"] == 2.0
     assert wall_meta["area_m2"] == 10.0
-    assert wall_meta["carbon_kgco2e"] == 2.0 * 2400.0 * 0.16
+    assert wall_meta["mass_kg"] is None and wall_meta["density_kg_m3"] is None
 
     assert beam_meta["ifc_type"] == "IfcBeam"
     assert beam_meta["materials"] == ["Steel"]
-    assert beam_meta["carbon_kgco2e"] == 1.0 * 7850.0 * 1.37
+    assert (beam_meta["length_m"], beam_meta["mass_kg"], beam_meta["density_kg_m3"]) == (6.0, 321.0, 1234.0)
+
+    for chunk in result.chunks:
+        assert "carbon_kgco2e" not in chunk.metadata
+        assert "carbon" not in chunk.text.lower()
 
     assert all(chunk.source_type == SourceType.IFC for chunk in result.chunks)
 
@@ -131,4 +142,4 @@ def test_ifc_connector_handles_elements_without_material_or_volume(tmp_path: Pat
     metadata = result.chunks[0].metadata
     assert metadata["volume_m3"] is None
     assert metadata["materials"] == []
-    assert metadata["carbon_kgco2e"] == 0.0
+    assert "carbon_kgco2e" not in metadata

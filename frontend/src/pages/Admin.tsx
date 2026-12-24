@@ -1,6 +1,7 @@
 import { NavLink, useParams } from 'react-router-dom'
 
 import { AuditLog } from '../components/Admin/AuditLog'
+import { EmissionFactors } from '../components/Admin/EmissionFactors'
 import { LocalAccountSecurity } from '../components/Admin/LocalAccountSecurity'
 import { RoleMappings } from '../components/Admin/RoleMappings'
 import { TenantSettingsForm } from '../components/Admin/TenantSettingsForm'
@@ -11,7 +12,7 @@ import { Forbidden, NotFound } from '../components/layout/StatusPage'
 import { useAccess, useCan } from '../hooks/useAccess'
 import { localSignInEnabled } from '../services/auth'
 
-type Section = 'users' | 'security' | 'role-mappings' | 'modules' | 'corpora' | 'audit' | 'tenant'
+type Section = 'users' | 'security' | 'role-mappings' | 'modules' | 'corpora' | 'emission-factors' | 'audit' | 'tenant'
 
 /** `module`: the section needs that module enabled for the tenant (ADR 0003); `localOnly`: password sign-in builds only. */
 const SECTIONS: { id: Section; label: string; permission: string; localOnly?: boolean; module?: string }[] = [
@@ -20,6 +21,7 @@ const SECTIONS: { id: Section; label: string; permission: string; localOnly?: bo
   { id: 'role-mappings', label: 'Role mappings', permission: 'tenant.manage_roles' },
   { id: 'modules', label: 'Modules', permission: 'tenant.manage_modules' },
   { id: 'corpora', label: 'Licensed corpora', permission: 'corpora.manage', module: 'corpora' },
+  { id: 'emission-factors', label: 'Emission factors', permission: 'carbon.manage_factors', module: 'carbon' },
   { id: 'audit', label: 'Audit log', permission: 'audit.read' },
   { id: 'tenant', label: 'Tenant', permission: 'tenant.manage_settings' },
 ]
@@ -72,6 +74,7 @@ export function Admin(): JSX.Element {
       {current.id === 'role-mappings' && <RoleMappings />}
       {current.id === 'modules' && <TenantModules />}
       {current.id === 'corpora' && <TenantCorpora />}
+      {current.id === 'emission-factors' && <EmissionFactors />}
       {current.id === 'audit' && <AuditLog />}
       {current.id === 'tenant' && <TenantSettingsForm />}
     </section>

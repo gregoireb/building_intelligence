@@ -12,7 +12,8 @@ import psycopg
 import pytest
 
 from backend.core.config import settings
-from backend.db.database import create_carbon_report, create_chunk, create_project, upsert_chunk_embedding
+from backend.db.database import create_chunk, create_project, upsert_chunk_embedding
+from tests.carbon_helpers import add_computed_carbon_row
 from backend.rag import chain as chain_module
 from backend.rag.embedder import embed_text
 from backend.rag.prompts import AGENT_SYSTEM_PROMPT
@@ -35,14 +36,8 @@ def _seed_two_projects(conn) -> tuple[int, int]:
         )
         upsert_chunk_embedding(conn, chunk_id, embed_text(text))
 
-    create_carbon_report(
-        conn, project_id=project_a, file_id=None, material="concrete",
-        volume_m3=1.0, carbon_kgco2e=100.0, factor_source="ICE v3",
-    )
-    create_carbon_report(
-        conn, project_id=project_b, file_id=None, material="secret-alloy",
-        volume_m3=9.0, carbon_kgco2e=99999.0, factor_source="ICE v3",
-    )
+    add_computed_carbon_row(conn, project_a, None, "concrete", 1.0, 100.0)
+    add_computed_carbon_row(conn, project_b, None, "secret-alloy", 9.0, 99999.0)
     return project_a, project_b
 
 
@@ -242,10 +237,7 @@ def test_carbon_summary_row_cap(monkeypatch, tenant_connection, default_tenant) 
     connection = tenant_connection
     project_id = create_project(connection, name="Many materials")
     for index in range(5):
-        create_carbon_report(
-            connection, project_id=project_id, file_id=None, material=f"m{index}",
-            volume_m3=1.0, carbon_kgco2e=float(index), factor_source="ICE v3",
-        )
+        add_computed_carbon_row(connection, project_id, None, f"m{index}", 1.0, float(index))
     monkeypatch.setattr(settings, "AGENT_TOOL_MAX_ROWS", 3)
     payload = json.loads(_tools(connection, default_tenant, project_id)["carbon_summary"].invoke({"query": "carbon"}))
     assert len(payload["summary"]) == 3

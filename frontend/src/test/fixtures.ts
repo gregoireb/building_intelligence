@@ -10,7 +10,7 @@ export function makeAccess(
   overrides: Partial<MeAccess> = {},
 ): MeAccess {
   const tenantPermissions: Record<TenantRole, string[]> = {
-    tenant_admin: ['audit.read', 'corpora.manage', 'projects.create', 'tenant.manage_modules', 'tenant.manage_roles', 'tenant.manage_settings', 'tenant.manage_users'],
+    tenant_admin: ['audit.read', 'carbon.manage_factors', 'corpora.manage', 'projects.create', 'tenant.manage_modules', 'tenant.manage_roles', 'tenant.manage_settings', 'tenant.manage_users'],
     auditor: ['audit.read'],
     member: [],
   }
@@ -34,8 +34,8 @@ export function makeAccess(
 const READ = ['projects.read', 'files.read', 'carbon.read', 'cadastre.read', 'verification.read']
 
 export const ROLE_PERMISSIONS: Record<ProjectRole, string[]> = {
-  project_manager: [...READ, 'projects.update', 'projects.delete', 'projects.manage_members', 'files.upload', 'files.delete', 'chat.ask', 'chat.read_own', 'chat.read_all', 'chat.clear_own', 'carbon.export'],
-  inspector: [...READ, 'files.upload', 'files.delete:own', 'chat.ask', 'chat.read_own', 'chat.clear_own'],
+  project_manager: [...READ, 'projects.update', 'projects.delete', 'projects.manage_members', 'files.upload', 'files.delete', 'chat.ask', 'chat.read_own', 'chat.read_all', 'chat.clear_own', 'carbon.export', 'carbon.recompute'],
+  inspector: [...READ, 'files.upload', 'files.delete:own', 'chat.ask', 'chat.read_own', 'chat.clear_own', 'carbon.recompute'],
   reviewer: [...READ, 'chat.ask', 'chat.read_own', 'chat.read_all', 'chat.clear_own', 'carbon.export'],
   viewer: [...READ, 'chat.ask', 'chat.read_own', 'chat.clear_own'],
 }
