@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -73,6 +74,20 @@ def test_real_pdf_connector_runs_in_the_sandbox(tmp_path: Path) -> None:
     assert [chunk.text for chunk in result.chunks] == [chunk.text for chunk in in_process.chunks]
     assert "Corrosion" in result.chunks[0].text
     assert result.chunks[0].metadata["page"] == in_process.chunks[0].metadata["page"]
+
+
+@pytest.mark.skipif(shutil.which("tesseract") is None, reason="Tesseract is not installed")
+def test_ocr_rendering_path_runs_in_the_sandbox(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "scan.pdf"
+    write_text_pdf(["Spalling observed on the parking slab."], path, font_size=24)
+    monkeypatch.setattr(settings, "OCR_QUALITY_THRESHOLD", 1.1)  # forwarded: forces OCR in the child
+    monkeypatch.setattr(settings, "OCR_LANG", "eng")
+
+    result = _run(PDFConnector(path))
+
+    assert result.status == ConnectorStatus.SUCCESS
+    assert result.chunks[0].metadata["ocr_fallback"] is True
+    assert "spalling" in result.chunks[0].text.lower()
 
 
 def test_parser_exception_becomes_an_error_result(source: Path) -> None:
