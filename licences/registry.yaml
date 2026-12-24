@@ -116,6 +116,15 @@ entries:
     commercial_use: true
     status: in-use
 
+  - name: PDFium (bundled in the pypdfium2 wheels)
+    kind: runtime
+    licence: Apache-2.0 / BSD-3-Clause (pypdfium2); PDFium BSD-3-Clause with permissive third-party parts
+    source: https://github.com/pypdfium2-team/pypdfium2/tree/main/LICENSES
+    usage: PDF text extraction and page rendering for the OCR fallback (PDFConnector).
+    commercial_use: true
+    status: in-use
+    notes: Replaces PyMuPDF (AGPL-3.0 or Artifex commercial), removed for licence reasons.
+
   - name: IfcOpenShell
     kind: runtime
     licence: LGPL-3.0-or-later
@@ -182,13 +191,4 @@ entries:
 
 overrides: []
 
-exceptions:
-  - ecosystem: pypi
-    name: pymupdf
-    licence: AGPL-3.0 OR Artifex commercial licence
-    reason: >-
-      PDF text extraction (PDFConnector). AGPL section 13 requires offering the source of the
-      whole application to its network users, which conflicts with distributing the project
-      under MIT and with closed deployments. Options: an Artifex commercial licence, or
-      replace with pypdfium2 (Apache-2.0 / BSD-3-Clause) or pdfplumber + pdfminer.six (MIT).
-    review_by: 2027-03-31
+exceptions: []

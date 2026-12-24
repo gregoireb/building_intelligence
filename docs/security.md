@@ -21,8 +21,8 @@ embeddings derived from them, chat histories, LLM provider API keys, database cr
 | Browser-side attacker (XSS, clickjacking, malicious site) | The SPA and the API from another origin | Token theft from `sessionStorage`, framing, cross-origin calls. |
 
 **Trust boundaries.** Browser ↔ API (bearer JWT over HTTPS), API ↔ identity provider (JWKS over
-HTTPS), API ↔ PostgreSQL, API ↔ LLM provider, uploaded files ↔ parsers (PyMuPDF, ifcopenshell,
-Tesseract).
+HTTPS), API ↔ PostgreSQL, API ↔ LLM provider, uploaded files ↔ parsers (pypdfium2/PDFium,
+ifcopenshell, Tesseract).
 
 OWASP API Security Top 10 (2023) status:
 
@@ -171,7 +171,7 @@ down: `503` or accepted unscanned depending on the policy; EICAR against a real 
 
 ### Sandboxed parsing (`backend/pipeline/sandbox.py`)
 
-PyMuPDF, ifcopenshell and Tesseract parse attacker-controlled files. With
+pypdfium2 (PDFium), ifcopenshell and Tesseract parse attacker-controlled files. With
 `PARSER_SANDBOX_ENABLED=true` (default) every file connector (`PDFConnector`, `IFCConnector`) runs
 in a child process (`python -m backend.pipeline.sandbox`) instead of a thread of the API worker:
 
@@ -524,8 +524,9 @@ fails when:
 The forbidden families live in the checker, not in the registry, so a registry edit cannot relax
 the policy. A known case is accepted only through an `exception` with a `reason` and a
 `review_by` date; once the date passes the check fails again. Current exceptions (see
-[What is planned](#what-is-planned)): ICE v3 emission factors and PyMuPDF (AGPL-3.0). The
-rate-limit store runs Valkey (BSD-3-Clause), not the `redis:7` image (RSALv2/SSPL since 7.4).
+[What is planned](#what-is-planned)): ICE v3 emission factors. PDFs are read with pypdfium2
+(Apache-2.0/BSD) and the rate-limit store runs Valkey (BSD-3-Clause), not the `redis:7` image
+(RSALv2/SSPL since 7.4).
 
 Run it locally:
 
@@ -590,6 +591,6 @@ or it is forbidden but must be kept for a while (`exceptions`, with a reason and
 | Local accounts: passkey-only MFA and username-less passkey sign-in | [authentication.md](authentication.md#limitations-and-follow-ups) |
 | Verification module using the sign-off hook | [ADR 0002](adr/0002-role-based-access-control.md) |
 | Per-user chat-thread RLS (`chat.read_own`) behind the API check; pgaudit statement logging for `bi_ops` sessions | [ADR 0002](adr/0002-role-based-access-control.md), [database.md](database.md#break-glass-access) |
-| Clear the licence exceptions: licensed or open emission factors instead of ICE v3 (educational-only terms), PyMuPDF replaced (pypdfium2, pdfplumber) or commercially licensed | [Licence registry](#third-party-licence-registry-licencesregistryyaml-backendlicence_checkpy) |
+| Clear the licence exceptions: licensed or open emission factors instead of ICE v3 (educational-only terms) | [Licence registry](#third-party-licence-registry-licencesregistryyaml-backendlicence_checkpy) |
 | Parser sandbox as a privilege boundary: separate unprivileged user or seccomp/no-network namespace for the child (today: resource limits only); signature-age check of clamd at startup | [Sandboxed parsing](#sandboxed-parsing-backendpipelinesandboxpy) |
 | Licensed corpora: done (corpora, project enablement, retrieval with licence citations, expiry stops retrieval). Planned: purge of stored chat citations when a corpus is deleted or its licence expires, per-tenant LLM provider override for licensed content, per-tenant bucket / KMS key for corpus files, export of corpus usage for licensors | [ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md#licensed-corpora-85-leak-paths-beyond-the-database), [modules.md](modules.md#licensed-corpora) |

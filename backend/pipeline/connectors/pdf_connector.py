@@ -12,11 +12,12 @@ Example:
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-import fitz
+import pypdfium2 as pdfium
 import pytesseract
 from chonkie import TokenChunker
 from PIL import Image
@@ -24,8 +25,14 @@ from PIL import Image
 from backend.core.config import settings
 from backend.core.types import SourceType
 from backend.pipeline.connectors.base import Chunk, ExtractionResult, FileConnector, ValidationReport
+from backend.pipeline.connectors.pdf_text import page_text
 
 logger = logging.getLogger(__name__)
+
+# PDFium is not thread-safe: every pypdfium2 call of this process goes through this lock
+# (connectors run in worker threads when the parser sandbox is disabled). OCR runs outside it.
+_PDFIUM_LOCK = threading.Lock()
+_PDF_POINTS_PER_INCH = 72
 
 
 class PDFConnector(FileConnector):
@@ -58,9 +65,12 @@ class PDFConnector(FileConnector):
         self._assert_exists()
         pages: list[dict[str, Any]] = []
 
-        with fitz.open(self.file_path) as document:
-            for page_index, page in enumerate(document, start=1):
-                native_text = page.get_text("text") or ""
+        with _PDFIUM_LOCK:
+            document = pdfium.PdfDocument(self.file_path)
+            page_count = len(document)
+        try:
+            for page_index in range(1, page_count + 1):
+                native_text = self._extract_native_text(document, page_index - 1)
                 quality_score = self._compute_quality_score(native_text)
                 ocr_fallback = False
 
@@ -68,7 +78,7 @@ class PDFConnector(FileConnector):
                 # higher triggers OCR more often (better recall, higher runtime cost).
                 if quality_score < settings.OCR_QUALITY_THRESHOLD:
                     ocr_fallback = True
-                    ocr_text = self._extract_with_ocr(page)
+                    ocr_text = self._extract_with_ocr(document, page_index - 1)
                     if ocr_text.strip():
                         native_text = ocr_text
                         quality_score = self._compute_quality_score(native_text)
@@ -81,6 +91,9 @@ class PDFConnector(FileConnector):
                         "quality_score": round(quality_score, 4),
                     }
                 )
+        finally:
+            with _PDFIUM_LOCK:
+                document.close()
 
         return {"pages": pages}
 
@@ -165,22 +178,50 @@ class PDFConnector(FileConnector):
         """Run connector lifecycle via base orchestration."""
         return super().run()
 
-    def _extract_with_ocr(self, page: fitz.Page) -> str:
+    @staticmethod
+    def _extract_native_text(document: pdfium.PdfDocument, page_number: int) -> str:
+        """Return the text layer of one page (0-based `page_number`)."""
+        with _PDFIUM_LOCK:
+            page = document[page_number]
+            try:
+                text_page = page.get_textpage()
+                try:
+                    return page_text(text_page)
+                finally:
+                    text_page.close()
+            finally:
+                page.close()
+
+    def _extract_with_ocr(self, document: pdfium.PdfDocument, page_number: int) -> str:
         """Extract page text with Tesseract OCR.
 
         Parameters:
-            page: PyMuPDF page object.
+            document: Open PDFium document.
+            page_number: 0-based index of the page, rendered at OCR_DPI.
 
         Returns:
             OCR text or empty string when OCR cannot be performed.
         """
         try:
-            pixmap = page.get_pixmap(dpi=settings.OCR_DPI)
-            image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+            image = self._render_page(document, page_number)
             return pytesseract.image_to_string(image, lang=settings.OCR_LANG)
         except Exception as exc:
             logger.exception("OCR extraction failed for %s: %s", self.file_path, exc)
             return ""
+
+    @staticmethod
+    def _render_page(document: pdfium.PdfDocument, page_number: int) -> Image.Image:
+        """Render one page to an RGB image at OCR_DPI, detached from PDFium's memory."""
+        with _PDFIUM_LOCK:
+            page = document[page_number]
+            try:
+                bitmap = page.render(scale=settings.OCR_DPI / _PDF_POINTS_PER_INCH)
+                try:
+                    return bitmap.to_pil().convert("RGB")
+                finally:
+                    bitmap.close()
+            finally:
+                page.close()
 
     @staticmethod
     def _compute_quality_score(text: str) -> float:
