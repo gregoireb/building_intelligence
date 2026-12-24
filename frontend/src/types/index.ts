@@ -59,6 +59,22 @@ export interface CorpusCitation {
 // Machine-readable marker of AI-generated content (EU AI Act Art. 50).
 export type ReplyKind = 'llm_answer' | 'canned' | 'refusal' | 'error'
 
+/** Answer policy status (abstain-when-unsupported). `unsupported`: the assistant abstained. */
+export type AnswerStatus = 'supported' | 'partially_supported' | 'unsupported'
+
+export interface AnswerSupport {
+  policy_version: string
+  status: AnswerStatus
+  abstained: boolean
+  reason?: string | null
+  /** Cited chunks plus sources of structured tools that returned data. */
+  source_count: number
+  cited_chunk_ids: number[]
+  checks: Array<Record<string, unknown>>
+  /** Advisory LLM check; never changes `status`. */
+  llm_check?: Record<string, unknown> | null
+}
+
 export interface AIProvenance {
   schema_version?: number
   /** False for fixed system messages (no data found, model refusal, error). */
@@ -74,6 +90,7 @@ export interface AIProvenance {
   prompts?: Array<Record<string, unknown>>
   retrieval?: Record<string, unknown> | null
   tool_calls?: Array<Record<string, unknown>>
+  answer_support?: AnswerSupport | null
 }
 
 export type ProvenanceBundleFormat = 'json' | 'zip'
@@ -84,6 +101,7 @@ export interface ChatResponse {
   route_used: string
   created_at: string
   provenance: AIProvenance
+  support?: AnswerSupport | null
 }
 
 export interface ChatMessage {
@@ -93,6 +111,8 @@ export interface ChatMessage {
   sources: SourceChunk[]
   created_at: string
   provenance?: AIProvenance | null
+  /** Answer policy status of an assistant answer (null for user messages and older answers). */
+  support?: AnswerSupport | null
   /** Owner of the thread (null for messages stored before per-user threads). */
   user_id?: string | null
 }
@@ -126,18 +146,100 @@ export interface CadastreSummary {
   error_message?: string | null
 }
 
+export type CarbonStatus = 'pending' | 'matched' | 'no_factor' | 'no_quantity'
+export type DataQualityTier = 'epd_specific' | 'generic' | 'default'
+export type DeclaredUnit = 'kg' | 't' | 'm3' | 'm2' | 'm' | 'piece'
+
+/** One IFC element: quantities, A1-A3 result and the emission factor used (null when none applied). */
 export interface CarbonRow {
+  id?: number | null
+  file_id?: number | null
+  element_guid?: string | null
+  ifc_type?: string | null
   material: string
-  volume_m3: number
-  carbon_kgco2e: number
-  factor_source: string
+  volume_m3: number | null
+  status: CarbonStatus
+  carbon_kgco2e: number | null
+  factor_source?: string | null
+  factor_id?: number | null
+  dataset_name?: string | null
+  dataset_version?: string | null
+  licence_name?: string | null
+  data_quality_tier?: DataQualityTier | null
+  lifecycle_modules?: string | null
+  declared_unit?: DeclaredUnit | null
+  factor_kgco2e_per_unit?: number | null
+  quantity_declared?: number | null
+  unit_conversion?: string | null
+  module_d_kgco2e?: number | null
+  calculation_note?: string | null
+  calculated_at?: string | null
+}
+
+export interface CarbonDatasetUsed {
+  dataset_name: string
+  dataset_version: string
+  licence_name?: string | null
+  rows: number
 }
 
 export interface CarbonSummary {
   project_id: number
   total_kgco2e: number
+  total_module_d_kgco2e?: number | null
+  matched_count: number
+  unmatched_count: number
+  unmatched_materials: string[]
+  datasets_used: CarbonDatasetUsed[]
   rows: CarbonRow[]
   disclaimer: string
+}
+
+export interface CarbonRecalculation {
+  matched: number
+  no_factor: number
+  no_quantity: number
+  projects: number
+}
+
+/** A tenant emission-factor dataset; `usable`: active, valid today and licensed for commercial use. */
+export interface EmissionFactorDataset {
+  id: number
+  name: string
+  publisher?: string | null
+  dataset_version: string
+  licence_name: string
+  licence_uri?: string | null
+  source_uri?: string | null
+  commercial_use_allowed: boolean
+  valid_from?: string | null
+  valid_until?: string | null
+  notes?: string | null
+  status: 'draft' | 'active' | 'retired'
+  usable: boolean
+  factor_count: number
+  created_at: string
+  updated_at: string
+}
+
+export interface EmissionFactorDatasetCreate {
+  name: string
+  dataset_version: string
+  licence_name: string
+  commercial_use_allowed: boolean
+  publisher?: string | null
+  licence_uri?: string | null
+  source_uri?: string | null
+  valid_from?: string | null
+  valid_until?: string | null
+  notes?: string | null
+}
+
+export interface EmissionFactorImportResult {
+  dataset_id: number
+  imported: number
+  replaced: boolean
+  factor_count: number
 }
 
 export interface CurrentUser {

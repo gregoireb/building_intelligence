@@ -87,7 +87,8 @@ Permissions are strings `<module>.<action>`. `own` = only on resources the user 
 | **Carbon (CSRD E1-6)** | | | | | | |
 | `carbon.read` | yes | yes | yes | yes | yes | yes |
 | `carbon.export` | yes | yes | - | yes | - | yes |
-| `carbon.recompute` | yes | yes | yes | - | - | - |
+| `carbon.recompute` (recalculate a project's carbon from its stored quantities) | yes | yes | yes | - | - | - |
+| `carbon.manage_factors` (tenant emission-factor library: datasets, CSV import, tenant-wide recalculation) | yes | - | - | - | - | - |
 | **Cadastre / enrichment** | | | | | | |
 | `cadastre.read` (summary, KML) | yes | yes | yes | yes | yes | yes |
 | `cadastre.refresh` | yes | yes | - | - | - | - |

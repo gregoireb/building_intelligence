@@ -54,6 +54,7 @@ OWN_SUFFIX = ":own"
 # Tenant-level permissions (not tied to a project).
 PROJECTS_CREATE = "projects.create"
 CORPORA_MANAGE = "corpora.manage"
+CARBON_MANAGE_FACTORS = "carbon.manage_factors"  # emission-factor library of the tenant
 TENANT_MANAGE_USERS = "tenant.manage_users"
 TENANT_MANAGE_ROLES = "tenant.manage_roles"
 TENANT_MANAGE_MODULES = "tenant.manage_modules"
@@ -64,6 +65,7 @@ TENANT_PERMISSIONS: frozenset[str] = frozenset(
     {
         PROJECTS_CREATE,
         CORPORA_MANAGE,
+        CARBON_MANAGE_FACTORS,
         TENANT_MANAGE_USERS,
         TENANT_MANAGE_ROLES,
         TENANT_MANAGE_MODULES,

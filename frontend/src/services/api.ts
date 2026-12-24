@@ -6,7 +6,12 @@ import type {
   AuditExportQuery,
   AuditRetention,
   CadastreSummary,
+  CarbonRecalculation,
   CarbonSummary,
+  AnswerSupport,
+  EmissionFactorDataset,
+  EmissionFactorDatasetCreate,
+  EmissionFactorImportResult,
   ChatMessage,
   ChatResponse,
   ChatScope,
@@ -315,6 +320,54 @@ export async function sendMessage(projectId: number, question: string): Promise<
   return data
 }
 
+export type AnswerSupportTone = 'supported' | 'partial' | 'unsupported'
+
+export interface AnswerSupportBadge {
+  label: string
+  tone: AnswerSupportTone
+  /** Longer explanation (tooltip). */
+  title: string
+}
+
+/** Support status of a chat message (top-level `support`, else its provenance). */
+export function answerSupportOf(message: Pick<ChatMessage, 'support' | 'provenance'>): AnswerSupport | null {
+  return message.support ?? message.provenance?.answer_support ?? null
+}
+
+/**
+ * Badge of the answer policy status (abstain-when-unsupported): computed here so that
+ * components only render it. Null when the message has no status (user messages, errors,
+ * refusals, answers stored before the policy).
+ */
+export function answerSupportBadge(support: AnswerSupport | null | undefined): AnswerSupportBadge | null {
+  if (!support) return null
+  switch (support.status) {
+    case 'supported': {
+      const n = support.source_count
+      return {
+        label: `Supported by ${n} source${n === 1 ? '' : 's'}`,
+        tone: 'supported',
+        title: 'Every statement checked cites a project source retrieved for this question.',
+      }
+    }
+    case 'partially_supported':
+      return {
+        label: 'Partially supported',
+        tone: 'partial',
+        title:
+          'Some statements are not backed by a cited project source (missing citation or a number found in no source). Verify before use.',
+      }
+    case 'unsupported':
+      return {
+        label: 'No supporting source',
+        tone: 'unsupported',
+        title: 'The project documents do not support an answer to this question.',
+      }
+    default:
+      return null
+  }
+}
+
 /**
  * One page of the conversation: the first page holds the latest messages, `nextCursor` loads
  * the earlier ones. Messages are oldest first within a page.
@@ -366,6 +419,50 @@ export async function getCadastreKml(projectId: number): Promise<Blob> {
 
 export async function getCarbonSummary(projectId: number): Promise<CarbonSummary> {
   const { data } = await api.get<CarbonSummary>(`/api/v1/projects/${projectId}/carbon`)
+  return data
+}
+
+/** Recompute a project's carbon from its stored quantities with the factors usable today. */
+export async function recalculateProjectCarbon(projectId: number): Promise<CarbonSummary> {
+  const { data } = await api.post<CarbonSummary>(`/api/v1/projects/${projectId}/carbon/recalculate`)
+  return data
+}
+
+// --------------------------------------------------------------------------- emission-factor library
+
+export async function getEmissionFactorDatasets(): Promise<EmissionFactorDataset[]> {
+  const { data } = await api.get<EmissionFactorDataset[]>('/api/v1/emission-factors/datasets')
+  return data
+}
+
+export async function createEmissionFactorDataset(payload: EmissionFactorDatasetCreate): Promise<EmissionFactorDataset> {
+  const { data } = await api.post<EmissionFactorDataset>('/api/v1/emission-factors/datasets', payload)
+  return data
+}
+
+export async function deleteEmissionFactorDataset(datasetId: number): Promise<void> {
+  await api.delete(`/api/v1/emission-factors/datasets/${datasetId}`)
+}
+
+/** Import a factor CSV into a dataset (validated server-side, all or nothing). */
+export async function importEmissionFactors(
+  datasetId: number,
+  file: File,
+  replace = false,
+): Promise<EmissionFactorImportResult> {
+  const formData = new FormData()
+  formData.append('uploaded_file', file)
+  const { data } = await api.post<EmissionFactorImportResult>(
+    `/api/v1/emission-factors/datasets/${datasetId}/import`,
+    formData,
+    { params: { replace } },
+  )
+  return data
+}
+
+/** Recompute the carbon of every project of the tenant (after an import). */
+export async function recalculateTenantCarbon(): Promise<CarbonRecalculation> {
+  const { data } = await api.post<CarbonRecalculation>('/api/v1/emission-factors/recalculate')
   return data
 }
 

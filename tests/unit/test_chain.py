@@ -6,7 +6,8 @@ import json
 
 from langchain_core.messages import AIMessage, ToolMessage
 
-from backend.db.database import create_carbon_report, create_chunk, create_project
+from backend.db.database import create_chunk, create_project
+from tests.carbon_helpers import add_computed_carbon_row
 from backend.rag.chain import run_chat_graph
 
 
@@ -54,15 +55,7 @@ def test_chain_multi_tool_route(monkeypatch, tenant_connection, default_tenant) 
         text="Crack observed on level 2.",
         metadata={"page": 2},
     )
-    create_carbon_report(
-        connection,
-        project_id=project_id,
-        file_id=None,
-        material="steel",
-        volume_m3=2.0,
-        carbon_kgco2e=15700.0,
-        factor_source="ICE v3",
-    )
+    add_computed_carbon_row(connection, project_id, None, "steel", 2.0, 123.0)
 
     messages = [
         ToolMessage(content=json.dumps({"sources": [{"type": "chunk", "id": 1}]}), name="vector_search", tool_call_id="t1"),

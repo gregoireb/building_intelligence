@@ -21,8 +21,8 @@ embeddings derived from them, chat histories, LLM provider API keys, database cr
 | Browser-side attacker (XSS, clickjacking, malicious site) | The SPA and the API from another origin | Token theft from `sessionStorage`, framing, cross-origin calls. |
 
 **Trust boundaries.** Browser ↔ API (bearer JWT over HTTPS), API ↔ identity provider (JWKS over
-HTTPS), API ↔ PostgreSQL, API ↔ LLM provider, uploaded files ↔ parsers (PyMuPDF, ifcopenshell,
-Tesseract).
+HTTPS), API ↔ PostgreSQL, API ↔ LLM provider, uploaded files ↔ parsers (pypdfium2/PDFium,
+ifcopenshell, Tesseract).
 
 OWASP API Security Top 10 (2023) status:
 
@@ -39,7 +39,7 @@ OWASP API Security Top 10 (2023) status:
 | API7 SSRF | No user-controlled URLs: Geoportail and OIDC endpoints come from settings. |
 | API8 Security misconfiguration | Security headers, strict CORS, API docs off in prod, generic errors, startup guard, no `Server` header. |
 | API9 Improper inventory management | Single versioned prefix `/api/v1`; docs disabled in prod. |
-| API10 Unsafe consumption of APIs | Geoportail responses are parsed defensively; LLM output is rendered as text by React (no HTML injection). |
+| API10 Unsafe consumption of APIs | Geoportail responses are parsed defensively; LLM output is rendered as text by React (no HTML injection). LLM answers pass the deterministic answer policy: citations of chunks not retrieved in the turn are stripped, numbers found in no cited source are flagged, and the assistant abstains when no project source supports an answer; the status is shown to the user and kept in provenance (AI Act transparency, see [architecture.md](architecture.md#answer-policy)). |
 
 ## What is in place
 
@@ -171,7 +171,7 @@ down: `503` or accepted unscanned depending on the policy; EICAR against a real 
 
 ### Sandboxed parsing (`backend/pipeline/sandbox.py`)
 
-PyMuPDF, ifcopenshell and Tesseract parse attacker-controlled files. With
+pypdfium2 (PDFium), ifcopenshell and Tesseract parse attacker-controlled files. With
 `PARSER_SANDBOX_ENABLED=true` (default) every file connector (`PDFConnector`, `IFCConnector`) runs
 in a child process (`python -m backend.pipeline.sandbox`) instead of a thread of the API worker:
 
@@ -421,12 +421,13 @@ proxy, run uvicorn with `--proxy-headers` and `FORWARDED_ALLOW_IPS` so the clien
 | Store | Behaviour | Use |
 |-------|-----------|-----|
 | `memory` (default) | Buckets in the worker process (at most 10 000 keys per scope). With N workers or replicas each limit is effectively N times higher; restarts reset it. | Local development, a single API process |
-| `redis` | Buckets in Redis (`REDIS_URL`), shared by every process. One Lua script per request reads, refills and decrements the bucket atomically, using the Redis server clock (replica clock skew does not matter). | Any deployment with more than one worker or replica |
+| `redis` | Buckets in a Redis-compatible server (`REDIS_URL`; Valkey in compose), shared by every process. One Lua script per request reads, refills and decrements the bucket atomically, using the Redis server clock (replica clock skew does not matter). | Any deployment with more than one worker or replica |
 
 Redis keys are `RATE_LIMIT_REDIS_PREFIX` (default `bi:ratelimit:`) followed by a SHA-256 of
 `<scope>:<key>`, so no email address, IP or user id is stored in clear. Each key expires once its
-bucket would be full again (`burst / rate + 1 s`), so idle clients leave nothing behind. Use a
-dedicated Redis (or database number), with a password (`requirepass` or an ACL user) and TLS
+bucket would be full again (`burst / rate + 1 s`), so idle clients leave nothing behind. Any
+Redis-compatible server works; the compose service runs Valkey (`valkey/valkey`, BSD-3-Clause)
+rather than Redis 7.4+ (RSALv2/SSPL). Use a dedicated instance (or database number), with a password (`requirepass` or an ACL user) and TLS
 (`rediss://`) when it is not on a private network; the password in `REDIS_URL` is masked in logs.
 
 **When Redis cannot answer** (down, timeout after `RATE_LIMIT_REDIS_TIMEOUT_SECONDS`, script error)
@@ -453,14 +454,14 @@ warnings. `RATE_LIMIT_STORE=redis` without `REDIS_URL` is a configuration error 
 environment. The guard cannot count replicas itself: keep `API_INSTANCES` in sync with the
 orchestrator (or simply always use Redis in production).
 
-Local Redis: `docker compose --profile redis up -d redis` (not started by default; password
+Local store: `docker compose --profile redis up -d redis` (Valkey, not started by default; password
 `REDIS_PASSWORD`, default `building`, no persistence, port bound to `127.0.0.1`), then
 `RATE_LIMIT_STORE=redis` and `REDIS_URL=redis://:building@localhost:6379/0` (or `@redis:6379/0`
 from the `backend` container; start it with the same `--profile redis`).
 
 Tests: `tests/unit/test_rate_limit.py` (both stores, Redis via `fakeredis` with Lua, key prefix,
 hashing and TTL, shared quota across clients, thread races never exceeding the burst, fail open /
-closed, back-off, startup ping), `tests/integration/test_redis_rate_limit.py` (real Redis at
+closed, back-off, startup ping), `tests/integration/test_redis_rate_limit.py` (real Redis-compatible server, e.g. the compose Valkey, at
 `TEST_REDIS_URL`, skipped when unreachable), `tests/unit/test_startup_checks.py` (startup rule).
 
 ### Timeouts and input bounds
@@ -522,9 +523,12 @@ fails when:
 
 The forbidden families live in the checker, not in the registry, so a registry edit cannot relax
 the policy. A known case is accepted only through an `exception` with a `reason` and a
-`review_by` date; once the date passes the check fails again. Current exceptions (see
-[What is planned](#what-is-planned)): ICE v3 emission factors, PyMuPDF (AGPL-3.0) and the
-`redis:7` image (RSALv2/SSPL since 7.4).
+`review_by` date; once the date passes the check fails again. Current exceptions:
+none. PDFs are read with pypdfium2 (Apache-2.0/BSD), the rate-limit store runs Valkey
+(BSD-3-Clause) rather than the `redis:7` image (RSALv2/SSPL since 7.4), and no emission factor is
+bundled: the carbon module computes embodied carbon only with the emission-factor datasets each
+tenant imports under its own licence ([modules.md](modules.md#emission-factor-library)); datasets
+whose licence does not allow commercial use are stored but never used.
 
 Run it locally:
 
@@ -569,8 +573,9 @@ or it is forbidden but must be kept for a while (`exceptions`, with a reason and
 7. Choose the audit retention bounds (`AUDIT_RETENTION_DEFAULT_DAYS`, `_MIN_DAYS`, `_MAX_DAYS`)
    that match your legal obligations, then schedule the purge (`AUDIT_PURGE_INTERVAL_SECONDS`, off
    by default, e.g. `86400` for daily, or `python -m backend.audit_maintenance purge`).
-8. More than one API worker or replica: `RATE_LIMIT_STORE=redis`, `REDIS_URL` with a password
-   (TLS when not on a private network) and `API_INSTANCES` set to the process count.
+8. More than one API worker or replica: `RATE_LIMIT_STORE=redis`, `REDIS_URL` to a
+   Redis-compatible server under a permissive licence (Valkey, or Redis 7.2 and earlier; not a
+   Redis 7.4+ image, RSALv2/SSPL) with a password (TLS when not on a private network) and `API_INSTANCES` set to the process count.
 8. `UPLOAD_SCAN=clamav` with a clamd whose signatures are updated (freshclam) and whose
    `StreamMaxLength` exceeds `MAX_UPLOAD_SIZE_MB`; keep `UPLOAD_SCAN_ON_ERROR=auto` (fail closed).
 9. Keep `PARSER_SANDBOX_ENABLED=true`; size `PARSER_SANDBOX_MEMORY_MB` and
@@ -588,6 +593,5 @@ or it is forbidden but must be kept for a while (`exceptions`, with a reason and
 | Local accounts: passkey-only MFA and username-less passkey sign-in | [authentication.md](authentication.md#limitations-and-follow-ups) |
 | Verification module using the sign-off hook | [ADR 0002](adr/0002-role-based-access-control.md) |
 | Per-user chat-thread RLS (`chat.read_own`) behind the API check; pgaudit statement logging for `bi_ops` sessions | [ADR 0002](adr/0002-role-based-access-control.md), [database.md](database.md#break-glass-access) |
-| Clear the licence exceptions: licensed or open emission factors instead of ICE v3 (educational-only terms), PyMuPDF replaced (pypdfium2, pdfplumber) or commercially licensed, `valkey/valkey` or `redis:7.2` instead of `redis:7` | [Licence registry](#third-party-licence-registry-licencesregistryyaml-backendlicence_checkpy) |
 | Parser sandbox as a privilege boundary: separate unprivileged user or seccomp/no-network namespace for the child (today: resource limits only); signature-age check of clamd at startup | [Sandboxed parsing](#sandboxed-parsing-backendpipelinesandboxpy) |
 | Licensed corpora: done (corpora, project enablement, retrieval with licence citations, expiry stops retrieval). Planned: purge of stored chat citations when a corpus is deleted or its licence expires, per-tenant LLM provider override for licensed content, per-tenant bucket / KMS key for corpus files, export of corpus usage for licensors | [ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md#licensed-corpora-85-leak-paths-beyond-the-database), [modules.md](modules.md#licensed-corpora) |

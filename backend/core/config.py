@@ -56,6 +56,16 @@ class Settings(BaseSettings):
     AGENT_TOOL_MAX_ROWS: int = 5000
     # Chunks returned by one vector search (agent tool and grounded fallback); in answer provenance.
     AGENT_RETRIEVAL_TOP_K: int = Field(default=8, ge=1, le=100)
+    # Answer policy (backend/rag/answer_policy.py, docs/architecture.md "Answer policy").
+    # Cosine distance above which a retrieved chunk does not count as evidence; when no chunk is
+    # at or below it (and no structured tool returned data) the assistant abstains without asking
+    # the LLM for an answer. 2.0 (the cosine maximum) disables the relevance gate.
+    ANSWER_ABSTAIN_MAX_DISTANCE: float = Field(default=0.8, ge=0.0, le=2.0)
+    # Flag numbers in an answer that appear in none of its cited sources (deterministic heuristic).
+    ANSWER_NUMBER_CHECK: bool = True
+    # Optional second LLM call grading whether the sources support the answer. Advisory only: its
+    # verdict is recorded in provenance and never changes the answer status. Off by default.
+    ANSWER_LLM_SUPPORT_CHECK: bool = False
     EMBEDDING_MODEL: str = DEFAULT_EMBEDDING_MODEL
     EMBEDDING_BATCH_SIZE: int = 32
     # pgvector HNSW settings applied (transaction-local) to every similarity search. The global
@@ -111,6 +121,9 @@ class Settings(BaseSettings):
     # Licensed corpora (norms documents): accepted upload types, same size cap as project files.
     CORPUS_UPLOAD_EXTENSIONS: Annotated[list[str], NoDecode] = Field(default_factory=lambda: [".pdf"])
     MAX_FILENAME_LENGTH: int = 200
+    # Emission-factor CSV imports (carbon module): size cap and factor rows per import.
+    EMISSION_FACTOR_CSV_MAX_MB: int = Field(default=10, ge=1, le=100)
+    EMISSION_FACTOR_CSV_MAX_ROWS: int = Field(default=50_000, ge=1, le=500_000)
     # Malware scanning of uploads, before a file is accepted for ingestion (docs/security.md).
     # `none`: no scan. `clamav`: stream the file to clamd (INSTREAM over TCP); infected files are
     # refused with 422 and an audit event.
@@ -456,6 +469,10 @@ class Settings(BaseSettings):
     @property
     def max_upload_size_bytes(self) -> int:
         return self.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+
+    @property
+    def emission_factor_csv_max_bytes(self) -> int:
+        return self.EMISSION_FACTOR_CSV_MAX_MB * 1024 * 1024
 
     @property
     def upload_scan_fail_closed(self) -> bool:

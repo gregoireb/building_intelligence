@@ -20,7 +20,7 @@ Connection = psycopg.Connection
 
 # Tenant-owned tables: `tenant_id` column, row-level security forced (migrations 0003, 0004,
 # 0006 for the RBAC memberships, 0007 for the audit log, 0008 for local-account invitations,
-# 0012 for module enablement, 0014 for licensed corpora).
+# 0012 for module enablement, 0014 for licensed corpora, 0018 for the emission-factor library).
 TENANT_TABLE_NAMES: tuple[str, ...] = (
     "projects",
     "files",
@@ -42,6 +42,8 @@ TENANT_TABLE_NAMES: tuple[str, ...] = (
     "corpus_files",
     "corpus_chunks",
     "corpus_chunk_embeddings",
+    "emission_factor_datasets",
+    "emission_factors",
 )
 # Tenant tables the runtime role may only INSERT into and SELECT from (migration 0007).
 APPEND_ONLY_TABLE_NAMES: tuple[str, ...] = ("audit_events",)
@@ -600,25 +602,42 @@ def get_chunks_with_files(connection: Connection, project_id: int, chunk_ids: li
     ).fetchall()
 
 
+# Columns of a carbon report row: quantities extracted from the model, then the calculation
+# result and its provenance (migration 0018). `backend.modules.carbon.calculation` fills the
+# result; a row without a usable emission factor keeps `carbon_kgco2e` NULL and says why.
+CARBON_REPORT_COLUMNS = (
+    "id, project_id, file_id, element_guid, ifc_type, material, volume_m3, area_m2, length_m, mass_kg, "
+    "density_kg_m3, status, carbon_kgco2e, factor_source, factor_id, dataset_id, dataset_name, "
+    "dataset_version, licence_name, data_quality_tier, lifecycle_modules, declared_unit, "
+    "factor_kgco2e_per_unit, quantity_declared, unit_conversion, module_d_kgco2e, calculation_note, calculated_at"
+)
+
+
 def create_carbon_report(
     connection: Connection,
     project_id: int,
     file_id: int | None,
     material: str,
-    volume_m3: float,
-    carbon_kgco2e: float,
-    factor_source: str,
+    volume_m3: float | None = None,
+    *,
+    element_guid: str | None = None,
+    ifc_type: str | None = None,
+    area_m2: float | None = None,
+    length_m: float | None = None,
+    mass_kg: float | None = None,
+    density_kg_m3: float | None = None,
 ) -> int:
-    """Insert one carbon report line and return its id."""
+    """Insert the quantities of one element (status `pending`, no carbon yet) and return its id."""
     return _insert_returning_id(
         connection,
         """
         INSERT INTO carbon_reports (
-            project_id, file_id, material, volume_m3, carbon_kgco2e, factor_source
+            project_id, file_id, material, volume_m3, element_guid, ifc_type, area_m2, length_m,
+            mass_kg, density_kg_m3
         )
-        VALUES (%s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
-        (project_id, file_id, material, volume_m3, carbon_kgco2e, factor_source),
+        (project_id, file_id, material, volume_m3, element_guid, ifc_type, area_m2, length_m, mass_kg, density_kg_m3),
     )
 
 
@@ -628,11 +647,11 @@ def list_carbon_reports(
     file_id: int | None = None,
 ) -> list[dict[str, Any]]:
     """Read carbon reports for a project (optionally filtered by file), in insertion order."""
-    query = """
-        SELECT id, project_id, file_id, material, volume_m3, carbon_kgco2e, factor_source
+    query = f"""
+        SELECT {CARBON_REPORT_COLUMNS}
         FROM carbon_reports
         WHERE project_id = %s
-    """
+    """  # noqa: S608 - constant column list
     params: list[Any] = [project_id]
     if file_id is not None:
         query += " AND file_id = %s"

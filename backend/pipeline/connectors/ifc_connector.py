@@ -1,4 +1,7 @@
-"""IFC connector that extracts structural elements and estimates embodied carbon.
+"""IFC connector that extracts structural elements and their quantities.
+
+It computes no carbon: the carbon module does, with the emission factors of the tenant
+(`backend/modules/carbon/calculation.py`).
 
 Example:
     ```python
@@ -20,7 +23,7 @@ from backend.pipeline.connectors.base import Chunk, ExtractionResult, FileConnec
 
 
 class IFCConnector(FileConnector):
-    """Connector for IFC/BIM models with carbon estimation on extracted elements."""
+    """Connector for IFC/BIM models: elements, materials and quantities (volume, area, length, mass)."""
 
     source_type = SourceType.IFC
 
@@ -37,29 +40,6 @@ class IFCConnector(FileConnector):
         "IfcFoundation",
     )
 
-    DENSITY_KG_M3_DEFAULT = 2400.0
-    DENSITY_MAP_KG_M3: dict[str, float] = {
-        "concrete": 2400.0,
-        "steel": 7850.0,
-        "rebar": 7850.0,
-        "aluminium": 2700.0,
-        "glass": 2500.0,
-        "timber": 500.0,
-        "wood": 500.0,
-        "brick": 1900.0,
-    }
-    # Generic material factors are indicative only and not certifiable without supplier EPD data.
-    MATERIAL_FACTORS_KGCO2E_PER_KG: dict[str, float] = {
-        "concrete": 0.16,
-        "steel": 1.37,
-        "rebar": 1.40,
-        "aluminium": 8.24,
-        "glass": 1.00,
-        "timber": 0.46,
-        "wood": 0.46,
-        "brick": 0.22,
-    }
-
     def __init__(
         self,
         file_path: str | Path,
@@ -68,7 +48,7 @@ class IFCConnector(FileConnector):
         super().__init__(file_path=file_path)
 
     def extract(self) -> dict[str, Any]:
-        """Extract structural IFC elements, quantities, and estimated carbon.
+        """Extract structural IFC elements, materials and quantities.
 
         Returns:
             Dictionary with key `elements`, containing normalized extracted element records.
@@ -92,8 +72,8 @@ class IFCConnector(FileConnector):
                 description = self._to_str(getattr(element, "Description", None))
                 storey = self._extract_storey_name(element)
                 materials = self._extract_material_names(element)
-                volume_m3, area_m2 = self._extract_quantities(element)
-                carbon_kgco2e = self._estimate_carbon(volume_m3, materials)
+                quantities = self._extract_quantities(element)
+                density_kg_m3 = self._extract_material_density(element)
 
                 elements.append(
                     {
@@ -103,9 +83,8 @@ class IFCConnector(FileConnector):
                         "description": description,
                         "storey": storey,
                         "materials": materials,
-                        "volume_m3": volume_m3,
-                        "area_m2": area_m2,
-                        "carbon_kgco2e": carbon_kgco2e,
+                        **quantities,
+                        "density_kg_m3": density_kg_m3,
                     }
                 )
 
@@ -167,11 +146,15 @@ class IFCConnector(FileConnector):
                 f"{record['volume_m3']:.3f} m3" if record.get("volume_m3") is not None else "unknown volume"
             )
             area_text = f"{record['area_m2']:.3f} m2" if record.get("area_m2") is not None else "unknown area"
+            extra = ""
+            if record.get("length_m") is not None:
+                extra += f", length {record['length_m']:.3f} m"
+            if record.get("mass_kg") is not None:
+                extra += f", mass {record['mass_kg']:.1f} kg"
             text = (
                 f"{record['ifc_type']} '{record.get('name') or record['guid']}' on {storey_text}. "
                 f"Materials: {materials_text}. "
-                f"Quantities: volume {volume_text}, area {area_text}. "
-                f"Estimated embodied carbon (A1-A3): {record['carbon_kgco2e']:.2f} kgCO2e."
+                f"Quantities: volume {volume_text}, area {area_text}{extra}."
             )
             metadata = {
                 "guid": record["guid"],
@@ -180,7 +163,9 @@ class IFCConnector(FileConnector):
                 "materials": materials,
                 "volume_m3": record.get("volume_m3"),
                 "area_m2": record.get("area_m2"),
-                "carbon_kgco2e": record["carbon_kgco2e"],
+                "length_m": record.get("length_m"),
+                "mass_kg": record.get("mass_kg"),
+                "density_kg_m3": record.get("density_kg_m3"),
             }
             chunks.append(
                 Chunk(
@@ -257,10 +242,20 @@ class IFCConnector(FileConnector):
         name = self._to_str(getattr(material, "Name", None))
         return [name] if name else []
 
-    def _extract_quantities(self, element: Any) -> tuple[float | None, float | None]:
-        """Extract NetVolume and NetArea quantities from IfcElementQuantity relations."""
-        volume_m3: float | None = None
-        area_m2: float | None = None
+    # IfcQuantity type -> (output key, value attribute, required word in the quantity name)
+    _QUANTITY_KINDS: dict[str, tuple[str, str, str]] = {
+        "IfcQuantityVolume": ("volume_m3", "VolumeValue", ""),
+        "IfcQuantityArea": ("area_m2", "AreaValue", ""),
+        "IfcQuantityLength": ("length_m", "LengthValue", "length"),
+        "IfcQuantityWeight": ("mass_kg", "WeightValue", ""),
+    }
+
+    def _extract_quantities(self, element: Any) -> dict[str, float | None]:
+        """Volume, area, length and mass from IfcElementQuantity relations.
+
+        For each kind the first net quantity wins (name containing "net"), else the first one.
+        """
+        found: dict[str, dict[str, float]] = {key: {} for key, _attr, _word in self._QUANTITY_KINDS.values()}
 
         for definition_relation in list(getattr(element, "IsDefinedBy", []) or []):
             if definition_relation is None or not definition_relation.is_a("IfcRelDefinesByProperties"):
@@ -270,51 +265,58 @@ class IFCConnector(FileConnector):
                 continue
 
             for quantity in list(getattr(quantity_set, "Quantities", []) or []):
+                kind = self._QUANTITY_KINDS.get(quantity.is_a())
+                if kind is None:
+                    continue
+                key, attribute, word = kind
                 quantity_name = (self._to_str(getattr(quantity, "Name", None)) or "").lower()
-                if volume_m3 is None and "volume" in quantity_name:
-                    volume_value = getattr(quantity, "VolumeValue", None)
-                    if volume_value is not None:
-                        volume_m3 = float(volume_value)
-                if area_m2 is None and "area" in quantity_name:
-                    area_value = getattr(quantity, "AreaValue", None)
-                    if area_value is not None:
-                        area_m2 = float(area_value)
+                value = getattr(quantity, attribute, None)
+                if value is None or (word and word not in quantity_name):
+                    continue
+                rank = "net" if "net" in quantity_name else "other"
+                found[key].setdefault(rank, float(value))
 
-        return volume_m3, area_m2
+        return {key: values.get("net", values.get("other")) for key, values in found.items()}
 
-    def _estimate_carbon(self, volume_m3: float | None, materials: list[str]) -> float:
-        """Estimate embodied carbon using material-specific density and factors."""
-        if volume_m3 is None or volume_m3 <= 0:
-            return 0.0
+    def _extract_material_density(self, element: Any) -> float | None:
+        """MassDensity (kg/m3) of the element's first material when the model declares it (IFC4)."""
+        for association in list(getattr(element, "HasAssociations", []) or []):
+            if association is None or not association.is_a("IfcRelAssociatesMaterial"):
+                continue
+            for material in self._materials_from_entity(getattr(association, "RelatingMaterial", None)):
+                for properties in list(getattr(material, "HasProperties", []) or []):
+                    for prop in list(getattr(properties, "Properties", []) or []):
+                        if (self._to_str(getattr(prop, "Name", None)) or "").lower() != "massdensity":
+                            continue
+                        nominal = getattr(prop, "NominalValue", None)
+                        value = getattr(nominal, "wrappedValue", None)
+                        if isinstance(value, (int, float)) and value > 0:
+                            return float(value)
+        return None
 
-        primary_material = (materials[0] if materials else "concrete").lower()
-        factor = self._lookup_factor(primary_material)
-        density = self._lookup_density(primary_material)
-        return float(volume_m3 * density * factor)
-
-    def _lookup_factor(self, material_name: str) -> float:
-        """Resolve a material factor using contains-based fallback matching."""
-        candidate = material_name.lower()
-        if candidate in self.MATERIAL_FACTORS_KGCO2E_PER_KG:
-            return self.MATERIAL_FACTORS_KGCO2E_PER_KG[candidate]
-
-        for key, value in self.MATERIAL_FACTORS_KGCO2E_PER_KG.items():
-            if key in candidate:
-                return value
-
-        return self.MATERIAL_FACTORS_KGCO2E_PER_KG["concrete"]
-
-    def _lookup_density(self, material_name: str) -> float:
-        """Resolve material density using contains-based fallback matching."""
-        candidate = material_name.lower()
-        if candidate in self.DENSITY_MAP_KG_M3:
-            return self.DENSITY_MAP_KG_M3[candidate]
-
-        for key, value in self.DENSITY_MAP_KG_M3.items():
-            if key in candidate:
-                return value
-
-        return self.DENSITY_KG_M3_DEFAULT
+    def _materials_from_entity(self, material: Any) -> list[Any]:
+        """IfcMaterial entities behind a material select (layer sets, lists, constituents, profiles)."""
+        if material is None:
+            return []
+        if material.is_a("IfcMaterial"):
+            return [material]
+        children: list[Any] = []
+        if material.is_a("IfcMaterialList"):
+            children = list(getattr(material, "Materials", []) or [])
+        elif material.is_a("IfcMaterialLayerSetUsage"):
+            children = [getattr(material, "ForLayerSet", None)]
+        elif material.is_a("IfcMaterialProfileSetUsage"):
+            children = [getattr(material, "ForProfileSet", None)]
+        elif material.is_a("IfcMaterialLayerSet"):
+            children = [getattr(layer, "Material", None) for layer in list(getattr(material, "MaterialLayers", []) or [])]
+        elif material.is_a("IfcMaterialConstituentSet"):
+            children = [getattr(c, "Material", None) for c in list(getattr(material, "MaterialConstituents", []) or [])]
+        elif material.is_a("IfcMaterialProfileSet"):
+            children = [getattr(p, "Material", None) for p in list(getattr(material, "MaterialProfiles", []) or [])]
+        result: list[Any] = []
+        for child in children:
+            result.extend(self._materials_from_entity(child))
+        return result
 
     @staticmethod
     def _to_str(value: Any) -> str | None:

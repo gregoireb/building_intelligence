@@ -11,12 +11,12 @@
 
 from __future__ import annotations
 
+import io
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-import fitz
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
@@ -27,6 +27,7 @@ from backend.db.corpora import search_similar_corpus_chunks, searchable_corpus_i
 from backend.db.database import get_connection
 from backend.db.memberships import add_project_member
 from backend.db.tenancy import TenantContext, tenant_tx
+from backend.eval.corpus import write_text_pdf
 from backend.main import app
 from backend.rag import chain as chain_module
 from backend.rag.embedder import embed_text
@@ -38,12 +39,9 @@ NORM_TEXT = "Eurocode 2 clause 7.3: crack width limit wk max 0.3 mm for reinforc
 
 
 def _pdf_bytes(text: str) -> bytes:
-    document = fitz.open()
-    page = document.new_page()
-    page.insert_textbox(fitz.Rect(36, 36, page.rect.width - 36, page.rect.height - 36), text)
-    data = document.tobytes()
-    document.close()
-    return data
+    buffer = io.BytesIO()
+    write_text_pdf([text], buffer, margin=36, font_size=11)
+    return buffer.getvalue()
 
 
 def _headers(provider: FakeOIDCProvider, sub: str, tid: str, roles: list[str] | None = None) -> dict[str, str]:

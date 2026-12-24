@@ -26,7 +26,7 @@ Building Intelligence gives a single chat interface over all of those sources. F
 - **Pluggable LLM**: Mistral or Anthropic Claude, selected through configuration.
 - **Sourced answers**: every response lists the chunks and documents it relies on.
 - **Cadastre view**: parcel reference, surface, polygon and KML export per project.
-- **Embodied carbon (CSRD)**: A1–A3 estimate per material from IFC quantities × ICE Database v3 factors, reported under ESRS E1-6.
+- **Embodied carbon (CSRD)**: A1–A3 estimate per IFC element from model quantities × emission factors from the tenant's own factor library (datasets it is licensed to use, imported as CSV), reported under ESRS E1-6. No factor is bundled.
 - **Extensible connectors**: adding a data source means implementing a single class.
 
 Example questions:
@@ -86,7 +86,7 @@ Adding a source means implementing `extract`, `validate` and `to_chunks` on a `D
 | Agent orchestration | LangGraph `create_react_agent` |
 | LLM | Mistral `mistral-large-latest` (default) or Anthropic Claude, via LangChain |
 | BIM parsing | IfcOpenShell |
-| PDF parsing | PyMuPDF + Tesseract (OCR fallback) |
+| PDF parsing | pypdfium2 (PDFium) + Tesseract (OCR fallback) |
 | Frontend | React 18 + Vite + TypeScript + Tailwind + React Query |
 
 ## Getting started
@@ -194,6 +194,11 @@ GET    /api/v1/projects/{id}/chat/{message_id}/provenance
 DELETE /api/v1/projects/{id}/chat
 
 GET    /api/v1/projects/{id}/carbon
+POST   /api/v1/projects/{id}/carbon/recalculate
+GET    /api/v1/emission-factors/datasets              (+ POST, GET/PATCH/DELETE /{dataset_id})
+POST   /api/v1/emission-factors/datasets/{id}/import
+GET    /api/v1/emission-factors/datasets/{id}/factors
+POST   /api/v1/emission-factors/recalculate
 
 GET    /health
 ```
@@ -255,6 +260,9 @@ The citation-grounded QA evaluation harness (retrieval recall@k/MRR, opt-in answ
 | `LLM_PROVIDER` | `mistral` | `mistral` or `anthropic` |
 | `LLM_MODEL` | `mistral-large-latest` | Model name for the chosen provider |
 | `MISTRAL_API_KEY` / `ANTHROPIC_API_KEY` | — | Key for the chosen provider |
+| `ANSWER_ABSTAIN_MAX_DISTANCE` | `0.8` | Answer policy: cosine distance above which a retrieved chunk is not evidence; with no evidence the assistant abstains without calling the LLM (`2.0` disables; see [docs/architecture.md](docs/architecture.md#answer-policy)) |
+| `ANSWER_NUMBER_CHECK` | `true` | Flag numbers in an answer that appear in none of its cited sources (answer marked partially supported) |
+| `ANSWER_LLM_SUPPORT_CHECK` | `false` | Advisory LLM grading of answer support (extra LLM call; recorded in provenance, never changes the status) |
 | `EMBEDDING_MODEL` | `BAAI/bge-m3` | Any model listed in `backend/core/embedding_constants.py` |
 | `AUTH_ENABLED` | `false` | Require OIDC tokens on `/api/v1` (see [docs/authentication.md](docs/authentication.md)) |
 | `OIDC_ISSUER_URL` / `OIDC_AUDIENCE` | — | Token issuer and accepted audiences |
@@ -268,13 +276,14 @@ The citation-grounded QA evaluation harness (retrieval recall@k/MRR, opt-in answ
 | `APP_UID` / `APP_GID` | `10001` | Docker build args: non-root backend user owning `./data` (use `id -u` / `id -g` on Linux) |
 | `CORPUS_UPLOAD_EXTENSIONS` | `.pdf` | Accepted licensed-corpus documents (module `corpora`) |
 | `RATE_LIMIT_ENABLED` | `true` | Per-user limits on chat and uploads |
+| `RATE_LIMIT_STORE` | `memory` | `redis`: buckets shared by every worker/replica in a Redis-compatible server at `REDIS_URL` (`docker compose --profile redis up -d redis` runs Valkey) |
 | `PAGINATION_DEFAULT_LIMIT` / `PAGINATION_MAX_LIMIT` | `100` / `500` | Page size of the list endpoints when `limit` is omitted / largest `limit` accepted |
 
 Changing `EMBEDDING_MODEL` changes the vector dimension: the backend refuses to start until the `chunk_embeddings` table is dropped and project chunks are re-embedded. See [.env.example](.env.example) for every setting.
 
 ## Carbon module limitations
 
-Embodied carbon is estimated with generic ICE Database v3 factors. Results are indicative and **not certifiable** without supplier Environmental Product Declarations (EPDs). The UI states this clearly.
+The product ships **no emission factor**. Each tenant imports the emission-factor datasets it is licensed to use (national databases, EPD registries, commercial databases under its own licence; see [docs/modules.md](docs/modules.md#emission-factor-library)). Until a dataset is imported, carbon rows say "no factor" and are left out of the totals: there is no fallback value. Results are indicative and **not certifiable** without product-specific Environmental Product Declarations (EPDs); the UI names the datasets and licences actually used.
 
 ## Screenshots
 

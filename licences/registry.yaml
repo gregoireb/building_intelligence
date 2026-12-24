@@ -16,26 +16,9 @@
 
 entries:
   # --- Emission-factor databases ---------------------------------------------------------
-  - name: ICE Database v3.0 (Inventory of Carbon and Energy)
-    kind: emission-factors
-    licence: Circular Ecology Terms & Conditions of Use (free version educational-only; non-educational use needs a registered licence)
-    source: https://circularecology.com/terms-of-use.html
-    usage: Generic A1-A3 factors hard-coded in IFCConnector.MATERIAL_FACTORS_KGCO2E_PER_KG (carbon module).
-    commercial_use: false
-    status: in-use
-    notes: >-
-      Terms (ICE-specific section, updated 2026-06-25): the free "ICE Database Educational" is
-      limited to educational use (16.2, 16.6) and may not be used in tools or software that are
-      not 100% educational (16.8); integration in software needs a registered "Tools and
-      Integration Licence" (17.10); V3.0 is "considered too old to use for further applications"
-      (17.23) and after 2026-09-30 only V5.0 may be used (17.24). Attribution to Circular Ecology
-      Ltd and a link to the download page are required.
-    exception:
-      reason: >-
-        Known non-compliance, accepted only until replaced. Options: register a Tools and
-        Integration Licence against ICE V5.0, buy IC+, or move to an open factor source
-        (EPD / national database with a commercial-use licence). Values are indicative only.
-      review_by: 2027-03-31
+  # None bundled: each tenant imports the datasets it is licensed to use into its own
+  # emission-factor library (carbon module, docs/modules.md). A dataset the product itself
+  # ships or downloads would need an entry here.
 
   # --- Embedding and language models -----------------------------------------------------
   - name: BAAI/bge-m3
@@ -116,6 +99,15 @@ entries:
     commercial_use: true
     status: in-use
 
+  - name: PDFium (bundled in the pypdfium2 wheels)
+    kind: runtime
+    licence: Apache-2.0 / BSD-3-Clause (pypdfium2); PDFium BSD-3-Clause with permissive third-party parts
+    source: https://github.com/pypdfium2-team/pypdfium2/tree/main/LICENSES
+    usage: PDF text extraction and page rendering for the OCR fallback (PDFConnector).
+    commercial_use: true
+    status: in-use
+    notes: Replaces PyMuPDF (AGPL-3.0 or Artifex commercial), removed for licence reasons.
+
   - name: IfcOpenShell
     kind: runtime
     licence: LGPL-3.0-or-later
@@ -132,19 +124,15 @@ entries:
     commercial_use: true
     status: in-use
 
-  - name: Redis (redis:7-alpine image)
+  - name: Valkey (valkey/valkey:9-alpine image)
     kind: runtime
-    licence: RSALv2 OR SSPL-1.0 (Redis 7.4 and later; 7.2 and earlier BSD-3-Clause)
-    source: https://redis.io/legal/licenses/
-    usage: Rate limiting and shared state store in docker-compose.yml.
+    licence: BSD-3-Clause
+    source: https://github.com/valkey-io/valkey/blob/unstable/COPYING
+    usage: >-
+      Optional rate-limit store (compose service `redis`, profile `redis`), Redis-compatible
+      protocol. Replaces the redis image (RSALv2/SSPL since 7.4); do not reintroduce redis >= 7.4.
     commercial_use: true
     status: in-use
-    exception:
-      reason: >-
-        Used internally, not offered as a Redis service, which RSALv2 allows. The floating
-        redis:7 tag resolves to 7.4+, so the image is no longer BSD. Clean fix: switch to the
-        BSD-3-Clause fork valkey/valkey (wire-compatible) or pin redis:7.2.
-      review_by: 2027-03-31
 
   - name: nginx (nginx:alpine image)
     kind: runtime
@@ -186,13 +174,4 @@ entries:
 
 overrides: []
 
-exceptions:
-  - ecosystem: pypi
-    name: pymupdf
-    licence: AGPL-3.0 OR Artifex commercial licence
-    reason: >-
-      PDF text extraction (PDFConnector). AGPL section 13 requires offering the source of the
-      whole application to its network users, which conflicts with distributing the project
-      under MIT and with closed deployments. Options: an Artifex commercial licence, or
-      replace with pypdfium2 (Apache-2.0 / BSD-3-Clause) or pdfplumber + pdfminer.six (MIT).
-    review_by: 2027-03-31
+exceptions: []

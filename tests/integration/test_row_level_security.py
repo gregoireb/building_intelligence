@@ -40,6 +40,7 @@ from backend.db.database import (
     upsert_chunk_embedding,
     vector_literal,
 )
+from backend.db.emission_factors import create_dataset, insert_factors
 from backend.db.roles import provision_roles
 from backend.db.tenancy import TenantContext, provision_user, tenant_tx
 from tests.conftest import SeededTenants, ThrowAwayDatabase
@@ -61,7 +62,7 @@ def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
         bare_chunk = create_chunk(conn, project, file_id, "pdf", "no vector yet")
         upsert_chunk_embedding(conn, chunk, [0.1] * dim)
         message = create_chat_message(conn, project, "user", "question")
-        carbon = create_carbon_report(conn, project, file_id, "concrete", 1.0, 2.0, "ICE v3")
+        carbon = create_carbon_report(conn, project, file_id, "concrete", 1.0)
         run = create_pipeline_run(conn, project, file_id, "success")
         conn.execute("INSERT INTO tenant_memberships (user_id) VALUES (%s)", (user,))
         conn.execute(
@@ -99,6 +100,17 @@ def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
         corpus_chunk = create_corpus_chunk(conn, corpus, corpus_file, "pdf", f"norm of {tenant.slug}")
         bare_corpus_chunk = create_corpus_chunk(conn, corpus, corpus_file, "pdf", "no vector yet")
         upsert_corpus_chunk_embedding(conn, corpus_chunk, [0.1] * dim)
+        dataset = create_dataset(
+            conn,
+            {"name": f"Factors of {tenant.slug}", "dataset_version": "1", "licence_name": "test", "commercial_use_allowed": True},
+        )
+        insert_factors(
+            conn,
+            dataset,
+            [{"material_key": "test material", "declared_unit": "m3", "kgco2e_per_unit": 1.0,
+              "lifecycle_modules": "A1-A3", "data_quality_tier": "default", "aliases": []}],
+        )
+        factor = conn.execute("SELECT id FROM emission_factors WHERE dataset_id = %s", (dataset,)).fetchone()["id"]
     return {
         "projects": project,
         "files": file_id,
@@ -122,6 +134,8 @@ def _seed(conn: psycopg.Connection, tenant: TenantContext) -> dict[str, int]:
         "corpus_chunks": corpus_chunk,
         "bare_corpus_chunk": bare_corpus_chunk,
         "corpus_chunk_embeddings": corpus_chunk,
+        "emission_factor_datasets": dataset,
+        "emission_factors": factor,
     }
 
 
@@ -149,8 +163,7 @@ def _foreign_insert(table: str, other: dict[str, int], tenant_id: Any) -> tuple[
             (tenant_id, project),
         ),
         "carbon_reports": (
-            "INSERT INTO carbon_reports (tenant_id, project_id, material, volume_m3, carbon_kgco2e, factor_source) "
-            "VALUES (%s, %s, 'x', 1, 1, 'x')",
+            "INSERT INTO carbon_reports (tenant_id, project_id, material, volume_m3) VALUES (%s, %s, 'x', 1)",
             (tenant_id, project),
         ),
         "pipeline_runs": (
@@ -212,6 +225,16 @@ def _foreign_insert(table: str, other: dict[str, int], tenant_id: Any) -> tuple[
             "INSERT INTO corpus_chunk_embeddings (chunk_id, tenant_id, corpus_id, embedding) VALUES (%s, %s, %s, %s::vector)",
             (other["bare_corpus_chunk"], tenant_id, other["corpora"], vector_literal([0.2] * dim)),
         ),
+        "emission_factor_datasets": (
+            "INSERT INTO emission_factor_datasets (tenant_id, name, dataset_version, licence_name, commercial_use_allowed) "
+            "VALUES (%s, 'smuggled', '1', 'x', true)",
+            (tenant_id,),
+        ),
+        "emission_factors": (
+            "INSERT INTO emission_factors (tenant_id, dataset_id, material_key, declared_unit, kgco2e_per_unit, data_quality_tier) "
+            "VALUES (%s, %s, 'smuggled', 'kg', 1, 'default')",
+            (tenant_id, other["emission_factor_datasets"]),
+        ),
     }
     return statements[table]
 
@@ -241,6 +264,7 @@ NO_TENANT_PARENT = {
     "tenant_security_policies",
     "tenant_audit_settings",
     "corpora",
+    "emission_factor_datasets",
 }
 # Tables the app role cannot UPDATE or DELETE at all (audit log).
 REWRITABLE_TENANT_TABLES = [t for t in TENANT_TABLE_NAMES if t not in APPEND_ONLY_TABLE_NAMES]
@@ -530,7 +554,7 @@ def _project_rows(conn: psycopg.Connection, project: int, slug: str) -> None:
     chunk = create_chunk(conn, project, file_id, "pdf", f"secret of {slug}")
     upsert_chunk_embedding(conn, chunk, [0.1] * dim)
     create_chat_message(conn, project, "user", "question")
-    create_carbon_report(conn, project, file_id, "concrete", 1.0, 2.0, "ICE v3")
+    create_carbon_report(conn, project, file_id, "concrete", 1.0)
     create_pipeline_run(conn, project, file_id, "success")
     corpus = create_corpus(conn, {"name": f"Norms of {slug}", "licence_name": "licence"})
     enable_corpus_for_project(conn, project, corpus)
