@@ -45,7 +45,7 @@ building-intelligence/
 - **LLM:** provider-agnostic factory in `backend/rag/llm.py` (LangChain chat models). Default Mistral `mistral-large-latest`; Anthropic Claude supported via `LLM_PROVIDER=anthropic`.
 - **Agent orchestration:** LangGraph `create_react_agent` with tool-calling (`vector_search`, `sql_query`, `carbon_summary`).
 - **BIM parsing:** `ifcopenshell`
-- **PDF parsing:** `pymupdf` + `pytesseract` fallback for scanned PDFs
+- **PDF parsing:** `pypdfium2` (PDFium) + `pytesseract` fallback for scanned PDFs; `reportlab` generates PDFs (eval corpus, test fixtures). No PyMuPDF (AGPL).
 
 ### Pipeline structure
 

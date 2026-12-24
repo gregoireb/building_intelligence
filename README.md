@@ -86,7 +86,7 @@ Adding a source means implementing `extract`, `validate` and `to_chunks` on a `D
 | Agent orchestration | LangGraph `create_react_agent` |
 | LLM | Mistral `mistral-large-latest` (default) or Anthropic Claude, via LangChain |
 | BIM parsing | IfcOpenShell |
-| PDF parsing | PyMuPDF + Tesseract (OCR fallback) |
+| PDF parsing | pypdfium2 (PDFium) + Tesseract (OCR fallback) |
 | Frontend | React 18 + Vite + TypeScript + Tailwind + React Query |
 
 ## Getting started

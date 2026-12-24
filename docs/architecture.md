@@ -17,7 +17,7 @@ AI assistant for building inspectors and asset managers. A user creates a projec
 | Agent orchestration | LangGraph `create_react_agent` |
 | LLM | Mistral (default) or Anthropic Claude via LangChain |
 | BIM | IfcOpenShell |
-| PDF | PyMuPDF + Tesseract (OCR fallback) |
+| PDF | pypdfium2 (PDFium) + Tesseract (OCR fallback) |
 | Frontend | React 18 + Vite + TypeScript + Tailwind |
 
 ---
