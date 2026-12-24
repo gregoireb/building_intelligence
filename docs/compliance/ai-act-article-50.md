@@ -45,7 +45,8 @@ deployers should confirm their own obligations with qualified counsel.
 
 Every assistant reply is stamped with a provenance record when it is stored
 (`backend/core/provenance.py`). The record is persisted with the message
-(`chat_messages.provenance`, JSONB) and returned by the API. Schema 2 (current):
+(`chat_messages.provenance`, JSONB) and returned by the API. Schema 3 (current; schema 3 added
+`answer_support`):
 
 ```json
 "provenance": {
@@ -71,7 +72,13 @@ Every assistant reply is stamped with a provenance record when it is stored
     "hnsw_iterative_scan": "relaxed_order", "hnsw_ef_search": 100, "route": "vector_search",
     "chunks": [{ "id": 412, "sha256": "…", "distance": 0.21 }]
   },
-  "tool_calls": [{ "name": "vector_search", "args": { "query": "corrosion level 2" } }]
+  "tool_calls": [{ "name": "vector_search", "args": { "query": "corrosion level 2" } }],
+  "answer_support": {
+    "policy_version": "answer-policy-v1", "status": "supported", "abstained": false,
+    "reason": null, "source_count": 1, "cited_chunk_ids": [412],
+    "checks": [{ "name": "retrieval_gate", "passed": true, "best_distance": 0.21, "max_distance": 0.8 }, "…"],
+    "llm_check": null
+  }
 }
 ```
 
@@ -89,6 +96,12 @@ Every assistant reply is stamped with a provenance record when it is stored
   every wording change, and the SHA-256 of the template text, which detects unversioned edits.
 - `retrieval` records the retrieval parameters (`EMBEDDING_MODEL`, `AGENT_RETRIEVAL_TOP_K`,
   pgvector HNSW settings) and every retrieved chunk with the SHA-256 of its text at answer time.
+- `answer_support` is the answer policy's result (abstain when unsupported, see
+  [architecture.md](../architecture.md#answer-policy)): `supported`, `partially_supported` or
+  `unsupported` (the assistant abstained with a fixed, non-AI reply), and the deterministic
+  checks performed. The UI shows it as a badge on every answer ("Supported by N sources",
+  "Partially supported", "No supporting source"), so the user can tell an answer backed by the
+  project documents from one that is not. Null for refusals, errors and older records.
 - Timeouts and internal errors are now stored as `error` replies in the thread (the HTTP
   status is unchanged: 504 or 500), so the history shows what the user saw.
 - Records written before schema 2 keep their original shape (no `schema_version`, which reads
@@ -116,11 +129,12 @@ messages are explicitly marked as not AI-generated. Legacy messages and any repl
 So that an inspector can justify an answer, `GET /api/v1/projects/{id}/chat/{message_id}/provenance`
 returns a downloadable bundle (`backend/core/provenance_bundle.py`):
 
-- `bundle_metadata`: format `building-intelligence/answer-provenance` v1,
+- `bundle_metadata`: format `building-intelligence/answer-provenance` v2 (v2 added `answer.support`),
   `contains_ai_generated_content`, the disclosure text, export time, exporting user, system
   name and version.
 - `question` and `answer`: text, SHA-256, timestamps, thread owner, and the answer's full
-  provenance record.
+  provenance record; `answer.support` repeats the answer policy status and checks (also a line
+  of the zip `README.txt`).
 - `sources`: every cited or retrieved chunk with chunk id, file id, file name, file type, page
   or IFC storey, text, current text SHA-256, the SHA-256 recorded at answer time and
   `unchanged_since_answer` (false when the chunk was re-ingested or edited since), and the

@@ -255,6 +255,9 @@ The citation-grounded QA evaluation harness (retrieval recall@k/MRR, opt-in answ
 | `LLM_PROVIDER` | `mistral` | `mistral` or `anthropic` |
 | `LLM_MODEL` | `mistral-large-latest` | Model name for the chosen provider |
 | `MISTRAL_API_KEY` / `ANTHROPIC_API_KEY` | — | Key for the chosen provider |
+| `ANSWER_ABSTAIN_MAX_DISTANCE` | `0.8` | Answer policy: cosine distance above which a retrieved chunk is not evidence; with no evidence the assistant abstains without calling the LLM (`2.0` disables; see [docs/architecture.md](docs/architecture.md#answer-policy)) |
+| `ANSWER_NUMBER_CHECK` | `true` | Flag numbers in an answer that appear in none of its cited sources (answer marked partially supported) |
+| `ANSWER_LLM_SUPPORT_CHECK` | `false` | Advisory LLM grading of answer support (extra LLM call; recorded in provenance, never changes the status) |
 | `EMBEDDING_MODEL` | `BAAI/bge-m3` | Any model listed in `backend/core/embedding_constants.py` |
 | `AUTH_ENABLED` | `false` | Require OIDC tokens on `/api/v1` (see [docs/authentication.md](docs/authentication.md)) |
 | `OIDC_ISSUER_URL` / `OIDC_AUDIENCE` | — | Token issuer and accepted audiences |

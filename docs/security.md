@@ -39,7 +39,7 @@ OWASP API Security Top 10 (2023) status:
 | API7 SSRF | No user-controlled URLs: Geoportail and OIDC endpoints come from settings. |
 | API8 Security misconfiguration | Security headers, strict CORS, API docs off in prod, generic errors, startup guard, no `Server` header. |
 | API9 Improper inventory management | Single versioned prefix `/api/v1`; docs disabled in prod. |
-| API10 Unsafe consumption of APIs | Geoportail responses are parsed defensively; LLM output is rendered as text by React (no HTML injection). |
+| API10 Unsafe consumption of APIs | Geoportail responses are parsed defensively; LLM output is rendered as text by React (no HTML injection). LLM answers pass the deterministic answer policy: citations of chunks not retrieved in the turn are stripped, numbers found in no cited source are flagged, and the assistant abstains when no project source supports an answer; the status is shown to the user and kept in provenance (AI Act transparency, see [architecture.md](architecture.md#answer-policy)). |
 
 ## What is in place
 
