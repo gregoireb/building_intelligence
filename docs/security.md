@@ -523,8 +523,12 @@ fails when:
 The forbidden families live in the checker, not in the registry, so a registry edit cannot relax
 the policy. A known case is accepted only through an `exception` with a `reason` and a
 `review_by` date; once the date passes the check fails again. Current exceptions (see
-[What is planned](#what-is-planned)): ICE v3 emission factors, PyMuPDF (AGPL-3.0) and the
-`redis:7` image (RSALv2/SSPL since 7.4).
+[What is planned](#what-is-planned)): PyMuPDF (AGPL-3.0) and the `redis:7` image (RSALv2/SSPL
+since 7.4).
+
+No emission factor is bundled: the carbon module computes embodied carbon only with the
+emission-factor datasets each tenant imports under its own licence ([modules.md](modules.md#emission-factor-library));
+datasets whose licence does not allow commercial use are stored but never used.
 
 Run it locally:
 
@@ -588,6 +592,6 @@ or it is forbidden but must be kept for a while (`exceptions`, with a reason and
 | Local accounts: passkey-only MFA and username-less passkey sign-in | [authentication.md](authentication.md#limitations-and-follow-ups) |
 | Verification module using the sign-off hook | [ADR 0002](adr/0002-role-based-access-control.md) |
 | Per-user chat-thread RLS (`chat.read_own`) behind the API check; pgaudit statement logging for `bi_ops` sessions | [ADR 0002](adr/0002-role-based-access-control.md), [database.md](database.md#break-glass-access) |
-| Clear the licence exceptions: licensed or open emission factors instead of ICE v3 (educational-only terms), PyMuPDF replaced (pypdfium2, pdfplumber) or commercially licensed, `valkey/valkey` or `redis:7.2` instead of `redis:7` | [Licence registry](#third-party-licence-registry-licencesregistryyaml-backendlicence_checkpy) |
+| Clear the licence exceptions: PyMuPDF replaced (pypdfium2, pdfplumber) or commercially licensed, `valkey/valkey` or `redis:7.2` instead of `redis:7` | [Licence registry](#third-party-licence-registry-licencesregistryyaml-backendlicence_checkpy) |
 | Parser sandbox as a privilege boundary: separate unprivileged user or seccomp/no-network namespace for the child (today: resource limits only); signature-age check of clamd at startup | [Sandboxed parsing](#sandboxed-parsing-backendpipelinesandboxpy) |
 | Licensed corpora: done (corpora, project enablement, retrieval with licence citations, expiry stops retrieval). Planned: purge of stored chat citations when a corpus is deleted or its licence expires, per-tenant LLM provider override for licensed content, per-tenant bucket / KMS key for corpus files, export of corpus usage for licensors | [ADR 0001](adr/0001-multi-tenancy-and-data-isolation.md#licensed-corpora-85-leak-paths-beyond-the-database), [modules.md](modules.md#licensed-corpora) |

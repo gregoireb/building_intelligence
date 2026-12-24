@@ -113,7 +113,8 @@ The schema is managed by ordered SQL migrations (`backend/db/migrations/<module>
 | `chunks` | Source-agnostic text units, `metadata` as JSONB |
 | `chunk_embeddings` | `vector(n)` per chunk, HNSW index with cosine distance, cascades on chunk delete |
 | `chat_messages` | Chat history, `sources` as JSONB |
-| `carbon_reports` | Embodied carbon per IFC element/material |
+| `carbon_reports` | Quantities and embodied carbon per IFC element, with the emission factor / dataset / licence used |
+| `emission_factor_datasets`, `emission_factors` | Tenant emission-factor library (imported under the tenant's licence, nothing bundled) |
 | `pipeline_runs` | Ingestion audit log |
 
 The vector dimension follows `EMBEDDING_MODEL`. Startup fails with an explicit error if the stored dimension does not match the configured model.

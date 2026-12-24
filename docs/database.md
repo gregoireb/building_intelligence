@@ -78,6 +78,13 @@ backend/db/migrations/<module_key>/NNNN_<snake_case_name>.sql
   `bi_ops` policies and `ops_access_log`, project-membership policies; see
   [Tenant registry](#tenant-registry), [Project membership](#project-membership) and
   [Break-glass access](#break-glass-access).
+- `core/0016_audit_retention`, `core/0017_auth_followups`: see [Audit log retention](#audit-log-retention)
+  and [authentication.md](authentication.md).
+- `core/0018_emission_factors`: tenant emission-factor library (`emission_factor_datasets`,
+  `emission_factors`) and the quantity / provenance columns of `carbon_reports`
+  ([modules.md](modules.md#emission-factor-library)). Carbon figures computed with the former
+  built-in factors are cleared (rows back to `pending`, quantities kept) and removed from the
+  text and metadata of IFC chunks (their embeddings are not recomputed).
 - Module migrations (ADR 0003, plan step 14): add a `MigrationSource(key, directory)` to
   `MIGRATION_SOURCES` (the directory may live under `backend/modules/<key>/migrations`). Every
   new table must be tenant-owned: `tenant_id uuid NOT NULL DEFAULT app_current_tenant()`, RLS
@@ -133,6 +140,7 @@ Shared schema, `tenant_id` on every tenant-owned row, PostgreSQL row-level secur
 | `tenant_modules` | tenant-owned, RLS forced | Migration `0012` ([modules.md](modules.md)): `(tenant, module_key) -> enabled, settings`. No row: the module's `default_enabled`; existing tenants get explicit `carbon` / `cadastre` rows. |
 | `tenant_security_policies` | tenant-owned, RLS forced | Migration `0009`: one row per tenant (`tenant_id` primary key), `mfa_required` for local accounts, `updated_by`/`updated_at`. |
 | `corpora`, `project_corpora`, `corpus_files`, `corpus_chunks`, `corpus_chunk_embeddings` | tenant-owned, RLS forced | Migration `0014` ([licensed corpora](modules.md#licensed-corpora)): corpus + licence metadata, per-project enablement, documents (`storage_key` bound to tenant and corpus), chunks (ids from the `chunks` sequence) and vectors (`tenant_id`, `corpus_id` denormalized, own HNSW index). |
+| `emission_factor_datasets`, `emission_factors` | tenant-owned, RLS forced | Migration `0018` ([emission-factor library](modules.md#emission-factor-library)): datasets the tenant is licensed to use (publisher, version, licence, `commercial_use_allowed`, validity, status) and their factors (material key, aliases, declared unit, kgCO2e per unit, lifecycle modules, module D apart, data-quality tier, density, EPD reference). Factors cascade from their dataset; `carbon_reports.factor_id` / `dataset_id` are set to NULL when a factor or dataset is deleted (the name/version/licence snapshot stays on the row). No seed data. |
 | `audit_events` | tenant-owned, RLS forced, **append-only** | Migration `0007`. `bi_app` has `INSERT`/`SELECT` only (startup check); a trigger refuses `UPDATE`/`DELETE`/`TRUNCATE` for every role, the owner included, except deletions by the retention function `audit_events_purge` (`0016`). |
 | `tenant_audit_settings` | tenant-owned, RLS forced | Migration `0016`: the tenant's audit retention in days (no row: `AUDIT_RETENTION_DEFAULT_DAYS`). |
 
@@ -292,6 +300,10 @@ uv run --project backend python -m backend.tenants map-role acme --idp-value <gr
 # modules (ADR 0003): list, enable or disable a non-core module (audited)
 uv run --project backend python -m backend.tenants modules acme
 uv run --project backend python -m backend.tenants disable-module acme cadastre
+# emission factors (carbon module): import a licensed dataset, recalculate (runtime role, audited)
+uv run --project backend python -m backend.emission_factors import acme factors.csv \
+  --name "<dataset>" --version <version> --licence "<licence>" --commercial-use --recalculate
+uv run --project backend python -m backend.emission_factors recalculate acme
 ```
 
 ### Audit log retention

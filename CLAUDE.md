@@ -94,6 +94,7 @@ GET    /api/v1/projects/{id}/chat/{message_id}/provenance
 DELETE /api/v1/projects/{id}/chat
 
 GET    /api/v1/projects/{id}/carbon
+POST   /api/v1/projects/{id}/carbon/recalculate
 
 POST   /api/v1/auth/login/webauthn
 GET    /api/v1/auth/mfa/passkeys
@@ -113,6 +114,15 @@ DELETE /api/v1/corpora/{corpus_id}
 POST   /api/v1/corpora/{corpus_id}/files
 GET    /api/v1/corpora/{corpus_id}/files
 DELETE /api/v1/corpora/{corpus_id}/files/{corpus_file_id}
+
+POST   /api/v1/emission-factors/datasets
+GET    /api/v1/emission-factors/datasets
+GET    /api/v1/emission-factors/datasets/{dataset_id}
+PATCH  /api/v1/emission-factors/datasets/{dataset_id}
+DELETE /api/v1/emission-factors/datasets/{dataset_id}
+POST   /api/v1/emission-factors/datasets/{dataset_id}/import
+GET    /api/v1/emission-factors/datasets/{dataset_id}/factors
+POST   /api/v1/emission-factors/recalculate
 GET    /health
 ```
 
@@ -144,7 +154,7 @@ Future sources (documented, not implemented): IoT/MQTT, BMS logs, Copernicus sat
 
 - **Chunk:** atomic text unit stored in PostgreSQL, embedded as a vector. Source-agnostic.
 - **Building:** cross-source anchor. PDFs, IFC files, and API enrichments are linked to a `building_id`.
-- **Carbon report:** per-material embodied carbon estimate (A1-A3 scope) using ICE Database v3 factors. CSRD indicator: ESRS E1-6.
+- **Carbon report:** per-element embodied carbon estimate (A1-A3 scope) from IFC quantities and the tenant's emission-factor library (`emission_factor_datasets` / `emission_factors`, imported by the tenant under its own licence, `docs/modules.md`). No factor values in code or seed data; a material without a usable factor is reported as "no factor", never estimated. CSRD indicator: ESRS E1-6.
 - **Defect taxonomy:** normalized labels — `crack`, `corrosion`, `moisture`, `spalling`, `deformation`, `other`.
 
 ---
