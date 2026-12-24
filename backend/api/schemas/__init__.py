@@ -4,6 +4,7 @@ from backend.api.schemas.cadastre import CadastreCoordinates, CadastreGeometry, 
 from backend.api.schemas.carbon import CARBON_DISCLAIMER, CarbonRow, CarbonSummary
 from backend.api.schemas.chat import (
     AIProvenance,
+    AnswerSupport,
     ChatExport,
     ChatExportMetadata,
     ChatMessage,
@@ -17,6 +18,7 @@ from backend.api.schemas.project import ProjectCreate, ProjectResponse, ProjectU
 
 __all__ = [
     "AIProvenance",
+    "AnswerSupport",
     "CadastreCoordinates",
     "CadastreGeometry",
     "CadastreSummary",

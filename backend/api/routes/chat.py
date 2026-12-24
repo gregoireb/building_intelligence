@@ -20,6 +20,7 @@ from backend.api.pagination import PageRequest, page_params
 from backend.api.schemas.corpus import CorpusCitation
 from backend.api.schemas import (
     AIProvenance,
+    AnswerSupport,
     ChatExport,
     ChatExportMetadata,
     ChatMessage,
@@ -187,7 +188,14 @@ async def ask_project_chat(
         route_used=route_used,
         created_at=generated_at,
         provenance=AIProvenance.model_validate(provenance),
+        support=_support(provenance),
     )
+
+
+def _support(provenance: dict[str, Any] | None) -> AnswerSupport | None:
+    """Answer policy result stored in a provenance record (None before schema 3 and for errors)."""
+    support = (provenance or {}).get("answer_support")
+    return AnswerSupport.model_validate(support) if isinstance(support, dict) else None
 
 
 def _store_error_reply(conn: Connection, tenant: TenantContext, project_id: int, content: str, reason: str) -> None:
@@ -372,6 +380,7 @@ def _to_chat_message(row: dict[str, Any]) -> ChatMessage:
         sources=sources,
         created_at=iso_timestamp(row["created_at"]),
         provenance=AIProvenance.model_validate(provenance) if provenance else None,
+        support=_support(provenance),
         user_id=str(row["user_id"]) if row.get("user_id") else None,
     )
 
