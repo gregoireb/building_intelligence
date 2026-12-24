@@ -268,6 +268,7 @@ The citation-grounded QA evaluation harness (retrieval recall@k/MRR, opt-in answ
 | `APP_UID` / `APP_GID` | `10001` | Docker build args: non-root backend user owning `./data` (use `id -u` / `id -g` on Linux) |
 | `CORPUS_UPLOAD_EXTENSIONS` | `.pdf` | Accepted licensed-corpus documents (module `corpora`) |
 | `RATE_LIMIT_ENABLED` | `true` | Per-user limits on chat and uploads |
+| `RATE_LIMIT_STORE` | `memory` | `redis`: buckets shared by every worker/replica in a Redis-compatible server at `REDIS_URL` (`docker compose --profile redis up -d redis` runs Valkey) |
 | `PAGINATION_DEFAULT_LIMIT` / `PAGINATION_MAX_LIMIT` | `100` / `500` | Page size of the list endpoints when `limit` is omitted / largest `limit` accepted |
 
 Changing `EMBEDDING_MODEL` changes the vector dimension: the backend refuses to start until the `chunk_embeddings` table is dropped and project chunks are re-embedded. See [.env.example](.env.example) for every setting.
