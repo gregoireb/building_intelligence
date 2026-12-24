@@ -59,6 +59,22 @@ export interface CorpusCitation {
 // Machine-readable marker of AI-generated content (EU AI Act Art. 50).
 export type ReplyKind = 'llm_answer' | 'canned' | 'refusal' | 'error'
 
+/** Answer policy status (abstain-when-unsupported). `unsupported`: the assistant abstained. */
+export type AnswerStatus = 'supported' | 'partially_supported' | 'unsupported'
+
+export interface AnswerSupport {
+  policy_version: string
+  status: AnswerStatus
+  abstained: boolean
+  reason?: string | null
+  /** Cited chunks plus sources of structured tools that returned data. */
+  source_count: number
+  cited_chunk_ids: number[]
+  checks: Array<Record<string, unknown>>
+  /** Advisory LLM check; never changes `status`. */
+  llm_check?: Record<string, unknown> | null
+}
+
 export interface AIProvenance {
   schema_version?: number
   /** False for fixed system messages (no data found, model refusal, error). */
@@ -74,6 +90,7 @@ export interface AIProvenance {
   prompts?: Array<Record<string, unknown>>
   retrieval?: Record<string, unknown> | null
   tool_calls?: Array<Record<string, unknown>>
+  answer_support?: AnswerSupport | null
 }
 
 export type ProvenanceBundleFormat = 'json' | 'zip'
@@ -84,6 +101,7 @@ export interface ChatResponse {
   route_used: string
   created_at: string
   provenance: AIProvenance
+  support?: AnswerSupport | null
 }
 
 export interface ChatMessage {
@@ -93,6 +111,8 @@ export interface ChatMessage {
   sources: SourceChunk[]
   created_at: string
   provenance?: AIProvenance | null
+  /** Answer policy status of an assistant answer (null for user messages and older answers). */
+  support?: AnswerSupport | null
   /** Owner of the thread (null for messages stored before per-user threads). */
   user_id?: string | null
 }

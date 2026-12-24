@@ -1,3 +1,4 @@
+import { answerSupportBadge, answerSupportOf, type AnswerSupportTone } from '../../services/api'
 import type { ChatMessage, ProvenanceBundleFormat } from '../../types'
 import { SourceList } from './SourceList'
 
@@ -34,6 +35,12 @@ function systemMessageLabel(message: ChatMessage): string {
   }
 }
 
+const SUPPORT_BADGE_CLASSES: Record<AnswerSupportTone, string> = {
+  supported: 'border-emerald-200 bg-emerald-50 text-emerald-800',
+  partial: 'border-amber-200 bg-amber-50 text-amber-900',
+  unsupported: 'border-rose-200 bg-rose-50 text-rose-800',
+}
+
 function bubbleLabel(isUser: boolean, aiGenerated: boolean, author?: string): string {
   if (isUser) return author ? `Message from ${author}` : 'Your message'
   return aiGenerated ? 'AI-generated answer' : 'System message, not AI-generated'
@@ -49,6 +56,7 @@ export function MessageBubble({
   const isUser = message.role === 'user'
   const aiGenerated = isAIGenerated(message)
   const generator = aiGenerated ? generatorLabel(message) : undefined
+  const supportBadge = isUser ? null : answerSupportBadge(answerSupportOf(message))
 
   return (
     <div className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
@@ -73,6 +81,16 @@ export function MessageBubble({
           // Fixed text written by the system, not by the model: labelled so it is not mistaken for AI output.
           <p className="mb-2 inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2 py-1 text-[11px] font-semibold text-slate-700">
             {systemMessageLabel(message)}
+          </p>
+        )}
+        {supportBadge && (
+          // Answer policy status: how far the project sources support this answer.
+          <p
+            className={`mb-2 mr-1 inline-flex rounded-full border px-2 py-1 text-[11px] font-semibold ${SUPPORT_BADGE_CLASSES[supportBadge.tone]}`}
+            title={supportBadge.title}
+            data-testid="answer-support-badge"
+          >
+            {supportBadge.label}
           </p>
         )}
         {!isUser && routeUsed && (
