@@ -11,7 +11,8 @@ dependencies = [
     "pydantic>=2.7.0",
     "pydantic-settings>=2.14.2",
     # Pipeline — documents
-    "pymupdf>=1.24.0",
+    "pypdfium2>=5",
+    "reportlab>=4.0",
     "pytesseract>=0.3.13",
     "pillow>=10.3.0",
     "chonkie>=1.6.7",

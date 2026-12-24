@@ -13,11 +13,11 @@ import sys
 import time
 from pathlib import Path
 
-import fitz
 import pytest
 
 from backend.core.config import settings
 from backend.core.types import SourceType
+from backend.eval.corpus import write_text_pdf
 from backend.pipeline.connectors.base import ConnectorStatus, ExtractionResult, FileConnector, ValidationReport
 from backend.pipeline.connectors.pdf_connector import PDFConnector
 from backend.pipeline.sandbox import (
@@ -64,10 +64,7 @@ def test_result_crosses_the_boundary_and_stdout_noise_is_ignored(source: Path, m
 
 def test_real_pdf_connector_runs_in_the_sandbox(tmp_path: Path) -> None:
     path = tmp_path / "report.pdf"
-    document = fitz.open()
-    document.new_page().insert_text((50, 72), "Corrosion observed on the north balcony rebar.")
-    document.save(path)
-    document.close()
+    write_text_pdf(["Corrosion observed on the north balcony rebar."], path)
     in_process = PDFConnector(path).run()
 
     result = _run(PDFConnector(path))

@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-import fitz
-
 from backend.core.config import settings
 from backend.core.types import SourceType
 from backend.core.embedding_constants import embedding_dimension_for_model
@@ -18,17 +16,13 @@ from backend.db.database import (
     list_pipeline_runs,
 )
 from backend.db.tenancy import tenant_tx
+from backend.eval.corpus import write_text_pdf
 from backend.pipeline.connectors.base import Chunk, ConnectorStatus, ExtractionResult, ValidationReport
 from backend.pipeline.orchestrator import embed_project_chunks, ingest_file, ingest_project_address
 
 
 def _build_text_pdf(path: Path, text: str) -> None:
-    document = fitz.open()
-    page = document.new_page()
-    box = fitz.Rect(36, 36, page.rect.width - 36, page.rect.height - 36)
-    page.insert_textbox(box, text)
-    document.save(path)
-    document.close()
+    write_text_pdf([text], path, margin=36, font_size=11)
 
 
 def test_ingest_file_persists_pdf_chunks_end_to_end(tmp_path: Path, monkeypatch, database_url: str, default_tenant) -> None:

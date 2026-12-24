@@ -4,19 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import fitz
-
+from backend.eval.corpus import write_text_pdf
 from backend.pipeline.connectors.pdf_connector import PDFConnector
 
 
 def _build_text_pdf(path: Path, text: str) -> None:
     """Create a minimal text PDF fixture."""
-    document = fitz.open()
-    page = document.new_page()
-    text_box = fitz.Rect(36, 36, page.rect.width - 36, page.rect.height - 36)
-    page.insert_textbox(text_box, text)
-    document.save(path)
-    document.close()
+    write_text_pdf([text], path, margin=36, font_size=11)
 
 
 def test_pdf_connector_produces_chunks_with_neutral_metadata(tmp_path: Path) -> None:
