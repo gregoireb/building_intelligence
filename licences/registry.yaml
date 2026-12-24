@@ -132,19 +132,15 @@ entries:
     commercial_use: true
     status: in-use
 
-  - name: Redis (redis:7-alpine image)
+  - name: Valkey (valkey/valkey:9-alpine image)
     kind: runtime
-    licence: RSALv2 OR SSPL-1.0 (Redis 7.4 and later; 7.2 and earlier BSD-3-Clause)
-    source: https://redis.io/legal/licenses/
-    usage: Rate limiting and shared state store in docker-compose.yml.
+    licence: BSD-3-Clause
+    source: https://github.com/valkey-io/valkey/blob/unstable/COPYING
+    usage: >-
+      Optional rate-limit store (compose service `redis`, profile `redis`), Redis-compatible
+      protocol. Replaces the redis image (RSALv2/SSPL since 7.4); do not reintroduce redis >= 7.4.
     commercial_use: true
     status: in-use
-    exception:
-      reason: >-
-        Used internally, not offered as a Redis service, which RSALv2 allows. The floating
-        redis:7 tag resolves to 7.4+, so the image is no longer BSD. Clean fix: switch to the
-        BSD-3-Clause fork valkey/valkey (wire-compatible) or pin redis:7.2.
-      review_by: 2027-03-31
 
   - name: nginx (nginx:alpine image)
     kind: runtime
