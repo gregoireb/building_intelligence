@@ -149,6 +149,13 @@ class World:
         )
         assert corpus_file.status_code == 201, corpus_file.text
         self.corpus_file_id = corpus_file.json()["id"]
+        dataset = client.post(
+            "/api/v1/emission-factors/datasets",
+            json={"name": "Factors", "dataset_version": "1", "licence_name": "Test licence", "commercial_use_allowed": True},
+            headers=self.admin,
+        )
+        assert dataset.status_code == 201, dataset.text
+        self.dataset_id = dataset.json()["id"]
         with get_connection(database_url) as conn, tenant_tx(conn, tenants.a):
             create_chunk(
                 conn, self.project, None, "api", "Cadastre",
@@ -217,7 +224,11 @@ def _phase(method: str, path: str) -> int:
     """Order: reads and creations, then member/user removals, then the project deletion."""
     if method != "DELETE":
         return 0
-    if path in {"/api/v1/projects/{project_id}", "/api/v1/corpora/{corpus_id}"}:
+    if path in {
+        "/api/v1/projects/{project_id}",
+        "/api/v1/corpora/{corpus_id}",
+        "/api/v1/emission-factors/datasets/{dataset_id}",
+    }:
         return 3
     return 1 if "{project_id}" in path else 2
 
@@ -232,6 +243,7 @@ def _fill(path: str, w: World, subject_id: str) -> str:
         "module_key": "carbon",
         "corpus_id": str(w.corpus_id),
         "corpus_file_id": str(w.corpus_file_id),
+        "dataset_id": str(w.dataset_id),
     }
     return re.sub(r"\{(\w+)\}", lambda m: values[m.group(1)], path)
 
@@ -265,6 +277,14 @@ def _request_kwargs(method: str, path: str, w: World) -> dict[str, Any]:
         return {"json": {"name": "Created in matrix", "licence_name": "Matrix licence"}}
     if method == "PATCH" and path == "/api/v1/corpora/{corpus_id}":
         return {"json": {"licence_notes": "edited"}}
+    if method == "POST" and path == "/api/v1/emission-factors/datasets":
+        return {"json": {"name": "Created in matrix", "dataset_version": "1", "licence_name": "L", "commercial_use_allowed": False}}
+    if method == "PATCH" and path == "/api/v1/emission-factors/datasets/{dataset_id}":
+        return {"json": {"notes": "edited"}}
+    if method == "POST" and path == "/api/v1/emission-factors/datasets/{dataset_id}/import":
+        # Fake test values, not real emission factors.
+        csv = b"material_key,declared_unit,kgco2e_per_unit,data_quality_tier\ntest material,kg,0.5,default\n"
+        return {"files": {"uploaded_file": ("matrix.csv", csv, "text/csv")}}
     if path == "/api/v1/admin/security-policy" and method == "PUT":
         return {"json": {"mfa_required": False}}
     if path == "/api/v1/admin/role-mappings" and method == "DELETE":

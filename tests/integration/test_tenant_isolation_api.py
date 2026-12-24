@@ -20,7 +20,6 @@ from fastapi.testclient import TestClient
 from backend.core.config import settings
 from backend.core.embedding_constants import embedding_dimension_for_model
 from backend.db.database import (
-    create_carbon_report,
     create_chunk,
     create_pipeline_run,
     get_connection,
@@ -29,6 +28,7 @@ from backend.db.database import (
 from backend.db.tenancy import tenant_tx
 from backend.main import app
 from backend.rag import chain as chain_module
+from tests.carbon_helpers import add_computed_carbon_row
 from tests.conftest import ADMIN_ROLE, FakeOIDCProvider, SeededTenants
 
 CANARY = "CANARY-TENANT-B-5c1e9a"
@@ -103,7 +103,7 @@ def world(
                 metadata={"cadastral_reference": CANARY, "parcel_geometry": [[[6.1, 49.6], [6.2, 49.6], [6.1, 49.6]]]},
             )
             upsert_chunk_embedding(conn, api_chunk, [0.06] * dim)
-            create_carbon_report(conn, project_b, file_b, f"alloy-{CANARY}", 9.0, 99999.0, "ICE v3")
+            add_computed_carbon_row(conn, project_b, file_b, f"alloy-{CANARY}", 9.0, 99999.0)
             create_pipeline_run(conn, project_b, file_b, "failed", error_msg=CANARY)
         chat_calls.clear()
         yield {

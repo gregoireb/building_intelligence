@@ -14,6 +14,7 @@ from backend.core.rbac import ProjectRole, TenantRole
 #                                   admin  pm     insp   rev    viewer auditor
 ADR_MATRIX: dict[str, tuple[str, str, str, str, str, str]] = {
     "audit.read":                  ("yes", "-",   "-",   "-",   "-",   "yes"),
+    "carbon.manage_factors":       ("yes", "-",   "-",   "-",   "-",   "-"),
     "corpora.manage":              ("yes", "-",   "-",   "-",   "-",   "-"),
     "projects.create":             ("yes", "-",   "-",   "-",   "-",   "-"),
     "tenant.manage_modules":       ("yes", "-",   "-",   "-",   "-",   "-"),

@@ -286,22 +286,28 @@ def test_cadastre_hook_enriches_and_defers_embedding(
 
 def test_carbon_hook_only_for_ifc_and_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     inserted: list[dict] = []
-    monkeypatch.setattr(
-        carbon_hooks, "create_carbon_report", lambda **kw: inserted.append(kw)
-    )
+    recalculated: list[list[int]] = []
+
+    def _create(**kw):  # noqa: ANN003, ANN202
+        inserted.append(kw)
+        return len(inserted)
+
+    monkeypatch.setattr(carbon_hooks, "create_carbon_report", _create)
+    monkeypatch.setattr(carbon_hooks, "recalculate", lambda conn, report_ids: recalculated.append(list(report_ids)))
     chunks = [
         Chunk(
             text="wall",
             source_type=SourceType.IFC,
             source_id="w",
-            metadata={"carbon_kgco2e": 12.5, "volume_m3": 2, "materials": ["Concrete"]},
+            metadata={"guid": "w", "ifc_type": "IfcWall", "volume_m3": 2, "materials": ["Concrete"]},
         ),
         Chunk(
             text="door",
             source_type=SourceType.IFC,
             source_id="d",
-            metadata={"volume_m3": 1},
+            metadata={"guid": "d", "ifc_type": "IfcDoor", "area_m2": 1.5},
         ),
+        Chunk(text="not an element", source_type=SourceType.IFC, source_id="x", metadata={}),
     ]
 
     def _event(
@@ -321,7 +327,9 @@ def test_carbon_hook_only_for_ifc_and_enabled(monkeypatch: pytest.MonkeyPatch) -
     registry.dispatch_chunks_persisted(_event(SourceType.IFC, None), {"core", "carbon"})
     assert inserted == []
     registry.dispatch_chunks_persisted(_event(SourceType.IFC), {"core", "carbon"})
+    # Quantities are stored per element (no carbon from the connector), then computed.
     assert [
-        (r["material"], r["carbon_kgco2e"], r["volume_m3"], r["file_id"])
+        (r["material"], r["volume_m3"], r["area_m2"], r["ifc_type"], r["file_id"])
         for r in inserted
-    ] == [("Concrete", 12.5, 2.0, 3)]
+    ] == [("Concrete", 2.0, None, "IfcWall", 3), ("unknown", None, 1.5, "IfcDoor", 3)]
+    assert recalculated == [[1, 2]]

@@ -35,6 +35,7 @@ CORE_LABELS = [
     "core/0015_rls_hardening",
     "core/0016_audit_retention",
     "core/0017_auth_followups",
+    "core/0018_emission_factors",
 ]
 # Migrations equivalent to the DDL the former init_db() ran (pre-tenancy databases).
 LEGACY_LABELS = CORE_LABELS[:2]

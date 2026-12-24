@@ -17,6 +17,7 @@ from backend.core.config import settings
 from backend.core.embedding_constants import embedding_dimension_for_model
 from backend.core.types import SourceType
 from backend.db.database import create_file, create_project, get_connection
+from backend.db.emission_factors import create_dataset, insert_factors
 from backend.db.modules import enabled_module_keys, set_module_enabled
 from backend.db.tenancy import tenant_tx
 from backend.main import app
@@ -285,7 +286,8 @@ def _fake_ifc_connector(*_args: Any, **_kwargs: Any):  # noqa: ANN202
                 source_type=SourceType.IFC,
                 source_id="wall-1",
                 metadata={
-                    "carbon_kgco2e": 42.0,
+                    "guid": "wall-1",
+                    "ifc_type": "IfcWall",
                     "volume_m3": 3.0,
                     "materials": ["Concrete"],
                 },
@@ -323,6 +325,14 @@ def test_ifc_ingestion_writes_carbon_only_when_enabled(
     ifc_path.write_text("ISO-10303-21;\nHEADER;\nENDSEC;\n")
     with get_connection(database_url) as conn:
         with tenant_tx(conn, default_tenant):
+            # Fake test factor (14 kgCO2e/m3), not a real value.
+            dataset = create_dataset(
+                conn, {"name": "Test factors", "dataset_version": "1", "licence_name": "test", "commercial_use_allowed": True}
+            )
+            insert_factors(conn, dataset, [{
+                "material_key": "concrete", "declared_unit": "m3", "kgco2e_per_unit": 14.0,
+                "lifecycle_modules": "A1-A3", "data_quality_tier": "generic", "aliases": [],
+            }])
             project = create_project(conn, name="IFC")
             file_id = create_file(
                 conn, project, "model.ifc", "ifc", file_path=str(ifc_path)

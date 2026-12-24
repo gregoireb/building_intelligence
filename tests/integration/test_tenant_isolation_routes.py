@@ -35,7 +35,7 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from backend.core.config import settings
-from backend.db.database import get_connection
+from backend.db.database import create_carbon_report, get_connection
 from backend.db.tenancy import set_tenant_name, tenant_tx
 from backend.main import app
 from tests.conftest import ADMIN_ROLE, CREATOR_ROLE, FakeOIDCProvider, LocalAuth, SeededTenants, ThrowAwayDatabase
@@ -74,6 +74,14 @@ def _upload() -> dict[str, Any]:
     return {"files": {"uploaded_file": ("attack.pdf", PDF_BYTES, "application/pdf")}}
 
 
+# Fake test values, not real emission factors.
+FACTOR_CSV = b"material_key,declared_unit,kgco2e_per_unit,data_quality_tier\ntest material,m3,1.5,default\n"
+
+
+def _factor_csv() -> dict[str, Any]:
+    return {"files": {"uploaded_file": ("factors.csv", FACTOR_CSV, "text/csv")}}
+
+
 LOCAL_AUTH_TESTS = "tests.integration.test_local_auth_api"
 SESSION_TESTS = "tests.integration.test_auth_sessions_api"
 MFA_TESTS = "tests.integration.test_local_mfa_api"
@@ -107,6 +115,21 @@ ISOLATION_CASES: dict[tuple[str, str], Case] = {
     ("DELETE", "/api/v1/projects/{project_id}/chat"): Case("project"),
     # carbon, cadastre
     ("GET", "/api/v1/projects/{project_id}/carbon"): Case("project"),
+    ("POST", "/api/v1/projects/{project_id}/carbon/recalculate"): Case("project"),
+    # emission-factor library (carbon module)
+    ("GET", "/api/v1/emission-factors/datasets"): Case("tenant"),
+    # Called once per identity of A: the second creation is a name conflict within A (409).
+    ("POST", "/api/v1/emission-factors/datasets"): Case(
+        "tenant",
+        {"json": {"name": "A factors", "dataset_version": "1", "licence_name": "A", "commercial_use_allowed": True}},
+        statuses=(201, 409),
+    ),
+    ("GET", "/api/v1/emission-factors/datasets/{dataset_id}"): Case("tenant_object"),
+    ("PATCH", "/api/v1/emission-factors/datasets/{dataset_id}"): Case("tenant_object", {"json": {"notes": "pwned"}}),
+    ("DELETE", "/api/v1/emission-factors/datasets/{dataset_id}"): Case("tenant_object"),
+    ("POST", "/api/v1/emission-factors/datasets/{dataset_id}/import"): Case("tenant_object", _factor_csv()),
+    ("GET", "/api/v1/emission-factors/datasets/{dataset_id}/factors"): Case("tenant_object"),
+    ("POST", "/api/v1/emission-factors/recalculate"): Case("tenant"),
     ("GET", "/api/v1/projects/{project_id}/cadastre"): Case("project"),
     ("GET", "/api/v1/projects/{project_id}/cadastre/kml"): Case("project"),
     # licensed corpora (module enabled for both tenants by the fixture)
@@ -343,6 +366,23 @@ def world(
         upload_b = {"files": {"uploaded_file": (f"norm-{CANARY}.pdf", PDF_BYTES, "application/pdf")}}
         ids["corpus_file_id"] = str(_ok(client.post(f"/api/v1/corpora/{ids['corpus_id']}/files", headers=bob, **upload_b))["id"])
         _ok(client.put(f"/api/v1/projects/{ids['project_id']}/corpora/{ids['corpus_id']}", headers=bob))
+        # Emission factors: B's dataset and factor carry the canary; B's project has a computed row.
+        dataset_b = _ok(client.post(
+            "/api/v1/emission-factors/datasets",
+            json={"name": f"Factors {CANARY}", "dataset_version": "1", "licence_name": f"Licence {CANARY}",
+                  "commercial_use_allowed": True, "notes": CANARY},
+            headers=bob,
+        ))
+        ids["dataset_id"] = str(dataset_b["id"])
+        csv_b = f"material_key,declared_unit,kgco2e_per_unit,data_quality_tier\nalloy-{CANARY},m3,7,default\n".encode()
+        _ok(client.post(
+            f"/api/v1/emission-factors/datasets/{ids['dataset_id']}/import",
+            files={"uploaded_file": ("b.csv", csv_b, "text/csv")},
+            headers=bob,
+        ))
+        with get_connection(empty_database.owner_url) as owner, tenant_tx(owner, two_tenants.b.for_job("seed")):
+            create_carbon_report(owner, int(ids["project_id"]), None, f"alloy-{CANARY}", 2.0)
+        _ok(client.post(f"/api/v1/projects/{ids['project_id']}/carbon/recalculate", headers=bob))
         chat_tenants.clear()
         yield World(client, empty_database, two_tenants, alice, ada, bob, ids, chat_tenants)
 
@@ -498,9 +538,14 @@ def test_tenant_lists_show_only_the_callers_tenant(world: World) -> None:
         "/api/v1/admin/audit-events/export",
         "/api/v1/corpora",
         f"/api/v1/projects/{world.ids['a_project']}/corpora",
+        "/api/v1/emission-factors/datasets",
+        f"/api/v1/projects/{world.ids['a_project']}/carbon",
     ):
         assert CANARY not in client.get(path, headers=alice).text, path
     assert CANARY in client.get("/api/v1/corpora", headers=world.bob).text
+    assert CANARY in client.get("/api/v1/emission-factors/datasets", headers=world.bob).text
+    b_carbon = _ok(client.get(f"/api/v1/projects/{world.ids['project_id']}/carbon", headers=world.bob))
+    assert b_carbon["matched_count"] == 1 and CANARY in b_carbon["disclaimer"]
     # Bob does see his own data: the checks above are not vacuous.
     assert CANARY in client.get("/api/v1/admin/audit-events", headers=world.bob).text
     assert CANARY in client.get("/api/v1/admin/audit-events/export", headers=world.bob).text

@@ -16,26 +16,9 @@
 
 entries:
   # --- Emission-factor databases ---------------------------------------------------------
-  - name: ICE Database v3.0 (Inventory of Carbon and Energy)
-    kind: emission-factors
-    licence: Circular Ecology Terms & Conditions of Use (free version educational-only; non-educational use needs a registered licence)
-    source: https://circularecology.com/terms-of-use.html
-    usage: Generic A1-A3 factors hard-coded in IFCConnector.MATERIAL_FACTORS_KGCO2E_PER_KG (carbon module).
-    commercial_use: false
-    status: in-use
-    notes: >-
-      Terms (ICE-specific section, updated 2026-06-25): the free "ICE Database Educational" is
-      limited to educational use (16.2, 16.6) and may not be used in tools or software that are
-      not 100% educational (16.8); integration in software needs a registered "Tools and
-      Integration Licence" (17.10); V3.0 is "considered too old to use for further applications"
-      (17.23) and after 2026-09-30 only V5.0 may be used (17.24). Attribution to Circular Ecology
-      Ltd and a link to the download page are required.
-    exception:
-      reason: >-
-        Known non-compliance, accepted only until replaced. Options: register a Tools and
-        Integration Licence against ICE V5.0, buy IC+, or move to an open factor source
-        (EPD / national database with a commercial-use licence). Values are indicative only.
-      review_by: 2027-03-31
+  # None bundled: each tenant imports the datasets it is licensed to use into its own
+  # emission-factor library (carbon module, docs/modules.md). A dataset the product itself
+  # ships or downloads would need an entry here.
 
   # --- Embedding and language models -----------------------------------------------------
   - name: BAAI/bge-m3
