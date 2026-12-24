@@ -56,6 +56,16 @@ class Settings(BaseSettings):
     AGENT_TOOL_MAX_ROWS: int = 5000
     # Chunks returned by one vector search (agent tool and grounded fallback); in answer provenance.
     AGENT_RETRIEVAL_TOP_K: int = Field(default=8, ge=1, le=100)
+    # Answer policy (backend/rag/answer_policy.py, docs/architecture.md "Answer policy").
+    # Cosine distance above which a retrieved chunk does not count as evidence; when no chunk is
+    # at or below it (and no structured tool returned data) the assistant abstains without asking
+    # the LLM for an answer. 2.0 (the cosine maximum) disables the relevance gate.
+    ANSWER_ABSTAIN_MAX_DISTANCE: float = Field(default=0.8, ge=0.0, le=2.0)
+    # Flag numbers in an answer that appear in none of its cited sources (deterministic heuristic).
+    ANSWER_NUMBER_CHECK: bool = True
+    # Optional second LLM call grading whether the sources support the answer. Advisory only: its
+    # verdict is recorded in provenance and never changes the answer status. Off by default.
+    ANSWER_LLM_SUPPORT_CHECK: bool = False
     EMBEDDING_MODEL: str = DEFAULT_EMBEDDING_MODEL
     EMBEDDING_BATCH_SIZE: int = 32
     # pgvector HNSW settings applied (transaction-local) to every similarity search. The global

@@ -17,6 +17,17 @@ from backend.db.corpora import CORPUS_CHUNK_SOURCE_TYPE, citation_label
 from backend.db.database import Connection, json_value
 from backend.db.modules import enabled_module_keys
 from backend.db.tenancy import TenantContext, tenant_tx
+from backend.rag.answer_policy import (
+    EMPTY_COMPLETION,
+    LOW_RELEVANCE,
+    Evidence,
+    abstention,
+    collect_agent_evidence,
+    evaluate_answer,
+    parse_support_verdict,
+    retrieval_gate,
+    rows_evidence,
+)
 from backend.rag.embedder import embed_text
 from backend.rag.llm import get_chat_model
 from backend.rag.prompts import (
@@ -24,10 +35,15 @@ from backend.rag.prompts import (
     EMPTY_COMPLETION_REPLY,
     GROUNDED_FALLBACK_SYSTEM_PROMPT,
     GROUNDED_FALLBACK_TEMPLATE,
+    LOW_RELEVANCE_REPLY,
     MODEL_REFUSAL_REPLY,
     NO_PROJECT_DATA_REPLY,
+    SUPPORT_CHECK_SYSTEM_PROMPT,
+    SUPPORT_CHECK_TEMPLATE,
+    SUPPORT_CHECK_PROMPT_VERSION,
     agent_prompt_info,
     grounded_fallback_prompt_info,
+    support_check_prompt_info,
 )
 from backend.rag.trace import ReplyKind, add_messages, add_retrieved_rows, is_refusal, new_trace
 from backend.modules import registry
@@ -49,8 +65,9 @@ def run_chat_graph(
     """Run a tool-calling ReAct agent and return response, sources and a generation trace.
 
     `generation` describes how the reply was produced (reply kind, models reported by the
-    provider, LLM calls, tool calls, prompt versions, retrieved chunk hashes); the API turns it
-    into the answer's provenance record.
+    provider, LLM calls, tool calls, prompt versions, retrieved chunk hashes) and, under
+    `answer_support`, the answer policy's status and checks (`backend.rag.answer_policy`); the
+    API turns it into the answer's provenance record.
 
     `tenant` and `project_id` come from the authenticated request. No transaction is held while
     the model runs: each tool call opens its own short read-only `tenant_tx`. `permissions` are
@@ -116,12 +133,67 @@ def run_chat_graph(
         "response": response,
         "sources": deduped_sources,
     }
-    return _apply_grounded_response_guard(conn, tenant, project_id, question, output, trace)
+    evidence = collect_agent_evidence(messages)
+    return _apply_grounded_response_guard(conn, tenant, project_id, question, output, trace, evidence)
 
 
-def _with_generation(output: dict[str, Any], trace: dict[str, Any], reply_kind: ReplyKind) -> dict[str, Any]:
-    """Attach the generation trace and how the reply text was produced."""
-    return {**output, "generation": {**trace, "reply_kind": reply_kind}}
+def _with_generation(
+    output: dict[str, Any],
+    trace: dict[str, Any],
+    reply_kind: ReplyKind,
+    support: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Attach the generation trace, how the reply text was produced and its answer support."""
+    generation = {**trace, "reply_kind": reply_kind}
+    if support is not None:
+        generation["answer_support"] = support
+    return {**output, "generation": generation}
+
+
+def _finalize_answer(
+    question: str,
+    output: dict[str, Any],
+    trace: dict[str, Any],
+    evidence: Evidence,
+) -> dict[str, Any]:
+    """Apply the deterministic answer policy (and the optional advisory LLM check) to an LLM answer."""
+    answer, support = evaluate_answer(
+        str(output.get("response") or ""),
+        question,
+        evidence,
+        max_distance=float(settings.ANSWER_ABSTAIN_MAX_DISTANCE),
+        number_check=bool(settings.ANSWER_NUMBER_CHECK),
+    )
+    if settings.ANSWER_LLM_SUPPORT_CHECK:
+        support["llm_check"] = _llm_support_check(answer, evidence, support, trace)
+    return _with_generation({**output, "response": answer}, trace, "llm_answer", support)
+
+
+def _llm_support_check(
+    answer: str, evidence: Evidence, support: dict[str, Any], trace: dict[str, Any]
+) -> dict[str, Any]:
+    """Advisory LLM grading of the answer against its sources; never changes the status."""
+    cited = support.get("cited_chunk_ids") or list(evidence.chunks)
+    blocks = [f"[chunk {cid}] {evidence.chunks[cid]}" for cid in cited if evidence.chunks.get(cid)]
+    blocks += evidence.data_texts
+    result: dict[str, Any] = {"advisory": True, "prompt_version": SUPPORT_CHECK_PROMPT_VERSION}
+    if not blocks:
+        return {**result, "verdict": "skipped", "detail": "no source text"}
+    trace["prompts"].append(support_check_prompt_info())
+    prompt = SUPPORT_CHECK_TEMPLATE.format(sources="\n\n".join(blocks), answer=answer)
+    try:
+        completion = get_chat_model().invoke(
+            [SystemMessage(content=SUPPORT_CHECK_SYSTEM_PROMPT), HumanMessage(content=prompt)]
+        )
+    except Exception:  # advisory: a failing check never fails the answer
+        logger.warning("Advisory LLM support check failed.", exc_info=True)
+        return {**result, "verdict": "error"}
+    if isinstance(completion, AIMessage):
+        # Count the call without letting its finish reason replace the answer's.
+        finish = trace.get("finish_reason")
+        add_messages(trace, [completion])
+        trace["finish_reason"] = finish
+    return {**result, "verdict": parse_support_verdict(_message_text(completion))}
 
 
 def _apply_grounded_response_guard(
@@ -131,14 +203,22 @@ def _apply_grounded_response_guard(
     question: str,
     output: dict[str, Any],
     trace: dict[str, Any] | None = None,
+    evidence: Evidence | None = None,
 ) -> dict[str, Any]:
-    """Use a generic fallback when the initial answer is ungrounded or lacks sources."""
+    """Use the grounded fallback when the agent's answer is ungrounded, lacks sources or evidence.
+
+    Evidence (answer policy): at least one retrieved chunk within `ANSWER_ABSTAIN_MAX_DISTANCE`
+    or a structured tool that returned data. Without it the agent's text is discarded; the
+    fallback retrieves for the question itself and abstains when that finds nothing either.
+    """
     trace = trace if trace is not None else new_trace()
+    evidence = evidence if evidence is not None else Evidence()
     answer = str(output.get("response") or "").strip()
     sources = output.get("sources")
     has_sources = isinstance(sources, list) and len(sources) > 0
-    if answer and has_sources and not _looks_hallucinated(answer):
-        return _with_generation(output, trace, "llm_answer")
+    has_evidence = retrieval_gate(evidence, float(settings.ANSWER_ABSTAIN_MAX_DISTANCE))["passed"]
+    if answer and has_sources and has_evidence and not _looks_hallucinated(answer):
+        return _finalize_answer(question, output, trace, evidence)
     return _build_grounded_fallback_answer(conn, tenant, project_id, question, trace)
 
 
@@ -173,11 +253,18 @@ def _build_grounded_fallback_answer(
         facts = _project_grounding_facts(conn, project_id)
     # The transaction is closed before the LLM call below.
     add_retrieved_rows(trace, rows)
-    if not rows:
-        # Fixed text: no language model wrote this reply.
+    evidence = rows_evidence(rows, facts)
+    gate = retrieval_gate(evidence, float(settings.ANSWER_ABSTAIN_MAX_DISTANCE))
+    if not gate["passed"]:
+        # Abstain (answer policy): fixed text, no language model is asked for an answer.
+        reply = LOW_RELEVANCE_REPLY if gate["reason"] == LOW_RELEVANCE else NO_PROJECT_DATA_REPLY
         return _with_generation(
-            {"route": "grounded_fallback", "response": NO_PROJECT_DATA_REPLY, "sources": []}, trace, "canned"
+            {"route": "grounded_fallback", "response": reply, "sources": []}, trace, "canned", abstention(gate)
         )
+    # Only chunks that passed the relevance gate are given to the model.
+    admissible = set(evidence.admissible_chunk_ids(float(settings.ANSWER_ABSTAIN_MAX_DISTANCE)))
+    rows = [row for row in rows if int(row["id"]) in admissible]
+    evidence = rows_evidence(rows, facts)
 
     context_blocks: list[str] = []
     source_refs: list[dict[str, Any]] = []
@@ -208,10 +295,13 @@ def _build_grounded_fallback_answer(
                 {"route": "refusal", "response": MODEL_REFUSAL_REPLY, "sources": []}, trace, "refusal"
             )
     grounded_answer = _message_text(completion).strip()
-    reply_kind: ReplyKind = "llm_answer"
     if not grounded_answer:
-        grounded_answer = EMPTY_COMPLETION_REPLY
-        reply_kind = "canned"
+        return _with_generation(
+            {"route": "grounded_fallback", "response": EMPTY_COMPLETION_REPLY, "sources": []},
+            trace,
+            "canned",
+            abstention(EMPTY_COMPLETION),
+        )
 
     deduped_sources: list[dict[str, Any]] = []
     seen = set()
@@ -221,10 +311,11 @@ def _build_grounded_fallback_answer(
             seen.add(key)
             deduped_sources.append(item)
 
-    return _with_generation(
+    return _finalize_answer(
+        question,
         {"route": "grounded_fallback", "response": grounded_answer, "sources": deduped_sources},
         trace,
-        reply_kind,
+        evidence,
     )
 
 
