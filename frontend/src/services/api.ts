@@ -6,7 +6,11 @@ import type {
   AuditExportQuery,
   AuditRetention,
   CadastreSummary,
+  CarbonRecalculation,
   CarbonSummary,
+  EmissionFactorDataset,
+  EmissionFactorDatasetCreate,
+  EmissionFactorImportResult,
   ChatMessage,
   ChatResponse,
   ChatScope,
@@ -366,6 +370,50 @@ export async function getCadastreKml(projectId: number): Promise<Blob> {
 
 export async function getCarbonSummary(projectId: number): Promise<CarbonSummary> {
   const { data } = await api.get<CarbonSummary>(`/api/v1/projects/${projectId}/carbon`)
+  return data
+}
+
+/** Recompute a project's carbon from its stored quantities with the factors usable today. */
+export async function recalculateProjectCarbon(projectId: number): Promise<CarbonSummary> {
+  const { data } = await api.post<CarbonSummary>(`/api/v1/projects/${projectId}/carbon/recalculate`)
+  return data
+}
+
+// --------------------------------------------------------------------------- emission-factor library
+
+export async function getEmissionFactorDatasets(): Promise<EmissionFactorDataset[]> {
+  const { data } = await api.get<EmissionFactorDataset[]>('/api/v1/emission-factors/datasets')
+  return data
+}
+
+export async function createEmissionFactorDataset(payload: EmissionFactorDatasetCreate): Promise<EmissionFactorDataset> {
+  const { data } = await api.post<EmissionFactorDataset>('/api/v1/emission-factors/datasets', payload)
+  return data
+}
+
+export async function deleteEmissionFactorDataset(datasetId: number): Promise<void> {
+  await api.delete(`/api/v1/emission-factors/datasets/${datasetId}`)
+}
+
+/** Import a factor CSV into a dataset (validated server-side, all or nothing). */
+export async function importEmissionFactors(
+  datasetId: number,
+  file: File,
+  replace = false,
+): Promise<EmissionFactorImportResult> {
+  const formData = new FormData()
+  formData.append('uploaded_file', file)
+  const { data } = await api.post<EmissionFactorImportResult>(
+    `/api/v1/emission-factors/datasets/${datasetId}/import`,
+    formData,
+    { params: { replace } },
+  )
+  return data
+}
+
+/** Recompute the carbon of every project of the tenant (after an import). */
+export async function recalculateTenantCarbon(): Promise<CarbonRecalculation> {
+  const { data } = await api.post<CarbonRecalculation>('/api/v1/emission-factors/recalculate')
   return data
 }
 
